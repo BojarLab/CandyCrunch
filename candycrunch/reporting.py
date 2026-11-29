@@ -111,7 +111,7 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     cand_mz = [ion_mz(features.loc[i, 'composition'], int(features.loc[i, 'charge'])) for i in candidates]
     measured, genuine = pd.DataFrame(np.nan, index = candidates, columns = run_cols), pd.DataFrame(False, index = candidates, columns = run_cols)
     if specs and spectra_filepaths:
-        from candycrunch.prediction import load_spectra_filepath, extract_xic_areas
+        from candycrunch.prediction import load_spectra_filepath, extract_xic_areas, in_source_rows
         by_run = dict(zip(run_labels(spectra_filepaths), spectra_filepaths))
         for r in run_cols:
             df = load_spectra_filepath(by_run[r], extract_ms1 = True)
@@ -119,7 +119,8 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
             analyzers[r] = (df.attrs.get('detected_ms1_trap'), df.attrs.get('detected_trap'))
             tol = 0.5 if trap else 0.02
             t = runs[r].reset_index()
-            t = t[np.array([isinstance(c, dict) and bool(c) for c in t['composition']]) & t.get('adduct', pd.Series(None, index = t.index)).isna().values & (t['rel_abundance'] > 0).values]
+            t = t[np.array([isinstance(c, dict) and bool(c) for c in t['composition']]) & t.get('adduct', pd.Series(None, index = t.index)).isna().values & (t['rel_abundance'] > 0).values
+                  & ~in_source_rows(t, runs[r].attrs.get('accurate_survey', False))]
             areas = extract_xic_areas(ms1, [ion_mz(c, z) for c, z in zip(t['composition'], t['charge'])], t['RT'].values, charges = t['charge'].values,
                                       mz_tolerance = tol, weights = t['rel_abundance'].values, glycans = [formula(c) for c in t['composition']]) if len(t) else np.zeros(0)
             checks[r].update({'signal': float(areas.sum()), 'ms2': len(df)})
@@ -190,12 +191,13 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     feats = values[in_profile].assign(label = [_row_label(s, c) for s, c in zip(features.loc[in_profile, 'top1_pred'], features.loc[in_profile, 'composition'])])
     # Per glycan the row of its evidence: of its rows with MS2, the one of its best confidence (a composition: of most spectra), whose diagnostic ions
     # (supported_by) and spectrum the report shows, so evidence and confidence come from one spectrum
+    from candycrunch.prediction import in_source_rows
     confidence, evidence = {}, {}
     for r in run_cols:
         t = runs[r]
         scores = t['confidence'] if 'confidence' in t.columns else pd.Series(np.nan, index = t.index)
-        # (a row excluded in curation, in the app, is evidence of nothing)
-        excluded = t['excluded'].astype(bool) if 'excluded' in t.columns else [False] * len(t)
+        # (a row excluded in curation, in the app, is evidence of nothing, and nor is an in-source fragment the batch keeps beside the glycans)
+        excluded = (t['excluded'].astype(bool).values if 'excluded' in t.columns else np.zeros(len(t), dtype = bool)) | in_source_rows(t, t.attrs.get('accurate_survey', False))
         for k, (s, c, x, n, out) in enumerate(zip(t['top1_pred'], t['composition'], scores, t['num_spectra'] if 'num_spectra' in t.columns else [1] * len(t), excluded)):
             if out:
                 continue

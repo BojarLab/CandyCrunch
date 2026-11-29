@@ -3900,6 +3900,78 @@ def hexnac_oxonium_ratio(fragment_masses, mass_threshold = 0.2, mass_threshold_p
     return float((ox[1] + ox[3]) / (ox[0] + ox[2])) if ox[0] + ox[2] > 0 else None
 
 
+# Core fucose by its Y1 ion: a spectrum's ratio above CORE_FUCOSE_RATIO calls core fucose, on precursors of up to CORE_FUCOSE_MAX_CHARGE. On mouse brain Fut8
+# knockouts (every fucose antennal) against the 594 fucosylated glycopeptides FUT8 makes (in the wild type, not the knockout, their defucosylated form in the knockout),
+# HCD 20% / 33%: core called in 93.5% / 53.0% of decidable spectra, antennal in 0.9% / 1.0% (2+ 0.8% / 0.6%, 3+ 0.3% / 0.8%); at 4+ fucose migration calls antennal
+# fucose core in 3.0% / 2.5%, at 5+ 6.7% / 2.6%. Lec1 Man(n)GlcNAc2Fuc (core by biology) at HCD 25%: 84% called. A glycopeptide's median over its spectra of up to 3+ at the
+# lowest collision energy it was fragmented at: core 79.7% of 1,430 per run, antennal 0.76% of 1,840, Lec1 86% of 172
+CORE_FUCOSE_RATIO = 0.1
+CORE_FUCOSE_MAX_CHARGE = 3
+
+
+def core_fucose_ratio(fragment_masses, peptide_mass, charge, mass_threshold_ppm = 20, min_share = 0.02):
+    """The share of a glycopeptide's Y1 ion (peptide + HexNAc) that carries a fucose, Y1F / (Y1 + Y1F), in a collisional MS2 spectrum: core fucose's ion\n
+    | Arguments:
+    | :-
+    | fragment_masses (dict): a peak dictionary of m/z : intensity such as the peak_d of load_spectra_filepath
+    | peptide_mass (float): neutral mass of the peptide as its Y ions carry it (with its modifications, without labile side chains)
+    | charge (int): precursor charge; Y1 and Y1F are summed over fragment charges 1+ to (charge - 1)+
+    | mass_threshold_ppm (float): m/z tolerance in ppm; default:20
+    | min_share (float): Y1 + Y1F as a share of the base peak below which the spectrum cannot tell; default:0.02\n
+    | Returns:
+    | :-
+    | Returns the ratio, from 0 to 1 (above CORE_FUCOSE_RATIO for a core fucose, on precursors of up to CORE_FUCOSE_MAX_CHARGE), or None where Y1 + Y1F stay below min_share
+    """
+    # Antennal fucose migrates onto the Y1 ion in the collision cell, so Y1F alone is no core evidence (in 71% of a Fut8 knockout's fucosylated spectra at HCD 20%); its
+    # share of the Y1 ion is: a core fucose sits on the Y1 ion itself, a migrated one on a small part of it
+    mzs, ints = np.array(list(fragment_masses), dtype = float), np.array(list(fragment_masses.values()), dtype = float)
+    if not len(ints) or ints.max() <= 0:
+        return None
+    charges = np.arange(1, max(int(charge), 2))
+    hexnac, fucose = composition_to_mass({'HexNAc': 1}) - composition_to_mass({}), composition_to_mass({'dHex': 1}) - composition_to_mass({})
+    def at(neutral):
+        targets = (neutral + charges * PROTON_MASS) / charges
+        return sum(ints[np.abs(mzs - t) <= t * mass_threshold_ppm * 1e-6].sum() for t in targets)
+    y1, y1f = at(peptide_mass + hexnac), at(peptide_mass + hexnac + fucose)
+    if y1 + y1f < min_share * ints.max():
+        return None
+    return float(y1f / (y1 + y1f))
+
+
+# Antennal fucose by its B ion: a glycopeptide's ratio at or above ANTENNA_FUCOSE_RATIO calls antennal fucose, on a glycan with an antenna (three or more HexNAc) that holds
+# two or more fucoses or whose one fucose is not called core (a single fucose sits on the core or on an antenna). On mouse brain Fut8 knockouts (every fucose antennal) against
+# the single-fucose glycopeptides FUT8 makes (in the wild type, not the knockout, their defucosylated form in the knockout), a glycopeptide's median over its spectra of up to
+# 3+ at the lowest collision energy it was fragmented at, per run: HCD 20% knockout single-fucose 77.2% of 689, two or more fucoses 94% of 124, core 0.30% of 665; HCD 33%
+# knockout 5 of 1,054 and core 0 of 398 (the B ion falls apart at higher energy). IgG Fc single-fucose glycopeptides (core fucose only, by biology) at stepped HCD 30%: 0 of
+# 534; Lec1 Man(n)GlcNAc2Fuc (core by biology) at HCD 25%: 0 of 136. Per spectrum at HCD 20% the ion's presence is no evidence (knockout 99.7%, core 94.9%: fucose migrates in
+# the collision cell), its share is (AUC 0.973)
+ANTENNA_FUCOSE_RATIO = 0.1
+
+
+def antenna_fucose_ratio(fragment_masses, mass_threshold_ppm = 20, min_share = 0.02):
+    """The share of a glycan's Hex-HexNAc B ion (an antenna's LacNAc, m/z 366.14) that carries a fucose, HexHexNAcdHex / (HexHexNAc + HexHexNAcdHex) (m/z 512.20), in a
+    collisional MS2 spectrum: antennal fucose's ion\n
+    | Arguments:
+    | :-
+    | fragment_masses (dict): a peak dictionary of m/z : intensity such as the peak_d of load_spectra_filepath
+    | mass_threshold_ppm (float): m/z tolerance in ppm; default:20
+    | min_share (float): the two B ions as a share of the base peak below which the spectrum cannot tell; default:0.02\n
+    | Returns:
+    | :-
+    | Returns the ratio, from 0 to 1 (at or above ANTENNA_FUCOSE_RATIO for an antennal fucose), or None where the two B ions stay below min_share
+    """
+    # A core fucose migrates onto the antenna's B ion in the collision cell, so the ion alone is no antennal evidence (in 95% of core-fucosylated spectra at HCD 20%); its
+    # share of the LacNAc B ion is: an antennal fucose sits on most of it, a migrated one on a small part
+    mzs, ints = np.array(list(fragment_masses), dtype = float), np.array(list(fragment_masses.values()), dtype = float)
+    if not len(ints) or ints.max() <= 0:
+        return None
+    at = lambda mz: ints[np.abs(mzs - mz) <= mz * mass_threshold_ppm * 1e-6].sum()
+    lacnac, fucosylated = at(OXONIUM_IONS['HexHexNAc']), at(OXONIUM_IONS['HexHexNAcdHex'])
+    if lacnac + fucosylated < min_share * ints.max():
+        return None
+    return float(fucosylated / (lacnac + fucosylated))
+
+
 def rank_glycopeptide_structures(peptide, modification_str, fragment_masses, intensities = None, charge = 2, structures = None,
                                  fragmentation_method = None, mass_threshold = 0.2, mass_threshold_ppm = 10, kingdom = 'Animalia',
                                  top_n_peaks = 150, max_candidates = 100, o_glycan_root = 'GalNAc', hexnac_penalty = 0.5, **kwargs):

@@ -2,8 +2,9 @@
 
 Usage (from the repo root, in the CandyCrunch environment):
     python tests/audit_gt.py <spectra file> <source GT csv> --glycan_class N [--run NAME] [--modification reduced] [--mass_tag 0]
-                             [--sample_prep underivatized] [--output df_mz_X.csv] [--predictions <CandyCrunch output .xlsx/.csv>]
+                             [--sample_prep underivatized] [--carrier Na+] [--output df_mz_X.csv] [--predictions <CandyCrunch output .xlsx/.csv>]
                              [--rt_window 1.5] [--rt_shift 0] [--lc PGC] [--library_cache PATH] [--data_dir tests/data] [--mode positive] [--max_charge 4]
+                             [--sialic_derivatization EEA]
 
 <spectra file> is a .raw/.mzML/.mzXML/.d (MS1 used) or an extract_spectra .xlsx (no MS1: only the MS2-based checks apply). <source GT csv> has Mass,
 RT (or <run>_RT), glycan, optionally charge, and the run's abundance column (<run>, the spectra file's stem unless --run says otherwise). Writes the
@@ -37,7 +38,7 @@ import pandas as pd
 from scipy.optimize import linear_sum_assignment
 from glycowork.motif.graph import compare_glycans
 from glycowork.motif.processing import canonicalize_composition
-from glycowork.motif.tokenization import composition_to_mass, get_ion_mzs, glycan_to_composition, mz_to_composition
+from glycowork.motif.tokenization import composition_to_mass, get_ion_mzs, glycan_to_composition, mz_to_composition, sialic_linkage_splits, SIALIC_KEYS
 from candycrunch.analysis import CandyCrumbs
 from candycrunch.prediction import (load_spectra_filepath, ms1_mz_calibration, deisotope_ms2, modification_mass_dict, PROTON_MASS, ISOTOPE_SPACING,
                                     NEGATIVE_ADDUCTS, POSITIVE_ADDUCTS)
@@ -77,33 +78,55 @@ def composition_of(glycan):
         return None
 
 
-def ion_list(comp, mode, modification, mass_tag, sample_prep, adducts = False, extra_z = ()):
+def linkage_variants(comp, sialic_derivatization):
+    """[(name, composition)] of what a composition weighs as: under a sialic acid derivatization that makes something else of a2-6 and a2-3 sialic acids
+    (EEA: a2-6 ethyl ester +28.03, a2-3 amide -0.98) one linkage-resolved composition per way to give its sialic acids a linkage, named by its linkages
+    (Neu5Ac_a2-6:1,Neu5Ac_a2-3:1); else the composition itself, unnamed"""
+    splits = sialic_linkage_splits(comp, sialic_derivatization = sialic_derivatization) if sialic_derivatization is not None else [comp]
+    return [('', comp)] if len(splits) == 1 else [(','.join(f'{k}:{v}' for k, v in s.items() if k not in comp), s) for s in splits]
+
+
+def ion_list(comp, mode, modification, mass_tag, sample_prep, adducts = False, extra_z = (), sialic_derivatization = None):
     """(name, |z|, m/z, whether it is the (de)protonated ion) of every ion of a composition up to |z| = 4 (above the CHARGE_MIN_MASS limits, except for
-    the charges in extra_z, which the source GT gives for it: GPST000570's MassHunter lists [M+2H]2+ of 790-900 Da, 396.67, and 449.18)"""
-    mass = composition_to_mass(comp, sample_prep = sample_prep, modification = modification) + mass_tag
+    the charges in extra_z, which the source GT gives for it: GPST000570's MassHunter lists [M+2H]2+ of 790-900 Da, 396.67, and 449.18), its sialic
+    acids derivatized as the run's (glycowork's sialic_derivatization: 161's methylamide +13.03); where the derivatization weighs a2-6 and a2-3 sialic
+    acids apart, the ions of every linkage variant, each name followed by the variant's ('[M+2H]2+ Neu5Ac_a2-6:1,Neu5Ac_a2-3:1'), for the caller to take
+    the one nearest the peak"""
     sign = -1 if mode == 'negative' else 1
-    # Positive-mode glycans are mostly seen as metal adducts ([M+K+H]2+ dominated GPST000134), so all their ion forms make up the envelope
-    ions = get_ion_mzs(mass, max_charge = 4 * sign, adducts = (NEGATIVE_ADDUCTS if adducts else None) if sign < 0 else POSITIVE_ADDUCTS,
-                       min_mass = {z: m for z, m in CHARGE_MIN_MASS.items() if z not in extra_z})
     out = []
-    for name, mz in ions.items():
-        if not np.isfinite(mz):
-            continue
-        z = int(name.rsplit(']', 1)[1][:-1] or 1)
-        out.append((name, z, float(mz), name in (f'[M-{z if z > 1 else ""}H]{z if z > 1 else ""}-', f'[M+{z if z > 1 else ""}H]{z if z > 1 else ""}+')))
+    for variant_name, variant in linkage_variants(comp, sialic_derivatization):
+        mass = composition_to_mass(variant, sample_prep = sample_prep, modification = modification, sialic_derivatization = sialic_derivatization) + mass_tag
+        # Positive-mode glycans are mostly seen as metal adducts ([M+K+H]2+ dominated GPST000134), so all their ion forms make up the envelope
+        ions = get_ion_mzs(mass, max_charge = 4 * sign, adducts = (NEGATIVE_ADDUCTS if adducts else None) if sign < 0 else POSITIVE_ADDUCTS,
+                           min_mass = {z: m for z, m in CHARGE_MIN_MASS.items() if z not in extra_z})
+        for name, mz in ions.items():
+            if not np.isfinite(mz):
+                continue
+            z = int(name.rsplit(']', 1)[1][:-1] or 1)
+            out.append((f'{name} {variant_name}'.rstrip(), z, float(mz),
+                        name in (f'[M-{z if z > 1 else ""}H]{z if z > 1 else ""}-', f'[M+{z if z > 1 else ""}H]{z if z > 1 else ""}+')))
     return out
 
 
-def compositions_for_mz(mz, mode, modification, mass_tag, sample_prep, glycan_class, charges = (1, 2, 3)):
+def compositions_for_mz(mz, mode, modification, mass_tag, sample_prep, glycan_class, charges = (1, 2, 3), sialic_derivatization = None):
     """[(composition, |z|, m/z error)] of the glycowork compositions of a class whose (de)protonated ion at any of charges lies within 0.5 m/z, best first;
-    mz_to_composition stops at the lowest charge with a hit, so each charge is searched as its singly charged equivalent"""
+    mz_to_composition stops at the lowest charge with a hit, so each charge is searched as its singly charged equivalent. Under a linkage-specific sialic
+    acid derivatization it gives linkage-resolved compositions, which count as their composition (its ions hold every linkage variant)"""
     sign, out = (-1 if mode == 'negative' else 1), []
     for z in charges:
-        for comp in mz_to_composition(z * mz - sign * (z - 1) * PROTON_MASS, max_charge = sign, modification = modification, sample_prep = sample_prep,
-                                      mass_tolerance = 0.5 * z, glycan_class = glycan_class, mass_tag = mass_tag or None):
-            fits = [abs(m - mz) for _, zz, m, prot in ion_list(comp, mode, modification, mass_tag, sample_prep) if prot and zz == z]
-            if fits and fits[0] <= 0.5:
-                out.append((canonicalize_composition(comp), z, fits[0]))
+        seen = set()
+        for found in mz_to_composition(z * mz - sign * (z - 1) * PROTON_MASS, max_charge = sign, modification = modification, sample_prep = sample_prep,
+                                       mass_tolerance = 0.5 * z, glycan_class = glycan_class, mass_tag = mass_tag or None, sialic_derivatization = sialic_derivatization):
+            comp = Counter()
+            for k, v in found.items():
+                comp[next((base for base, keys in SIALIC_KEYS.items() if k in keys), k)] += v
+            if comp_key(comp) in seen:
+                continue
+            seen.add(comp_key(comp))
+            fits = [abs(m - mz) for _, zz, m, prot in ion_list(dict(comp), mode, modification, mass_tag, sample_prep, sialic_derivatization = sialic_derivatization)
+                    if prot and zz == z]
+            if fits and min(fits) <= 0.5:
+                out.append((canonicalize_composition(dict(comp)), z, min(fits)))
     return sorted(out, key = lambda x: x[2])
 
 
@@ -337,7 +360,7 @@ def glycan_fragments(run, hits, comp, z, precursor, cc_kwargs):
     # Positive-mode glycans are mostly metal adducts ([M+K+H]2+ in GPST000134) whose fragments keep the cation, so global modifications count there
     out = CandyCrumbs(comp, frags, cc_kwargs['tolerance'], charge = (-z if run.mode == 'negative' else z), simplify = False,
                       disable_global_mods = run.mode == 'negative', disable_X_cross_rings = True, disable_A_cross_rings = run.mode == 'positive', max_cleavages = 2,
-                      mass_tag = cc_kwargs['mass_tag'], sample_prep = cc_kwargs['sample_prep'])
+                      mass_tag = cc_kwargs['mass_tag'], sample_prep = cc_kwargs['sample_prep'], sialic_derivatization = cc_kwargs['sialic_derivatization'])
     explained = sum(deisotoped[m] for m in frags if out.get(m))
     return (sum(bool(v) for v in out.values()), len(frags), explained / (sum(deisotoped[m] for m in frags) or 1), fragmentation,
             float(np.mean(run.tic_pct[list(hits)])))
@@ -361,17 +384,47 @@ def describe_fragments(f):
             + (f', weak MS2 (signal percentile {100 * f[4]:.0f} of the run)' if f[4] < 0.5 and fragment_verdict(f) != 'yes' else ''))
 
 
-def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = 'reduced', mass_tag = 0.0, sample_prep = 'underivatized',
-          predictions = None, rt_window = 1.5, library_cache = None, data_dir = DATA_DIR, lc = 'PGC', mode = None, max_charge = 3, rt_shift = None):
-    """audits a source GT against its run; returns the audited GT, the removed rows (with reasons), the review list, and a summary text"""
+def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = 'reduced', mass_tag = 0.0, sample_prep = 'underivatized', carrier = None,
+          predictions = None, rt_window = 1.5, library_cache = None, data_dir = DATA_DIR, lc = 'PGC', mode = None, max_charge = 3, rt_shift = None,
+          sialic_derivatization = None):
+    """audits a source GT against its run; returns the audited GT, the removed rows (with reasons), the review list, and a summary text;
+    sialic_derivatization as glycowork's (a key of SIALIC_DERIVATIZATIONS or a pair of SIALIC_PRODUCTS for a2-6 and a2-3/8/9 sialic acids)"""
     t_start = time.time()
     spectra_path, gt_path = Path(spectra_path), Path(gt_path)
     run_name = run_name or Path(str(spectra_path).rstrip('/\\')).stem
     run = Run(spectra_path, mode)
     charges = tuple(range(1, max_charge + 1))
     mod = None if modification in (None, 'custom', 'unreduced') else modification
+    sialic_derivatization = tuple(sialic_derivatization) if isinstance(sialic_derivatization, list) else sialic_derivatization
     sign = -1 if run.mode == 'negative' else 1
-    cc_kwargs = {'tolerance': 0.05 if run.ms2_accurate else 0.4, 'mass_tag': modification_mass_dict.get(mod, 0) + mass_tag, 'sample_prep': sample_prep}
+    cc_kwargs = {'tolerance': 0.05 if run.ms2_accurate else 0.4, 'mass_tag': modification_mass_dict.get(mod, 0) + mass_tag, 'sample_prep': sample_prep,
+                 'sialic_derivatization': sialic_derivatization}
+    # A charge carrier in place of protons (as wrap_inference's adducts), for a source GT that lists the glycans as its ions (permethylated glycans as
+    # [M+Na]+, [M+2Na]2+): those are each composition's own ions and the protonated ones another ion form. Not by default for permethylated runs, as
+    # GTs of permethylated glycans also list protonated ions ([M+3H]3+ of C18 runs), all of which a Na+ carrier would remove as adducts. A carrier's
+    # ion lies a fixed m/z from the protonated one at every charge, so the module's ion_list and compositions_for_mz serve with that offset
+    carrier = carrier or 'H+'
+    module = sys.modules[__name__]
+    if carrier == 'H+':
+        ion_list, compositions_for_mz = module.ion_list, module.compositions_for_mz
+    else:
+        s, base = ('-' if sign < 0 else '+'), carrier.rstrip('+-')
+        one = get_ion_mzs(1000.0, max_charge = sign, adducts = [carrier])
+        offset = one[f'[M+{base}]{s}'] - one[f'[M{s}H]{s}']
+        carrier_ion = lambda z: f'[M+{z if z > 1 else ""}{base}]{z if z > 1 else ""}{s}'
+
+        def ion_list(*args, **kwargs):
+            out = []
+            for name, z, mz, prot in module.ion_list(*args, **kwargs):
+                if prot:
+                    out.append((carrier_ion(z) + ''.join(name.partition(' ')[1:]), z, mz + offset, True))
+                if name.partition(' ')[0] != carrier_ion(z):
+                    out.append((name, z, mz, False))
+            return out
+
+        def compositions_for_mz(mz, *args, **kwargs):
+            return module.compositions_for_mz(mz - offset, *args, **kwargs)
+
     src = pd.read_csv(gt_path, encoding = 'utf-8-sig')
     rt_col = f'{run_name}_RT' if f'{run_name}_RT' in src.columns else 'RT'
     # Abundance: the run's own column; a constant placeholder column (GPST000316's '_') or none means the apex heights (% of their sum) are written
@@ -408,12 +461,14 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
             row['glycan'] = ''
         options = []
         if comp is not None:
-            fits = sorted((abs(mz - row['Mass_source']), z) for _, z, mz, prot in ion_list(comp, run.mode, mod, mass_tag, sample_prep, extra_z = (given_z,)) if prot)
+            fits = sorted((abs(mz - row['Mass_source']), z) for _, z, mz, prot in ion_list(comp, run.mode, mod, mass_tag, sample_prep, extra_z = (given_z,),
+                                                                                              sialic_derivatization = sialic_derivatization) if prot)
             fits = [f for f in fits if given_z is None or f[1] == given_z] or fits
             if fits and fits[0][0] <= 0.5:
                 options = [(comp, fits[0][1], fits[0][0])]
             else:
-                adduct = [n for n, _, mz, prot in ion_list(comp, run.mode, mod, mass_tag, sample_prep, adducts = True) if not prot and abs(mz - row['Mass_source']) <= 0.5]
+                adduct = [n for n, _, mz, prot in ion_list(comp, run.mode, mod, mass_tag, sample_prep, adducts = True, sialic_derivatization = sialic_derivatization)
+                          if not prot and abs(mz - row['Mass_source']) <= 0.5]
                 if adduct:
                     removed.append({**row, 'composition': comp_string(comp), 'reason': f'the Mass is the {adduct[0]} adduct of the given structure, not a glycan '
                                                                                         f'peak of its own'})
@@ -429,13 +484,15 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
                     c = canonicalize_composition(text.strip())
                 except Exception:
                     continue
-                fits = sorted((abs(mz - row['Mass_source']), z) for _, z, mz, prot in ion_list(c, run.mode, mod, mass_tag, sample_prep, extra_z = (given_z,))
+                fits = sorted((abs(mz - row['Mass_source']), z) for _, z, mz, prot in ion_list(c, run.mode, mod, mass_tag, sample_prep, extra_z = (given_z,),
+                                                                                                sialic_derivatization = sialic_derivatization)
                               if prot and given_z in (None, z))
                 if fits and fits[0][0] <= 0.5:
                     options.append((c, fits[0][1], fits[0][0]))
             # Open rows of an unexpected class (O-glycan runs carry N-glycans) take compositions of any class when their own has none
-            options = options or compositions_for_mz(row['Mass_source'], run.mode, mod, mass_tag, sample_prep, glycan_class, charges = charges) or \
-                      compositions_for_mz(row['Mass_source'], run.mode, mod, mass_tag, sample_prep, 'all', charges = charges)
+            options = options or compositions_for_mz(row['Mass_source'], run.mode, mod, mass_tag, sample_prep, glycan_class, charges = charges,
+                                                     sialic_derivatization = sialic_derivatization) or \
+                      compositions_for_mz(row['Mass_source'], run.mode, mod, mass_tag, sample_prep, 'all', charges = charges, sialic_derivatization = sialic_derivatization)
             if not options:
                 flag({'Mass': row['Mass_source'], 'RT': row['RT_source'], 'glycan': row['glycan_source']}, 'no composition',
                      f'no glycowork composition fits the Mass at z = 1-{max_charge}, so the row could not be audited (removed)')
@@ -455,7 +512,8 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
     ions_of = {}
     for row in rows:
         for comp, _, _ in row['options']:
-            ions_of.setdefault(comp_key(comp), (comp, [x for x in ion_list(comp, run.mode, mod, mass_tag, sample_prep, extra_z = tuple(given_charges.get(comp_key(comp), ())))
+            ions_of.setdefault(comp_key(comp), (comp, [x for x in ion_list(comp, run.mode, mod, mass_tag, sample_prep, extra_z = tuple(given_charges.get(comp_key(comp), ())),
+                                                                           sialic_derivatization = sialic_derivatization)
                                                        if run.mz_range[0] - 1 <= x[2] <= run.mz_range[1] + 1]))
     targets = [(mz, run.rt[k]) for comp, ions in ions_of.values() for _, z, mz, prot in ions if prot and (z == 1 or run.accurate)
                for k in np.flatnonzero(np.abs(run.prec - mz) <= (0.02 if run.accurate else 0.5))]
@@ -473,7 +531,8 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
         if key in analysed:
             return analysed[key]
         if key not in ions_of:
-            ions_of[key] = (comp, [x for x in ion_list(comp, run.mode, mod, mass_tag, sample_prep, extra_z = tuple(given_charges.get(key, ())))
+            ions_of[key] = (comp, [x for x in ion_list(comp, run.mode, mod, mass_tag, sample_prep, extra_z = tuple(given_charges.get(key, ())),
+                                                       sialic_derivatization = sialic_derivatization)
                                    if run.mz_range[0] - 1 <= x[2] <= run.mz_range[1] + 1])
         ions = ions_of[key][1]
         # Precursors of each ion: refined ion-trap precursors of z >= 2 sit up to 0.4 above M (merged isotopes); accurate MS1 also takes 13C triggers
@@ -551,8 +610,9 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
     def fragments(a, p):
         if p['fragments'] is None:
             k = max(p['ms2'], key = lambda k: len(p['ms2'][k]))
-            _, z, mz, _ = a['ions'][k]
-            p['fragments'] = glycan_fragments(run, p['ms2'][k], a['comp'], z, mz + shift, cc_kwargs)
+            name, z, mz, _ = a['ions'][k]
+            variant = next(v for n, v in linkage_variants(a['comp'], sialic_derivatization) if n == name.partition(' ')[2])
+            p['fragments'] = glycan_fragments(run, p['ms2'][k], variant, z, mz + shift, cc_kwargs)
         return p['fragments']
     def ms2_elsewhere(a, expected, none):
         """the MS2 of a composition near an RT that lie outside its MS1 peaks, for removal reasons"""
@@ -578,7 +638,8 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
         scored.sort(key = lambda x: x[:4])
         row['comp'], row['given_z'] = scored[0][4], scored[0][5]
         # Compositions within 0.15 m/z of each other at one charge cannot be told apart in an ion trap (Hex5 and Hex2HexNAc2S1)
-        mz_of = {comp_key(c): next(m for _, zz, m, pr in ion_list(c, run.mode, mod, mass_tag, sample_prep) if pr and zz == z) for c, z, _ in row['options']}
+        mz_of = {comp_key(c): min((m for _, zz, m, pr in ion_list(c, run.mode, mod, mass_tag, sample_prep, extra_z = (z,), sialic_derivatization = sialic_derivatization)
+                                   if pr and zz == z), key = lambda m: abs(m - row['Mass_source'])) for c, z, _ in row['options']}
         rivals = [s for s in scored[1:] if s[0] == 0 and s[5] == scored[0][5] and abs(mz_of[comp_key(s[4])] - mz_of[comp_key(scored[0][4])]) <= (0.02 if run.accurate else 0.15)]
         if scored[0][0] == 0 and rivals:
             row['notes'].append('isobaric compositions ' + ', '.join(comp_string(s[4]) for s in [scored[0]] + rivals))
@@ -652,7 +713,7 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
         _, p, _ = assigned[id(row)]
         k_dom = p['dominant']
         name, z, mz, prot = a['ions'][k_dom]
-        prot_mz = next((m for n, zz, m, pr in a['ions'] if pr and zz == z), mz)
+        prot_mz = next((m for n, zz, m, pr in a['ions'] if pr and zz == z and n.partition(' ')[2] == name.partition(' ')[2]), mz)
         here = {'Mass': prot_mz, 'charge': sign * z, 'RT': p['RT'], 'composition': comp_s, 'glycan': row['glycan']}
         reason = None
         if not p['distinct']:
@@ -746,7 +807,7 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
                     comp = None
             comp = comp or (composition_of(top1) if top1 else None)
             if comp is None:
-                alts = compositions_for_mz(pmz, run.mode, mod, mass_tag, sample_prep, glycan_class, charges = (pz,))
+                alts = compositions_for_mz(pmz, run.mode, mod, mass_tag, sample_prep, glycan_class, charges = (pz,), sialic_derivatization = sialic_derivatization)
                 comp = alts[0][0] if alts else None
             entry = {'Mass_source': pmz, 'RT_source': prt, 'glycan_source': top1, 'source': 'prediction', 'composition': comp_string(comp) if comp else ''}
             if comp is None:
@@ -769,7 +830,7 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
                 removed.append({**entry, 'reason': f'prediction not added: {describe_fragments(f)} as {comp_string(comp)}'})
                 continue
             name, z, mz, prot = a['ions'][p['dominant']]
-            prot_mz = next((m for n, zz, m, pr in a['ions'] if pr and zz == z), mz)
+            prot_mz = next((m for n, zz, m, pr in a['ions'] if pr and zz == z and n.partition(' ')[2] == name.partition(' ')[2]), mz)
             ms2_mz = sorted(run.prec[h] for v in p['ms2'].values() for h in v)
             valley = p['neighbour'] is not None and abs(run.rts[p['neighbour']] - p['RT']) <= TAIL_RT
             note = (f'{comp_string(comp)} {name}, distinct {"envelope peak" if run.ms1 is not None else "MS2 cluster (no MS1)"} at {p["RT"]:.2f}'
@@ -807,8 +868,8 @@ def audit(spectra_path, gt_path, glycan_class, run_name = None, modification = '
             k['note'] += f'; open: best library isomer {best[1]} at cos {best[0]:.2f} ({where}; {nxt})'
             if best[0] >= LIBRARY_REVIEW:
                 flag(k, 'library transfer near threshold', f'{best[1]} at pooled MS2 cos {best[0]:.2f} ({where}); {nxt}')
-    # Isobars in ion traps: Neu5Ac and 2 dHex, Neu5Gc and Hex + dHex differ by 1.02 Da, half an m/z unit at z = 2
-    if not run.accurate:
+    # Isobars in ion traps: Neu5Ac and 2 dHex, Neu5Gc and Hex + dHex differ by 1.02 Da, half an m/z unit at z = 2 (not where the sialic acids are derivatized)
+    if not run.accurate and sialic_derivatization is None:
         for k in kept:
             comp = dict(k['comp'])
             swaps = []
@@ -885,7 +946,7 @@ def main():
     parser.add_argument('gt')
     parser.add_argument('--glycan_class', required = True, choices = ['N', 'O', 'free', 'lipid'])
     parser.add_argument('--run', default = None, help = 'run column of the source GT (default: the spectra file stem)')
-    parser.add_argument('--modification', default = 'reduced', choices = ['reduced', '2AA', '2AB', 'procainamide', 'PA', 'custom'])
+    parser.add_argument('--modification', default = 'reduced', choices = ['reduced', '2AA', '2AB', 'procainamide', 'PA', 'GirardP', 'custom'])
     parser.add_argument('--mass_tag', type = float, default = 0.0)
     parser.add_argument('--sample_prep', default = 'underivatized', choices = ['underivatized', 'permethylated', 'peracetylated'])
     parser.add_argument('--output', default = None)
@@ -895,19 +956,25 @@ def main():
     parser.add_argument('--library_cache', default = str(Path.home() / '.cache' / 'candycrunch' / 'audit_gt_library.pkl'))
     parser.add_argument('--data_dir', default = str(DATA_DIR), help = 'test data folder whose curated GTs and .xlsx form the spectral library')
     parser.add_argument('--mode', default = None, choices = ['negative', 'positive'], help = 'ion mode, for spectra files that record none (Agilent mgf/xlsx)')
+    parser.add_argument('--carrier', default = None, help = 'the ion carrying the charge of the glycans in place of protons, as the source GT lists them, e.g. '
+                                                            'Na+ for [M+Na]+ rows of permethylated glycans (default: protons)')
     parser.add_argument('--rt_shift', type = float, default = None, help = 'fixed RT shift (apex - source RT) in place of the fitted one, e.g. 0 for a '
                                                                           'source whose RTs are the apexes of this run (MassHunter compound lists)')
     parser.add_argument('--max_charge', type = int, default = 3, help = 'highest charge searched for the compositions of open rows (the test set\'s max_charge)')
+    parser.add_argument('--sialic_derivatization', nargs = '+', default = None, help = 'sialic acid derivatization as glycowork names it: EEA, SALSA, GQ, ... '
+                                                                                         'or the products of a2-6 and a2-3 sialic acids, e.g. methylamide methylamide')
     args = parser.parse_args()
     gt_path = Path(args.gt)
     default = gt_path.stem[:-len('_source')] + '.csv' if gt_path.stem.endswith('_source') else gt_path.stem + '_audited.csv'
     output = Path(args.output) if args.output else gt_path.with_name(default)
     if output.resolve() == gt_path.resolve():
         sys.exit(f'{output} is the source GT; give another --output')
-    audited, removed, review, summary = audit(args.spectra, gt_path, args.glycan_class, run_name = args.run, modification = args.modification,
+    audited, removed, review, summary = audit(args.spectra, gt_path, args.glycan_class, run_name = args.run, modification = args.modification, carrier = args.carrier,
                                               mass_tag = args.mass_tag, sample_prep = args.sample_prep, predictions = args.predictions,
                                               rt_window = args.rt_window, library_cache = args.library_cache, data_dir = args.data_dir, lc = args.lc,
-                                              mode = args.mode, max_charge = args.max_charge, rt_shift = args.rt_shift)
+                                              mode = args.mode, max_charge = args.max_charge, rt_shift = args.rt_shift,
+                                              sialic_derivatization = args.sialic_derivatization if args.sialic_derivatization is None or len(args.sialic_derivatization) > 1 else
+                                              args.sialic_derivatization[0])
     audited.to_csv(output, index = False)
     removed.to_csv(output.with_name(output.stem + '_removed.csv'), index = False)
     review.to_csv(output.with_name(output.stem + '_review.csv'), index = False)

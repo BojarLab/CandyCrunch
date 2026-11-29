@@ -2605,6 +2605,36 @@ def test_mass_spec_helpers_from_glycopeptide_search():
     assert paired.index.tolist() == [3, 4] and paired.loc[3, 'paired_scan'] == 1 and paired.loc[4, 'paired_scan'] == 2 and paired.loc[3, 'paired_peak_d'] == {1.0: 1.0}
 
 
+def test_core_fucose_ratio():
+    from candycrunch.analysis import CORE_FUCOSE_RATIO, core_fucose_ratio
+    from glycowork.motif.tokenization import composition_to_mass, PROTON_MASS
+    peptide = 1000.0
+    hexnac, fucose = composition_to_mass({'HexNAc': 1}) - composition_to_mass({}), composition_to_mass({'dHex': 1}) - composition_to_mass({})
+    y1, y1f = peptide + hexnac + PROTON_MASS, peptide + hexnac + fucose + PROTON_MASS
+    # Core fucose: Y1F carries most of the Y1 ion, here at 1+ and 2+ of a 3+ precursor
+    core = {204.0867: 100.0, y1: 20.0, y1f: 30.0, (y1f + PROTON_MASS) / 2: 10.0}
+    assert np.isclose(core_fucose_ratio(core, peptide, 3), 40 / 60) and core_fucose_ratio(core, peptide, 3) > CORE_FUCOSE_RATIO
+    # Antennal fucose migrated onto a small part of it; a 2+ precursor reads 1+ fragments only
+    antennal = {204.0867: 100.0, y1: 40.0, y1f: 1.0, (y1f + PROTON_MASS) / 2: 50.0}
+    assert np.isclose(core_fucose_ratio(antennal, peptide, 2), 1 / 41) and core_fucose_ratio(antennal, peptide, 2) < CORE_FUCOSE_RATIO
+    # Too little of the Y1 ion to tell, and no spectrum
+    assert core_fucose_ratio({204.0867: 100.0, y1: 1.0}, peptide, 2) is None and core_fucose_ratio({}, peptide, 2) is None
+
+
+def test_antenna_fucose_ratio():
+    from candycrunch.analysis import ANTENNA_FUCOSE_RATIO, OXONIUM_IONS, antenna_fucose_ratio
+    lacnac, fucosylated = OXONIUM_IONS['HexHexNAc'], OXONIUM_IONS['HexHexNAcdHex']
+    assert np.isclose(lacnac, 366.1395, atol = 1e-3) and np.isclose(fucosylated, 512.1974, atol = 1e-3)
+    # Antennal fucose: the fucosylated B ion holds a large part of the LacNAc B ion
+    antennal = {204.0867: 100.0, lacnac: 60.0, fucosylated: 15.0}
+    assert np.isclose(antenna_fucose_ratio(antennal), 15 / 75) and antenna_fucose_ratio(antennal) >= ANTENNA_FUCOSE_RATIO
+    # A core fucose migrated onto a small part of it
+    core = {204.0867: 100.0, lacnac: 40.0, fucosylated: 1.0}
+    assert antenna_fucose_ratio(core) < ANTENNA_FUCOSE_RATIO
+    # Too little of either B ion to tell, and no spectrum
+    assert antenna_fucose_ratio({204.0867: 100.0, lacnac: 1.0}) is None and antenna_fucose_ratio({}) is None
+
+
 def test_cc_survey_scans(tmp_path, monkeypatch):
     # A .cc leaves out the survey scans past the last MS2 and its margin, and keeps a run of survey scans alone, whose .cc reads back without spectra
     ms1 = (np.arange(20.0), np.full(20, 500.0, dtype = np.float32), np.full(20, 1000.0, dtype = np.float32), np.arange(21, dtype = np.int64))
