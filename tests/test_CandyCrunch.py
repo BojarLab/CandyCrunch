@@ -1416,7 +1416,9 @@ def test_isotope_support_and_fragment_ratio():
                                'peak_d': {731.0: 100.0, 1113.0: 50.0}, 'annotation_score': 12.0, 'evidence': 'strong', 'adduct': None, 'top1_pred': g}
     rows = pd.DataFrame([row(disialyl, 2, 20.0, 20), row(monosialyl, 2, 20.0, 15), row(asialo, 2, 20.0, 5), row(wrong_charge, 3, 20.8, 2), row(on_13c, 2, 21.6, 1)]).set_index('m/z')
     out, _ = finalise_predictions(rows, False, 'negative', 'reduced', None, 300, 1.0, glycan_class = 'N', ms1 = ms1, accurate_ms1 = True, run_anion = False)
-    assert sorted(out['top1_pred']) == sorted([disialyl, monosialyl])
+    in_source = in_source_rows(out, True)
+    assert sorted(out['top1_pred'][~in_source]) == sorted([disialyl, monosialyl])
+    assert list(out['top1_pred'][in_source]) == [asialo] and out['notes'][in_source].iloc[0].startswith('Possible in-source fragment of ' + monosialyl)
 
 
 def test_glycosylaminitol_without_its_glycan():
