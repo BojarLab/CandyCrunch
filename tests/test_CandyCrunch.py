@@ -2637,6 +2637,20 @@ def test_antenna_fucose_ratio():
     assert antenna_fucose_ratio({204.0867: 100.0, lacnac: 1.0}) is None and antenna_fucose_ratio({}) is None
 
 
+def test_sialic_linkage_share():
+    from candycrunch.analysis import ALPHA23_SIALIC_SHARE, OXONIUM_IONS, sialic_linkage_share
+    hexnac, lacnac, dehydrated, neuac = (OXONIUM_IONS[k] for k in ('HexNAc', 'HexHexNAc', 'Neu5Ac-H2O', 'Neu5Ac'))
+    assert np.isclose(dehydrated, 274.0921, atol = 1e-3) and np.isclose(neuac, 292.1027, atol = 1e-3)
+    # alpha2-3: the Neu5Ac ions carry much of the oxonium signal
+    alpha23 = {hexnac: 100.0, lacnac: 60.0, dehydrated: 70.0, neuac: 50.0, 1000.0: 5.0}
+    assert np.isclose(sialic_linkage_share(alpha23), 120 / 280) and sialic_linkage_share(alpha23) > ALPHA23_SIALIC_SHARE
+    # alpha2-6: little of it
+    alpha26 = {hexnac: 100.0, lacnac: 90.0, dehydrated: 30.0, neuac: 15.0}
+    assert sialic_linkage_share(alpha26) < ALPHA23_SIALIC_SHARE
+    # Too little of the four ions to tell, and no spectrum
+    assert sialic_linkage_share({1500.0: 100.0, hexnac: 1.0}) is None and sialic_linkage_share({}) is None
+
+
 def test_cc_survey_scans(tmp_path, monkeypatch):
     # A .cc leaves out the survey scans past the last MS2 and its margin, and keeps a run of survey scans alone, whose .cc reads back without spectra
     ms1 = (np.arange(20.0), np.full(20, 500.0, dtype = np.float32), np.full(20, 1000.0, dtype = np.float32), np.arange(21, dtype = np.int64))

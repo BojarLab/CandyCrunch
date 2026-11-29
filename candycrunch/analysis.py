@@ -3972,6 +3972,41 @@ def antenna_fucose_ratio(fragment_masses, mass_threshold_ppm = 20, min_share = 0
     return float(fucosylated / (lacnac + fucosylated))
 
 
+# alpha2-3 sialic acid by its oxonium ions: a glycopeptide's share above ALPHA23_SIALIC_SHARE calls an alpha2-3-linked Neu5Ac, on precursors of SIALIC_LINKAGE_MIN_CHARGE
+# and above (at 2+ the classes overlap on glycopeptides). Synthetic H5N4S2 on Asn, fully alpha2-3 against fully alpha2-6 (Reiding lab, MSV000091172; NCE 20-40%): median share
+# at 2+ 0.41-0.43 against 0.17-0.31, per-spectrum AUC 1.000 on an Exploris 480, 0.80-0.87 on a Fusion; egg-yolk sialylglycopeptide (alpha2-6) 0.09-0.21. GLA from engineered
+# CHO cells (Clausen lab, PXD013140; Fusion, HCD 27%): ST6GAL1 knock-in with St3gal4/6 knockout (alpha2-6) median 0.27, CHO without ST6GAL1 (alpha2-3 only) 0.50, higher in all
+# 12 glycopeptides both carry. A glycopeptide's median over its spectra of 3+ and above, per run, above 0.4: GLA alpha2-3 85% of 88 called, GLA alpha2-6 2 of 20, IgG Fc
+# (alpha2-6 by biology; stepped HCD 30%) 0 of 182. A glycan carrying one sialic acid of each linkage reads between the classes, so a call means it carries an alpha2-3 one
+ALPHA23_SIALIC_SHARE = 0.4
+SIALIC_LINKAGE_MIN_CHARGE = 3
+
+
+def sialic_linkage_share(fragment_masses, mass_threshold_ppm = 20, min_share = 0.02):
+    """The share of a sialylated glycan's oxonium signal that its Neu5Ac ions carry, (Neu5Ac-H2O + Neu5Ac) / (Neu5Ac-H2O + Neu5Ac + HexNAc + HexHexNAc) (m/z 274.09,
+    292.10, 204.09, 366.14), in a collisional MS2 spectrum: alpha2-3-linked Neu5Ac yields more of its oxonium ions than alpha2-6-linked\n
+    | Arguments:
+    | :-
+    | fragment_masses (dict): a peak dictionary of m/z : intensity such as the peak_d of load_spectra_filepath
+    | mass_threshold_ppm (float): m/z tolerance in ppm; default:20
+    | min_share (float): the four ions as a share of the base peak below which the spectrum cannot tell; default:0.02\n
+    | Returns:
+    | :-
+    | Returns the share, from 0 to 1 (above ALPHA23_SIALIC_SHARE for an alpha2-3-linked Neu5Ac, on precursors of SIALIC_LINKAGE_MIN_CHARGE and above), or None where the four
+    | ions stay below min_share
+    """
+    # The ratio of Neu5Ac-H2O to Neu5Ac does not tell the linkages apart (AUC 0.17-0.80 on the synthetic pair): a linkage changes how much sialic oxonium forms, not its water loss
+    mzs, ints = np.array(list(fragment_masses), dtype = float), np.array(list(fragment_masses.values()), dtype = float)
+    if not len(ints) or ints.max() <= 0:
+        return None
+    at = lambda mz: ints[np.abs(mzs - mz) <= mz * mass_threshold_ppm * 1e-6].sum()
+    sialic = at(OXONIUM_IONS['Neu5Ac-H2O']) + at(OXONIUM_IONS['Neu5Ac'])
+    total = sialic + at(OXONIUM_IONS['HexNAc']) + at(OXONIUM_IONS['HexHexNAc'])
+    if total < min_share * ints.max():
+        return None
+    return float(sialic / total)
+
+
 def rank_glycopeptide_structures(peptide, modification_str, fragment_masses, intensities = None, charge = 2, structures = None,
                                  fragmentation_method = None, mass_threshold = 0.2, mass_threshold_ppm = 10, kingdom = 'Animalia',
                                  top_n_peaks = 150, max_candidates = 100, o_glycan_root = 'GalNAc', hexnac_penalty = 0.5, **kwargs):

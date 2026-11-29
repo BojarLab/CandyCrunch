@@ -6937,12 +6937,14 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                     df_out.iat[k, iso], df_out.iat[i, dm] = 1, False
                 elif frac >= 2 / 3:
                     df_out.iat[i, iso] = 1
-    if glycan_database is not None:
-        # Of a composition's candidate structures in a spectrum, the one a database structure went to above stands for the composition: the others only
-        # scored it (database_maps), and one of them explaining more fragments took the spectrum without a structure
-        keys = pd.Series([f'{s} {stringify_dict(c)}' if isinstance(c, dict) else '' for s, c in zip(df_out['spec_id'].values, df_out['composition'].values)])
-        named = (df_out['_pred'].values > 0)
-        df_out = df_out[named | ~keys.isin(set(keys[named])).values]
+    # Of a composition's rows in a spectrum, the one a structure went to above (the model's, a rescue's, or a database structure) stands for the composition,
+    # unless the choice below passes it over (doomed, below the floor, the wrong reading of an isobar pair): the others only scored the composition
+    # (database_maps, each database structure of it, or the row the model-structure rescue gave the composition of another), and one of them explaining
+    # more fragments took the spectrum without a structure (Hex7HexNAc4 [M-2H]2- 982.35, whose row with the model's structure explained 6 fragments and the
+    # row of another of its database structures 15)
+    keys = pd.Series([f'{s} {stringify_dict(c)}' if isinstance(c, dict) else '' for s, c in zip(df_out['spec_id'].values, df_out['composition'].values)])
+    named = (df_out['_pred'].values > 0) & ~(df_out['doomed'].values.astype(bool) | df_out['_below'].values.astype(bool) | (df_out['_iso'].values > 0))
+    df_out = df_out[(df_out['_pred'].values > 0) | ~keys.isin(set(keys[named])).values]
     df_out = df_out.sort_values(['spec_id', '_below', '_iso', 'doomed', '_sia', '_rank', '_pred', '_main'], ascending = [False, True, True, True, True, False, False, False]).groupby(
         'spec_id').first().drop(columns = ['_below', '_iso', 'doomed', '_sia', '_rank', '_pred', '_main', '_vocab'])
     # A sparse spectrum (at most 6 fragments, as an ion trap near its detection limit gives) can never pass crumbs_thresh, so it passes if at least two and 60%
