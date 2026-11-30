@@ -8117,7 +8117,9 @@ def filter_top_n_isomers(df_in, top_n = 5, rt_diff = 1.0):
     # Rank the isomer groups (categories) at each mass within each file: carrying a prediction first, then by abundance in that file, then by the number of
     # files they were seen in; a group stays if it is among the top_n of any file. One cap over all files dropped real isomers once more files brought more
     # groups, and compared intensities across files; ranking by the number of files first dropped a file's strongest isomers (22 spectra of A2G2S2 on PGC)
-    # for one-spectrum rows that another file shares. Groups without a prediction rank after the named ones and take what is left of top_n
+    # for one-spectrum rows that another file shares. Groups without a prediction take no place and stay, as their rows stay in a single run: finalise_predictions
+    # reports a peak by its composition where no structure fits, and the feature table keeps such a group where MS2 shows it. Capped after the named ones,
+    # a quarter of these rows went missing from batches of isomer-rich runs (15 isomer groups at one m/z of sialylated N-glycans on C18)
     keys = ['mass_label', 'category_label']
     cats = df_out.groupby(keys).agg(has_pred = ('top1_pred', lambda x: x.notna().any()), file_presences = ('condition_label', 'nunique')).reset_index()
     cats = df_out.groupby(keys + ['condition_label'])['rel_abundance'].sum().reset_index().merge(cats, on = keys)
@@ -8129,11 +8131,11 @@ def filter_top_n_isomers(df_in, top_n = 5, rt_diff = 1.0):
     for key in zip(df_out.mass_label, df_out.category_label, df_out.condition_label, df_out.top1_pred, df_out.RT):
         rows[key[:3]].append(key[3:])
     taken, counted, kept = defaultdict(list), defaultdict(int), []
-    for m, c, f in zip(cats.mass_label, cats.category_label, cats.condition_label):
+    for m, c, f, named in zip(cats.mass_label, cats.category_label, cats.condition_label, cats.has_pred):
         own = rows[(m, c, f)]
         copy_of_kept = all(isinstance(t, str) and any(t == t2 and abs(rt - rt2) <= rt_diff for t2, rt2 in taken[(m, f)]) for t, rt in own)
-        if copy_of_kept or counted[(m, f)] < top_n:
-            counted[(m, f)] += not copy_of_kept
+        if not named or copy_of_kept or counted[(m, f)] < top_n:
+            counted[(m, f)] += named and not copy_of_kept
             taken[(m, f)].extend(own)
             kept.append(True)
         else:
