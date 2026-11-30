@@ -1970,28 +1970,38 @@ def process_for_inference(df, glycan_class, mode = 'negative', modification = 'r
    | (1) the model inputs in batches of 256 (3-copy inputs first, then 1-copy inputs, each in input_id order)
    | (2) a preliminary df_out dataframe
    """
-    df = df.assign(glycan_type = glycan_class,
-                   mode = int(mode == 'negative'),
-                   lc = np.select([lc == 'PGC', lc == 'C18'], [0, 1], 2),
-                   modification = np.select([modification == 'reduced', modification == 'permethylated'], [0, 1], 2),
-                   trap = np.select([trap == 'linear', trap == 'orbitrap', trap == 'amazon'], [0, 1, 2], 3))
+    # (on the columns' arrays, the frame built once at the end: as columns of the frame, added and dropped again, the settings, RT2 and the inputs'
+    # bookkeeping were most of the time of a frame of few rows, such as one spectrum's candidates)
+    n = len(df)
+    glycan_type = np.full(n, glycan_class) if np.ndim(glycan_class) == 0 else np.asarray(glycan_class)
+    settings = [int(mode == 'negative'), int(np.select([lc == 'PGC', lc == 'C18'], [0, 1], 2)),
+                int(np.select([modification == 'reduced', modification == 'permethylated'], [0, 1], 2)),
+                int(np.select([trap == 'linear', trap == 'orbitrap', trap == 'amazon'], [0, 1, 2], 3))]
     # Retention time normalization
-    max_rt = max(max(df['RT'] if rt_cap is None else df['RT'][df['RT'] < rt_cap], default = 0), rt_max_default)
-    df['RT2'] = df['RT'] / max_rt
+    rts = df['RT'].to_numpy()
+    max_rt = max(max(rts if rt_cap is None else rts[rts < rt_cap], default = 0), rt_max_default)
+    rt2 = rts / max_rt
     # Candidate structures of one composition share spectrum and composition vector, i.e., the model input, so every distinct input is
     # predicted once (input_id points each row to its input)
     input_ids = {}
-    df['input_id'] = [input_ids.setdefault((s, tuple(v), t), len(input_ids)) for s, v, t in zip(df['spec_id'], df['compositional_vector'], df['glycan_type'])]
-    df['tta'] = True if tta_thresh is None else (df.groupby('spec_id')['annotation_score'].transform('max') > tta_thresh).values
-    df_in = df.drop_duplicates('input_id')
+    spec_ids = df['spec_id'].to_numpy()
+    ids = np.array([input_ids.setdefault((s, tuple(v), t), len(input_ids)) for s, v, t in zip(spec_ids, df['compositional_vector'], glycan_type)], dtype = np.int64)
+    if tta_thresh is None:
+        tta_rows = np.ones(n, dtype = bool)
+    else:
+        # (the best annotation score of each spectrum, NaN skipped, as groupby's max takes it)
+        codes, uniques = pd.factorize(spec_ids)
+        best = np.full(len(uniques), -np.inf)
+        np.fmax.at(best, codes, df['annotation_score'].to_numpy(dtype = float))
+        tta_rows = best[codes] > tta_thresh
+    # (the first row of each input, in row order, as drop_duplicates keeps them: input_ids numbers the inputs in that order)
+    first = np.sort(np.unique(ids, return_index = True)[1])
     # Dataloader generation
-    X = list(zip(df_in.binned_intensities.values.tolist(), df_in.mz_remainder.values.tolist(),
-                 df_in.compositional_vector.values.tolist(), df_in.glycan_type.values.tolist(),
-                 df_in.RT2.values.tolist(), df_in['mode'].values.tolist(), df_in.lc.values.tolist(),
-                 df_in.modification.values.tolist(), df_in.trap.values.tolist()))
+    X = [(b, r, v, t, x, *settings) for b, r, v, t, x in zip(df['binned_intensities'].to_numpy()[first].tolist(), df['mz_remainder'].to_numpy()[first].tolist(),
+                                                             df['compositional_vector'].to_numpy()[first].tolist(), glycan_type[first].tolist(), rt2[first].tolist())]
     # Test-time augmentation (3 augmented copies, aggregated by max; with CandyCrunch_CNN2 five did no better, two lost O-glycan sets) only where the
     # prediction can reach the output
-    tta = df_in['tta'].values
+    tta = tta_rows[first]
     # Each input's copies are augmented from a seed taken from its spectrum (binned intensities and remainders), so the augmentation of an input no
     # longer depends on how many inputs came before it: with one global random stream, a change adding or dropping a single candidate row
     # reshuffled the augmentation of every later input (up to 0.02 F1 per dataset), and comparisons needed several seeds. The global random states are
@@ -2018,10 +2028,10 @@ def process_for_inference(df, glycan_class, mode = 'negative', modification = 'r
     random.setstate(state[0])
     np.random.set_state(state[1])
     idx_col = 'm/z' if 'm/z' in df.columns else 'reducing_mass'
-    df = df.set_index(idx_col)
     drop_cols = ['mode', 'modification', 'trap', 'lc'] + ([] if keep_inputs else ['binned_intensities', 'mz_remainder', 'RT2', 'glycan_type'])
-    df = df.drop(drop_cols, axis = 1)
-    return batches, df
+    data = {c: df[c].to_numpy() for c in df.columns if c != idx_col and c not in drop_cols}
+    data.update(({'glycan_type': glycan_type, 'RT2': rt2} if keep_inputs else {}) | {'input_id': ids, 'tta': tta_rows})
+    return batches, pd.DataFrame(data, index = pd.Index(df[idx_col].to_numpy(), name = idx_col))
 
 
 def get_topk(batches, model, glycans, k = 25, temp = False, temperature = temperature):
@@ -2316,11 +2326,11 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
     clusters = []
     # Sort the dataframe by 'reducing_mass'/'m/z' and 'RT'
     idx_col = 'm/z' if 'm/z' in df.columns else 'reducing_mass'
-    df['rounded_mz'] = np.round(df[idx_col] * 2) / 2
-    df['rounded_RT'] = np.round(df['RT'], 1)
-    df = df.sort_values(by = ['rounded_mz', 'rounded_RT'])
-    rounded_mz = df['rounded_mz'].to_numpy()
-    df = df.drop(['rounded_mz', 'rounded_RT'], axis = 1)
+    # (one stable sort of the rounded arrays, the order sort_values gives by the two rounded columns, which no longer go into the caller's frame and out again)
+    rounded_all = np.round(df[idx_col].to_numpy(dtype = float) * 2) / 2
+    order = np.lexsort((np.round(df['RT'].to_numpy(dtype = float), 1), rounded_all))
+    df = df.iloc[order]
+    rounded_mz = rounded_all[order]
     # Initialize the first cluster
     mz_arr = df[idx_col].to_numpy()
     rt_arr = df['RT'].to_numpy()
@@ -2798,11 +2808,15 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
             rep_mz = min(cluster['m/z'])
             mean_rt = np.mean(cluster['RT'])
         mean_rt = cluster.get('xic_rt', mean_rt)
+        # The row's last columns (one frame made, not four or five columns added): the first and last retention time of the cluster's spectra (whether two
+        # clusters are one chromatographic peak), its own spectra, their RTs and m/z (training data re-pools subsets of them; references, not copies), and
+        # the MS3 spectra of its spectra
+        members = [(min(cluster['RT']), max(cluster['RT'])), list(cluster['peak_d']), list(cluster['RT']), list(cluster['m/z'])] + ([cluster['ms3']] if 'ms3' in df.columns else [])
         # The same spectra in the same order pool to the same spectrum (the cached entry keeps them, so their ids stay theirs)
         key = (tuple(map(id, cluster['peak_d'])), peak_tol, min_mz, max_mz, bin_num)
         if key in merged:
             _, peaks, binned_intensities, mz_remainder = merged[key]
-            condensed_data.append([rep_mz, mean_rt, highest_intensity, peaks, binned_intensities, mz_remainder, len(cluster['RT']), rep_charge])
+            condensed_data.append([rep_mz, mean_rt, highest_intensity, peaks, binned_intensities, mz_remainder, len(cluster['RT']), rep_charge] + members)
             continue
         # Cluster fragment peaks across spectra by mass proximity, then weight-average mass and sum intensity
         ms = np.fromiter((m for spec in cluster['peak_d'] for m in spec), float)
@@ -2897,20 +2911,9 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
         # Without MS1, the apex precursor intensity is the abundance: it tracks MS1 peak areas far better than summing or integrating
         # the precursor intensities of however many MS2 spectra dynamic exclusion happened to allow
         condensed_data.append(
-            [rep_mz, mean_rt, highest_intensity, peaks, binned_intensities, mz_remainder, num_spectra, rep_charge])
-    df_out = pd.DataFrame(condensed_data,
-                          columns = ['m/z', 'RT', 'intensity', 'peak_d', 'binned_intensities', 'mz_remainder',
-                                     'num_spectra', 'precursor_charge'], index = rows)
-    # First and last retention time of each cluster's spectra, to tell whether two clusters are one chromatographic peak
-    df_out['rt_range'] = [(min(c['RT']), max(c['RT'])) for c in clusters]
-    # Each cluster's own spectra and their RTs (training data re-pools subsets of them; references, not copies)
-    df_out['member_peaks'] = [list(c['peak_d']) for c in clusters]
-    df_out['member_rts'] = [list(c['RT']) for c in clusters]
-    df_out['member_mzs'] = [list(c['m/z']) for c in clusters]
-    # The MS3 spectra of all MS2 spectra in a cluster
-    if 'ms3' in df.columns:
-        df_out['ms3'] = [c['ms3'] for c in clusters]
-    return df_out
+            [rep_mz, mean_rt, highest_intensity, peaks, binned_intensities, mz_remainder, num_spectra, rep_charge] + members)
+    return pd.DataFrame(condensed_data, columns = ['m/z', 'RT', 'intensity', 'peak_d', 'binned_intensities', 'mz_remainder', 'num_spectra', 'precursor_charge',
+                                                   'rt_range', 'member_peaks', 'member_rts', 'member_mzs'] + (['ms3'] if 'ms3' in df.columns else []), index = rows)
 
 
 _TOPOLOGIES = {}
@@ -3089,9 +3092,15 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
                                                         sialic_derivatization = sialic_derivatization) + tag for x in comps_in])
             if masses is not None:
                 masses[(id(pool_df), fallback)] = (comps_in, comp_masses)
-        # (shifting the masses by a charge carrier or dividing them by a charge keeps their order, so one sort serves every such scenario)
-        by_comp_mass = np.argsort(comp_masses, kind = 'stable')
-        comps_with_none = [(x, pool_comp_map, pool_topo_map) for x in comps_in] + [None]
+        # (shifting the masses by a charge carrier or dividing them by a charge keeps their order, so one sort serves every such scenario; with masses, it and
+        # the compositions with their maps are kept too, as they depend only on the run's settings)
+        if masses is not None and (key := (id(pool_df), fallback, id(pool_comp_map), id(pool_topo_map), 'order')) in masses:
+            by_comp_mass, comps_with_none = masses[key]
+        else:
+            by_comp_mass = np.argsort(comp_masses, kind = 'stable')
+            comps_with_none = [(x, pool_comp_map, pool_topo_map) for x in comps_in] + [None]
+            if masses is not None:
+                masses[key] = (by_comp_mass, comps_with_none)
         # With accurate survey scans, a cross-class composition has to match the precursor m/z within ms1_ppm
         tolerances = ms1_ppm * red_masses / 1e6 if fallback and ms1_ppm else np.full(len(red_masses), mass_tolerance)
 
@@ -3099,8 +3108,9 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
             # The compositions within tolerance of each precursor, in composition order: the test of every precursor against every composition, but only
             # on the compositions in a window (slightly wider than the tolerance) of the sorted masses (by_mass: an order that sorts candidate_masses)
             by_mass = np.argsort(candidate_masses, kind = 'stable') if by_mass is None else by_mass
-            lo = np.searchsorted(candidate_masses[by_mass], red_masses - tolerances - 1e-6)
-            n = np.searchsorted(candidate_masses[by_mass], red_masses + tolerances + 1e-6, side = 'right') - lo
+            sorted_masses = candidate_masses[by_mass]
+            lo = np.searchsorted(sorted_masses, red_masses - tolerances - 1e-6)
+            n = np.searchsorted(sorted_masses, red_masses + tolerances + 1e-6, side = 'right') - lo
             row_idx = np.repeat(np.arange(len(red_masses)), n)
             comp_idx = by_mass[np.repeat(lo - np.cumsum(n) + n, n) + np.arange(n.sum())]
             hit = np.abs(candidate_masses[comp_idx] - red_masses[row_idx]) < tolerances[row_idx]
@@ -3158,15 +3168,22 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
             for pure in ((True, False) if carriers else (False, True)):
                 for _, adduct_mass in ions:
                     for charge in range(2, abs(max_charge) + 1):
-                        threshold = threshold_dict.get(charge, 9999)
-                        if pure:
-                            # All charge carriers are the adduct (no protons): m/z = (M + z×adduct) / z
-                            charged_adduct_masses = np.where(comp_masses + charge * adduct_mass > threshold, (comp_masses + charge * adduct_mass) / charge, 9999)
+                        # (the masked masses and their order depend only on the run's settings, so a caller's masses keeps them too)
+                        if masses is not None and (key := (id(pool_df), fallback, pure, adduct_mass, charge, mode)) in masses:
+                            charged_adduct_masses, by_mass = masses[key]
                         else:
-                            # Mask out compositions too small to realistically form multiply-charged adducts
-                            charged_adduct_masses = np.where(comp_masses + adduct_mass > threshold, (comp_masses + adduct_mass + (
-                                charge - 1) * (-PROTON_MASS if mode == 'negative' else PROTON_MASS)) / charge, 9999)
-                        comps_out = _update(_match_chunked(charged_adduct_masses), charge)
+                            threshold = threshold_dict.get(charge, 9999)
+                            if pure:
+                                # All charge carriers are the adduct (no protons): m/z = (M + z×adduct) / z
+                                charged_adduct_masses = np.where(comp_masses + charge * adduct_mass > threshold, (comp_masses + charge * adduct_mass) / charge, 9999)
+                            else:
+                                # Mask out compositions too small to realistically form multiply-charged adducts
+                                charged_adduct_masses = np.where(comp_masses + adduct_mass > threshold, (comp_masses + adduct_mass + (
+                                    charge - 1) * (-PROTON_MASS if mode == 'negative' else PROTON_MASS)) / charge, 9999)
+                            by_mass = np.argsort(charged_adduct_masses, kind = 'stable')
+                            if masses is not None:
+                                masses[key] = (charged_adduct_masses, by_mass)
+                        comps_out = _update(_match_chunked(charged_adduct_masses, by_mass), charge)
             return comps_out
 
         # The run's own charge carriers (adducts) explain its precursors first, in-class, and protons and the usual adducts fill what they leave (as a gap fill
@@ -3275,20 +3292,21 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
                      pool_topo_map.get(stringify_dict(plain_composition(comp)), [pool_comp_map[stringify_dict(plain_composition(comp))]])]
             candidate_data.append(([s if sialic_derivatization is None else fit_sialic_linkages(s, c, scoring = True) for s, c, _ in pairs], [c for _, c, _ in pairs],
                                    [z for _, _, z in pairs]))
-    df_in['candidate_structure'], df_in['composition'], df_in['charge'] = zip(*candidate_data)
-    df_in['cross_class'] = [bool(x[0]) and x[0][0][0][1] is not comp_struct_map for x in comps_out]
-    df_in['hexose_ladder'] = ladder
-    # One row per candidate (explode's rows and dtypes, without its per-call overhead)
-    df_in = df_in.iloc[np.repeat(np.arange(len(df_in)), [len(x[0]) for x in candidate_data])].reset_index(names = 'spec_id')
-    for k, col in enumerate(('candidate_structure', 'composition', 'charge')):
-        df_in[col] = pd.Series([v for x in candidate_data for v in x[k]], dtype = object)
-    df_in['charge'] = df_in['charge'].astype(float)
+    # One row per candidate, its spectrum's columns repeated (explode's rows and dtypes), made as one frame: the candidates' columns set on the caller's
+    # frame, its rows repeated and three columns replaced took most of the time of one spectrum's candidates
+    rep = np.repeat(np.arange(len(df_in)), [len(x[0]) for x in candidate_data])
+    new = {'candidate_structure': pd.Series([v for x in candidate_data for v in x[0]], dtype = object),
+           'composition': pd.Series([v for x in candidate_data for v in x[1]], dtype = object),
+           'charge': pd.Series([v for x in candidate_data for v in x[2]], dtype = object).astype(float),
+           'cross_class': pd.Series([bool(x[0]) and x[0][0][0][1] is not comp_struct_map for x in comps_out]).to_numpy()[rep],
+           'hexose_ladder': pd.Series(ladder).to_numpy()[rep]}
+    data = {'spec_id': df_in.index.to_numpy()[rep]}
+    for c in list(df_in.columns) + [c for c in new if c not in df_in.columns]:
+        data[c] = new[c] if c in new else (df_in[c].array.take(rep) if pd.api.types.is_extension_array_dtype(df_in[c].dtype) else df_in[c].to_numpy()[rep])
     # Build a fixed-length composition vector aligned to comp_vector_order for model input
-    df_in['compositional_vector'] = [
-        np.array([plain_composition(x).get(m, 0) for m in comp_vector_order]) if x else None
-        for x in df_in.composition
-    ]
-    return df_in
+    data['compositional_vector'] = pd.Series([np.array([plain_composition(x).get(m, 0) for m in comp_vector_order]) if x else None for x in new['composition']],
+                                             dtype = object)
+    return pd.DataFrame(data)
 
 
 def assign_annotation_scores_pooled(df_in, multiplier, mass_tag, mass_tolerance, modification = 'reduced',
@@ -3301,11 +3319,17 @@ def assign_annotation_scores_pooled(df_in, multiplier, mass_tag, mass_tolerance,
     decimals = 3 if fragment_ppm else 2 if fragment_tolerance < 0.1 else 1
     adduct_list = get_adduct_list(mode)
     idx_col = 'm/z' if 'm/z' in df_in.columns else 'reducing_mass'
-    unq_structs = df_in[df_in['candidate_structure'].notnull()].groupby('candidate_structure').first().reset_index()
     # Candidates of another reducing end (re_offset, see wrap_inference) are scored with their own reducing end
     offsets = df_in['re_offset'].values if 're_offset' in df_in.columns else np.zeros(len(df_in))
-    groups = df_in.groupby([df_in['candidate_structure'], offsets], sort = False).indices
-    comp_map = dict(zip(unq_structs.candidate_structure, unq_structs.composition))
+    # Each structure's rows (by reducing end, in the order the structures first come, as groupby(sort = False).indices) and its first composition (as
+    # groupby('candidate_structure').first() takes it), from one pass over the rows: the groupbys were a third of a few rows' scoring outside CandyCrumbs
+    groups, comp_map = {}, {}
+    for i, (glycan, comp, offset) in enumerate(zip(df_in['candidate_structure'].values, df_in['composition'].values, offsets)):
+        if not pd.isna(glycan):
+            groups.setdefault((glycan, offset), []).append(i)
+            if glycan not in comp_map and not (comp is None or comp != comp):
+                comp_map[glycan] = comp
+    groups = {k: np.array(v, dtype = np.intp) for k, v in groups.items()}
     charge_vals = np.asarray(df_in['charge'].values, dtype = float)
     mz_vals, peak_vals, spec_ids = df_in[idx_col].values, df_in['peak_d'].values, df_in['spec_id'].values
     scores_out, annotated_out, fragments_out, losses_out, share_out = np.zeros(len(df_in)), np.zeros(len(df_in)), np.zeros(len(df_in)), np.zeros(len(df_in)), np.zeros(len(df_in))
@@ -3433,11 +3457,16 @@ def assign_annotation_scores_pooled(df_in, multiplier, mass_tag, mass_tolerance,
     # charge-remote fragmentation leaves few, intense ions, so a spectrum whose strongest fragments are unexplained is another ion's (junk and tails near a
     # sulfated composition's mass passed on chance losses with 20-35% of their fragment intensity explained, the real glycans 40-99%). It is the best of
     # the composition's candidate structures, as which of them a row carries is incidental to the model's reading of it
-    explained = pd.Series(explained_out).groupby([spec_ids, [stringify_dict(c) if isinstance(c, dict) else '' for c in df_in['composition']]]).transform('max').values
+    keys = list(zip(spec_ids, [stringify_dict(c) if isinstance(c, dict) else '' for c in df_in['composition']]))
+    best = {}
+    for k, e in zip(keys, explained_out):
+        best[k] = max(best.get(k, e), e)
+    explained = np.array([best[k] for k in keys], dtype = float)
     losses_out[explained < 0.4] = 0
-    df_in['annotation_score'] = scores_out
-    df_in['annotated'], df_in['fragments'], df_in['losses'], df_in['annotated_share'] = annotated_out, fragments_out, losses_out, share_out
-    return df_in
+    # (the frame with its five score columns, made once)
+    data = {c: df_in[c].array if pd.api.types.is_extension_array_dtype(df_in[c].dtype) else df_in[c].to_numpy() for c in df_in.columns}
+    data.update(annotation_score = scores_out, annotated = annotated_out, fragments = fragments_out, losses = losses_out, annotated_share = share_out)
+    return pd.DataFrame(data, index = df_in.index)
 
 
 def deduplicate_predictions(df, mz_diff = 0.5, rt_diff = 1.0, mz_ppm = None):
@@ -4442,14 +4471,28 @@ def combine_charge_states(df_out, ms1 = None):
         partner_of = {}
 
         def one_peak(i, j):
-            # With survey scans that resolve isomers, a glycan's charge states co-elute on one MS1 peak: the lower charge's ion trace between the two
-            # rows holds no valley below half the lower of its ends (isomers 0.3-0.7 min apart on C18, each fragmented at one charge only, became one row)
+            # With survey scans that resolve isomers, a glycan's charge states co-elute on one MS1 peak of the lower charge's ion: from either row its
+            # trace climbs to a maximum, and the two maxima are one peak (no valley below 0.7 of the lower one between them, as condense_dataframe merges
+            # maxima). Isomers 0.3-0.7 min apart on C18, each fragmented at one charge only, had become one row; read only between the rows, the trace
+            # showed no valley either where one row stood at the foot of the other's peak (isomers 0.3-0.5 min apart on PGC, each at one charge: a z = 1
+            # row on its own maximum joined a z = 2 row where the z = 1 trace was a twentieth of that maximum)
             if ms1 is None or not len(ms1[0]):
                 return True
             a, b = sorted((pred_rows.at[i, 'RT'], pred_rows.at[j, 'RT']))
-            trace = ion_trace(ms1, mzs[i], (a + b) / 2, half_width = (b - a) / 2 + 0.02)
-            s = np.convolve(trace, np.ones(3) / 3, mode = 'valid') if len(trace) >= 5 else np.zeros(0)
-            return len(s) < 3 or s.min() >= 0.5 * min(s[0], s[-1])
+            half = (b - a) / 2 + 0.5
+            trace = ion_trace(ms1, mzs[i], (a + b) / 2, half_width = half)
+            if len(trace) < 5:
+                return True
+            s = np.convolve(np.pad(trace, 1, mode = 'edge'), np.ones(3) / 3, mode = 'valid')
+            t = ms1[0][np.searchsorted(ms1[0], (a + b) / 2 - half):][:len(s)]
+            tops = []
+            for r in (a, b):
+                k = int(np.argmin(np.abs(t - r)))
+                while 0 < k < len(s) - 1 and max(s[k - 1], s[k + 1]) > s[k]:
+                    k += 1 if s[k + 1] > s[k - 1] else -1
+                tops.append(k)
+            p, q = sorted(tops)
+            return s[p:q + 1].min() >= 0.7 * min(s[p], s[q])
 
         # ... and pairs of one ion form first: a glycan's (de)protonated ions and its adduct ions ([M+K+H]2+, [M+K+2H]3+) co-elute at every charge, and
         # a (de)protonated [M+3H]3+ joined the [M+H+K]2+ beside its [M+2H]2+, which then took the [M+K+2H]3+, so its two (de)protonated rows stayed apart
@@ -4710,7 +4753,13 @@ def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_cl
         df_out = impute(df_out, pred_thresh, mode = mode, modification = modification, mass_tag = mass_tag,
                         glycan_class = glycan_class, sample_prep = sample_prep, sialic_derivatization = sialic_derivatization, filter_out = filter_out)
     try:
-        df_out = filter_delayed_rts(df_out, mass_tolerance)
+        # Not for free reducing ends with accurate survey scans (trust_header_charge) and MS2 (fragment_tolerance), whose clusters condense_dataframe
+        # regroups by the peaks of their MS1 trace, a spectrum on a peak above its background a cluster of its own: there a row 10 min after another of
+        # its structure is a peak of its own, an isomer (PGC elutes the trisialylated isomers and anomers of a run 15-25 min apart, which the model names
+        # by one hedged structure, each fragmented once or twice), no delayed copy of the first. Ion-trap MS2 fragments a precursor along its tails,
+        # whose delayed rows stay copies (labelled and reduced ends are not regrouped: PGC tails 10-30 min after their glycan's peak)
+        if not (trust_header_charge and modification is None and not mass_tag and fragment_tolerance is not None):
+            df_out = filter_delayed_rts(df_out, mass_tolerance)
         df_out = Ac_follows_Gc(df_out)
     except ValueError:
         pass
@@ -5057,7 +5106,11 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
             # it with a valley below half towards a higher point), on its trace smoothed in time over the DDA span (0.05 min, at least 0.7 of the local
             # survey interval, which varies 30-fold in ion-trap methods), and its ion must be no background ion, at a quarter of that peak's height or
             # more during less than 0.25 of the span (an aminoxyTMT run's late glycans: at most 0.11; a contaminant fragmented 2164 times over a
-            # run 0.74, wash readings of milk oligosaccharides and permethylated glycans 0.5-1.0)
+            # run 0.74, wash readings of milk oligosaccharides and permethylated glycans 0.5-1.0). With accurate survey scans, whose trace holds only the
+            # ion's own isotopes, an ion is background only where the trace's median over the span (weighted by the survey intervals) reaches a quarter
+            # of that peak: a quarter of the span cut the late trisialylated isomers of PGC N-glycan runs (0.27-0.28), whose own earlier isomers stand
+            # above a quarter of their small late peak for that long while the trace's median is 0. Ion-trap survey windows, a merged envelope over
+            # 1.6 m/z, keep the quarter: there the median let through late wash readings (N-glycans in O-glycan runs, high-mannose glycans) at 0.25-0.5
             late = [i for i in range(len(df_out)) if late_window is not None and late_window[0] is not None and rts[i] >= late_window[0] and comps[i] is not None]
             # (its peak on the survey scans up to 2 min past the last MS2, as a glycan's apex can follow the last MS2 triggered on it)
             s0, s1 = (np.searchsorted(ms1[0], late_window[1]), np.searchsorted(ms1[0], late_window[2] + 2, side = 'right')) if late else (0, 0)
@@ -5091,7 +5144,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                         valley = max((sm[min(j, h[0]):max(j, h[0]) + 1].min() / sm[j] for h in higher), default = 0)
                         if sm[j] >= 2 * med or (sm[j] >= med and valley < 0.5):
                             height = max(height, sm[j])
-                    if height <= 0 or dt[(sm >= 0.25 * height) & span].sum() >= 0.25 * dt[span].sum():
+                    if height <= 0 or dt[(sm >= 0.25 * height) & span].sum() >= (0.5 if accurate_ms1 else 0.25) * dt[span].sum():
                         orphans.add(i)
             # With accurate survey scans an adduct row ([M+Na]+, [M+Li]+ of permethylated glycans, the run's main ion) is placed and tested on its own ion,
             # with the rows of its composition, charge and adduct: skipped, its spectra on the flanks of peaks and in background stayed rows, which a model
@@ -5317,8 +5370,14 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
     if accurate_ms1 and len(df_out) > 1:
         # The instrument's monoisotopic pick of a large multiply charged glycan is sometimes its 13C peak, which then reads as a composition one or two isotope
         # spacings heavier (HexNAc7Hex8Neu5Ac2 for the M+2 of HexNAc5Hex6dHex1Neu5Ac4, 1.3 mDa apart), while a co-eluting charge state of the glycan shows its
-        # true mass: such a row joins the row of that charge state (within 20 ppm of its neutral mass plus the spacings), whose abundance and spectra it adds
+        # true mass: such a row joins the row of that charge state (within 20 ppm of its neutral mass plus the spacings), whose abundance and spectra it adds.
+        # Only if it lies nearer that position than the 1.02 Da isobar's (two dHex for a Neu5Ac, Hex + dHex for a Neu5Gc, 1.0204 Da instead of 1.0034:
+        # 8 ppm at 2.1 kDa, inside the 20 ppm), which is another glycan: a difucosylated N-glycan's [M+2H]2+ on its own PGC peak 0.5 min before its
+        # sialylated isobar's [M+3H]3+ was folded into that row as its 13C peak. Only where the precursors were refined on the survey scans that were read
+        # (read from the MS2 headers alone, an xlsx of standards, the 13C picks of a sialylated glycan scatter across the midpoint of the two positions),
+        # and for underivatized sialic acids, as permethylation or a sialic acid derivatization moves the isobars 13 Da or more apart
         sign = -1 if mode == 'negative' else 1
+        refined = ms1 is not None and len(ms1[0]) > 0 and sample_prep == 'underivatized' and sialic_derivatization is None
         zs = np.abs(df_out['charge'].values)
         neutral = (df_out.index.values - sign * PROTON_MASS) * zs
         rts = df_out['RT'].values
@@ -5326,7 +5385,8 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         folded = set()
         for i in range(len(df_out)):
             partners = [j for j in range(len(df_out)) if j != i and j not in folded and zs[j] != zs[i] and abs(rts[j] - rts[i]) < rt_diff and any(
-                abs(neutral[i] - n * ISOTOPE_SPACING - neutral[j]) <= 2e-5 * neutral[i] for n in (1, 2))]
+                abs(neutral[i] - n * ISOTOPE_SPACING - neutral[j]) <= 2e-5 * neutral[i] and (not refined or abs(neutral[i] - n * ISOTOPE_SPACING - neutral[j]) <
+                abs(neutral[i] - (n - 1) * ISOTOPE_SPACING - 1.0204 - neutral[j])) for n in (1, 2))]
             if partners:
                 j = min(partners, key = lambda j: abs(rts[j] - rts[i]))
                 df_out.iat[j, ab] += df_out.iat[i, ab]

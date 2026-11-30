@@ -17,6 +17,7 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 import numpy as np
 import pandas as pd
+from threadpoolctl import threadpool_limits
 from glycowork.motif.processing import canonicalize_composition, is_composition, rescue_glycans, get_class
 from glycowork.motif.tokenization import map_to_basic as glycowork_map_to_basic, HYDROGEN_MASS, PROTON_MASS, ELECTRON_MASS, calculate_adduct_mass, \
     composition_to_mass, glycan_to_composition, get_core, get_modification, compositions_to_structures, AMINO_ACID_FORMULAS, PEPTIDE_MODIFICATIONS, \
@@ -5354,8 +5355,13 @@ def _semi_supervised_svm(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs
     allowed = [0] * Z.shape[1] if signs is None else list(signs)
     _, j, sign = max((_targets_at(sign * Z[:, j], decoy, fdr), j, sign) for j in range(Z.shape[1]) for sign in (1, -1) if allowed[j] in (0, sign))
     scores, w, b = sign * Z[:, j], np.eye(Z.shape[1])[j] * sign, 0.0
+    previous = None
     for iteration in range(iterations):
         positive = ~decoy & (_qvalues_of(scores, decoy) <= fdr)
+        # the same positives as the iteration before train the same models, and every later iteration would repeat it
+        if previous is not None and np.array_equal(positive, previous):
+            break
+        previous = positive
         train = positive | decoy
         best = (-1, None)
         for c in c_pos:
@@ -5375,8 +5381,15 @@ def _semi_supervised_svm(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs
     return w, b
 
 
+def _fold_model(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs):
+    """_semi_supervised_svm of one fold, in this process or a pool's, BLAS on one thread: the products of rescoring are small, so its threads cost more than they save
+    (the results are the same)"""
+    with threadpool_limits(1):
+        return _semi_supervised_svm(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs)
+
+
 def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iterations = 10, c_pos = (0.1, 1.0, 10.0), c_ratios = (1.0, 3.0, 10.0), min_decoys = 100, seed = 1,
-                 details = None, signs = None):
+                 details = None, signs = None, pool_map = None):
     """Percolator-style semi-supervised rescoring of top hits (one per spectrum; Kall et al., Nat Methods 2007): a linear SVM learns from the targets at fdr and all decoys
     which combination of features separates them, cross-validated so that no hit is scored by a model that saw it\n
     | Arguments:
@@ -5393,7 +5406,9 @@ def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iteration
     | seed (int): seed of the fold assignment; default:1
     | details (list): if a list, receives one dict per fold: 'weights' (on standardized features), 'intercept', 'kept' (False where the fallback column was kept)
     | signs (list): per feature, 1 if it may only raise a score (evidence), -1 if it may only lower it (e.g., a mass error), 0 if free; without it every weight is free. A free
-    |             feature that overlaps others (a count the score already holds) can take an inverted weight and reward a hit for missing evidence; default:None\n
+    |             feature that overlaps others (a count the score already holds) can take an inverted weight and reward a hit for missing evidence; default:None
+    | pool_map (callable): a map such as a process pool's map or imap, which trains the folds' models side by side, with the same results; default:None (one after the
+    |             other in this process)\n
     | Returns:
     | :-
     | Returns an array of scores on one scale across folds (each fold's fdr cut at 0, its decoys' median at -1), or None with fewer than min_decoys decoys
@@ -5406,20 +5421,22 @@ def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iteration
     sd = X.std(axis = 0)
     Z = (X - X.mean(axis = 0)) / np.where(sd > 0, sd, 1.0)
     fold = np.random.default_rng(seed).integers(0, folds, len(Z))
+    jobs = [(_fold_model, (Z[fold != k], decoy[fold != k], fdr, iterations, c_pos, c_ratios, seed + k, signs), {}) for k in range(folds)]
+    models = list((pool_map or map)(_run_job, jobs))
     out = np.empty(len(Z))
-    for k in range(folds):
-        train, test = fold != k, fold == k
-        w, b = _semi_supervised_svm(Z[train], decoy[train], fdr, iterations, c_pos, c_ratios, seed + k, signs)
-        kept = _targets_at(Z[train] @ w + b, decoy[train], fdr) >= _targets_at(Z[train, fallback], decoy[train], fdr)
-        if not kept:
-            w, b = np.eye(Z.shape[1])[fallback], 0.0
-        trained = Z[train] @ w + b
-        q = _qvalues_of(trained, decoy[train])
-        found = (q <= fdr) & ~decoy[train]
-        cut = trained[found].min() if found.any() else np.median(trained[~decoy[train]])
-        out[test] = (Z[test] @ w + b - cut) / max(cut - np.median(trained[decoy[train]]), 1e-9)
-        if details is not None:
-            details.append({'weights': w, 'intercept': b, 'kept': bool(kept)})
+    with threadpool_limits(1):
+        for k, (w, b) in enumerate(models):
+            train, test = fold != k, fold == k
+            kept = _targets_at(Z[train] @ w + b, decoy[train], fdr) >= _targets_at(Z[train, fallback], decoy[train], fdr)
+            if not kept:
+                w, b = np.eye(Z.shape[1])[fallback], 0.0
+            trained = Z[train] @ w + b
+            q = _qvalues_of(trained, decoy[train])
+            found = (q <= fdr) & ~decoy[train]
+            cut = trained[found].min() if found.any() else np.median(trained[~decoy[train]])
+            out[test] = (Z[test] @ w + b - cut) / max(cut - np.median(trained[decoy[train]]), 1e-9)
+            if details is not None:
+                details.append({'weights': w, 'intercept': b, 'kept': bool(kept)})
     return out
 
 

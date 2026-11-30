@@ -2691,6 +2691,10 @@ def test_rescore_psms():
     assert all(d['weights'][3] < 0 for d in free) and all(d['weights'][3] == 0 for d in signed)
     # too few decoys to learn from
     assert rescore_psms(X[:3050], decoy[:3050]) is None
+    # the folds' models trained side by side give the same scores, bit for bit
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(3) as pool:
+        assert np.array_equal(rescore_psms(X, decoy, pool_map = pool.map), learned)
 
 
 

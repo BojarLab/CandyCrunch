@@ -31,6 +31,7 @@ dependencies = [
     "glycowork>=1.12.0",
     "networkx",
     "scipy",
+    "threadpoolctl",
     "torch>=2.3,<3; (platform_system != 'Darwin' or platform_machine != 'x86_64') and platform_system != 'Emscripten'",
     "torch>=2.2,<2.3; platform_system == 'Darwin' and platform_machine == 'x86_64'",
     "onnxruntime>=1.30; platform_system != 'Emscripten' and (platform_system != 'Darwin' or platform_machine != 'x86_64')",
