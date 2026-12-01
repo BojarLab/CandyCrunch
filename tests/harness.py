@@ -28,7 +28,7 @@ trace, metric), 'memory' (the process's GB so far) and 'peaks'/'fps' (every grou
 false positive), which tests/harness_diff.py compares between two runs.
 
 Trace (stage where each ground-truth peak was lost, in pipeline order): no_ms2 (no MS2 spectrum within 0.5 m/z and 1 min, or none of the glycan (on ion-trap
-survey scans: of the ion) on its own MS1 maximum and those of the glycan within 1 min nearer other peaks), no_cluster, composition_not_candidate,
+survey scans: of the ion) on its own MS1 maximum and those of the glycan within 1 min on or nearer other peaks of it), no_cluster, composition_not_candidate,
 model_no_composition (no structure of the composition in the model's raw top 25), below_pred_thresh (in the top 25, but no prediction survives
 pred_thresh / the class veto), domain_filter, other_composition_chosen (the spectrum is reported with another composition), crumbs_gate, deduplicated,
 finalize (ppm / RT / merge steps), matched_elsewhere (a reported row is near, but the one-to-one matching gave it to another peak or it lies just outside the
@@ -740,7 +740,9 @@ def trace_file(captured, preds, gt, rt_col, sign = -1, vocabulary = None):
     gt_z = gt['charge'].values.astype(float) if 'charge' in gt.columns else np.full(len(gt), float(sign))
     loaded = captured.get('loaded', pd.DataFrame(columns = ['m/z', 'RT']))
     lmz = loaded['m/z' if 'm/z' in loaded.columns else 'reducing_mass'].values
-    lz = loaded['precursor_charge'].values.astype(float) if 'precursor_charge' in loaded.columns else np.full(len(loaded), np.nan)
+    # (loaders keep the instrument's charge unsigned: it takes the run's polarity, or the singly charged equivalent of a negative ion at z >= 2 reads
+    # 2 (z - 1) protons light, and the 1-min rule never paired a peak with MS2 of its glycan at another charge but paired some with other ions)
+    lz = sign * np.abs(loaded['precursor_charge'].values.astype(float)) if 'precursor_charge' in loaded.columns else np.full(len(loaded), np.nan)
     # The MS2 of a peak's ion within 1 min may all lie on another maximum of the ion (an isomer, a tail), where the pipeline reports them, while the
     # peak itself was never fragmented. Its own maximum is found as tests/audit_gt.py finds it (its Run reads a file: here it takes the spectra
     # wrap_inference loaded, without the MS2 peaks it does not need, and the module's loader is put back once it has)
@@ -802,6 +804,19 @@ def trace_file(captured, preds, gt, rt_col, sign = -1, vocabulary = None):
             if isinstance(p, list) and p and (comp is None or any(gt_comp(x[0]) == comp for x in p)):
                 return True
         return False
+
+    def glycan_ms2(gmz, gzz):
+        # MS2 of a peak's glycan in accurate runs (20 ppm after the run's shift, in the polarity of its own charge: at M or the 13C peak at any charge,
+        # at its own charge also at the 13C2 / 13C3 peaks, which instruments pick as the monoisotopic m/z of large glycans while still isolating the
+        # glycan; a peak without a charge also at the 13C peak of its m/z read at another charge, which for a peak with one is another glycan's ion)
+        z = int(abs(gzz)) if gzz == gzz and gzz else 1
+        m1, pol = z1(np.array([gmz]), np.array([gzz]), sign)[0], np.sign(gzz) if gzz == gzz and gzz else sign
+        ions = np.array([(m1 + (k - 1) * pol * PROTON_MASS) / k + j * ISOTOPE_SPACING / k for k in range(1, 5) for j in (0, 1)] + [gmz + j * ISOTOPE_SPACING / z for j in (2, 3)]
+                        + ([gmz + ISOTOPE_SPACING / k for k in range(1, 5)] if gzz != gzz or not gzz else []))
+        # (a mass given to fewer decimals, 0.1 in some maps, lies anywhere within half its last digit)
+        digits = next(d for d in range(5) if abs(gmz - round(gmz, d)) < 1e-6 or d == 4)
+        return (np.abs(lmz[:, None] - ions * (1 + shift)) <= np.maximum(2e-5 * ions, 0.01) + 0.5 * 10.0 ** -digits).any(1)
+
     for i, g in gt.iterrows():
         gmz, grt, gzz, glycan = g['Mass'], g[rt_col], gt_z[i], g['glycan'] if isinstance(g['glycan'], str) else None
         comp = gt_comp(glycan)
@@ -834,39 +849,45 @@ def trace_file(captured, preds, gt, rt_col, sign = -1, vocabulary = None):
         hit = near(lmz, lrt, lz, gmz, grt, gzz, sign = sign)
         fragmented = hit.any()
         if fragmented and run is not None:
-            # never fragmented also when no MS2 of its glycan (20 ppm after the run's shift, in the polarity of its own charge: at M or the 13C peak at
-            # any charge, at its own charge also at the 13C2 / 13C3 peaks, which instruments pick as the monoisotopic m/z of large glycans while still
-            # isolating the glycan; also at the 13C peak of its m/z read at another charge, as the metric matches m/z whatever the ground truth's
-            # charge) lies in the half-height window of its own MS1 maximum, the one nearest it within 0.3 min, and every MS2 of its glycan within
-            # 0.5 m/z and 1 min lies nearer (in RT) to another ground-truth peak the metric could match a row there to. MS2 of another ion within
-            # 0.5 m/z (another glycan, or an isotope of one, which accurate survey scans resolve from this one) do not count: the pipeline reports them
-            # at their own mass. A peak without a maximum, or with spectra of its glycan nearer to it than to any other peak, keeps the 1-min rule: its
-            # ground-truth RT up to 1 min off its peak, or its mass given to 0.1, put the maximum beside its own MS2, and the metric still matches it
-            # to a row there. Ion-trap survey scans merge an ion's isotopes, and their MS2 read the precursor 0.1-0.4 m/z off: the maximum is read on the
-            # envelope as audit_gt reads it (M-0.3 to M+1.3, per isotope where the trap resolves them), and every MS2 of the 1-min rule counts as its own
+            # never fragmented also when no MS2 of its glycan (glycan_ms2) lies in the half-height window of its own MS1 maximum, the one nearest it
+            # within 0.3 min, and every MS2 of its glycan within 0.5 m/z and 1 min lies on another peak of the glycan (in the half-height window of the
+            # maximum nearest another ground-truth peak of it, at any charge) or nearer (in RT) to another ground-truth peak of the glycan, or of an
+            # ion its m/z is also one of (the identity the survey scans cannot settle). MS2 of another ion within 0.5 m/z (another glycan, or an
+            # isotope of one, which accurate survey scans resolve from this one) do not count, nor do other ions' peaks take its MS2: the pipeline
+            # reports each at its own mass. A peak without a maximum, or with spectra of its glycan nearer to it than to any other such peak, keeps the
+            # 1-min rule through MS2 of its glycan: its ground-truth RT up to 1 min off its peak, or its mass given to 0.1, put the maximum beside its
+            # own MS2, and the metric still matches it to a row there. Ion-trap survey scans merge an ion's isotopes, and their MS2 read the precursor
+            # 0.1-0.4 m/z off: the maximum is read on the envelope as audit_gt reads it (M-0.3 to M+1.3, per isotope where the trap resolves them),
+            # every MS2 of the 1-min rule counts as its own, and off the glycan's other peaks it goes to any ground-truth peak of the rule nearer in RT
             z, tol = int(abs(gzz)) if gzz == gzz and gzz else 1, max(2e-5 * gmz, 0.01)
             trace = sum(run.trace(gmz + j * ISOTOPE_SPACING / z - tol, gmz + j * ISOTOPE_SPACING / z + tol) for j in range(3)) if accurate else run.envelope(gmz, z)
-            mx = sorted((m for m in run.maxima(trace) if abs(m['RT'] - grt) <= 0.3), key = lambda m: abs(m['RT'] - grt))
+            maxima = run.maxima(trace)
+            mx = sorted((m for m in maxima if abs(m['RT'] - grt) <= 0.3), key = lambda m: abs(m['RT'] - grt))
+            own = glycan_ms2(gmz, gzz) if accurate else hit
             if mx:
-                own = hit
-                if accurate:
-                    m1, pol = z1(np.array([gmz]), np.array([gzz]), sign)[0], np.sign(gzz) if gzz == gzz and gzz else sign
-                    ions = np.array([(m1 + (k - 1) * pol * PROTON_MASS) / k + j * ISOTOPE_SPACING / k for k in range(1, 5) for j in (0, 1)] + [gmz + j * ISOTOPE_SPACING / z for j in (2, 3)]
-                                    + [gmz + ISOTOPE_SPACING / k for k in range(1, 5)])
-                    # (a mass given to fewer decimals, 0.1 in some maps, lies anywhere within half its last digit)
-                    digits = next(d for d in range(5) if abs(gmz - round(gmz, d)) < 1e-6 or d == 4)
-                    own = (np.abs(lmz[:, None] - ions * (1 + shift)) <= np.maximum(2e-5 * ions, 0.01) + 0.5 * 10.0 ** -digits).any(1)
                 fragmented = (own & (lrt >= mx[0]['window'][0]) & (lrt <= mx[0]['window'][1])).any()
                 if not fragmented:
+                    # (its glycan's other peaks: a singly charged equivalent within 20 ppm and half the last digit of a mass given to 0.1)
+                    g1 = z1(gt['Mass'].values, gt_z, sign)
+                    same = np.abs(g1 - g1[i]) <= max(2e-5 * g1[i], 0.01) + 0.05
                     nearer = np.zeros(hit.sum(), dtype = bool)
                     for k, (mk, rk, zk) in enumerate(zip(gt['Mass'], gt[rt_col], gt_z)):
-                        if k != i:
-                            nearer |= near(lmz[hit], lrt[hit], lz[hit], mk, rk, zk, sign = sign) & (np.abs(lrt[hit] - rk) < np.abs(lrt[hit] - grt))
+                        if k == i:
+                            continue
+                        peak = sorted((m for m in maxima if abs(m['RT'] - rk) <= 0.3), key = lambda m: abs(m['RT'] - rk)) if same[k] else []
+                        if peak:
+                            nearer |= (lrt[hit] >= peak[0]['window'][0]) & (lrt[hit] <= peak[0]['window'][1])
+                        theirs = near(lmz[hit], lrt[hit], lz[hit], mk, rk, zk, sign = sign)
+                        if accurate and not same[k] and theirs.any():
+                            theirs &= glycan_ms2(mk, zk)[hit]
+                        nearer |= (same[k] | theirs if accurate else theirs) & (np.abs(lrt[hit] - rk) < np.abs(lrt[hit] - grt))
                     fragmented = (own[hit] & ~nearer).any()
+            elif accurate:
+                fragmented = own[hit].any()
         if not fragmented:
             stage = 'no_ms2'
         # (clusters with their charge, as the spectra above: a row whose ion was fragmented at another charge has its cluster there)
-        elif not near(cmz, cond['RT'].values, pd.to_numeric(cond['precursor_charge'], errors = 'coerce').values if 'precursor_charge' in cond.columns else np.full(len(cond), np.nan),
+        elif not near(cmz, cond['RT'].values, sign * np.abs(pd.to_numeric(cond['precursor_charge'], errors = 'coerce').values) if 'precursor_charge' in cond.columns else np.full(len(cond), np.nan),
                       gmz, grt, gzz, sign = sign).any():
             stage = 'no_cluster'
         else:

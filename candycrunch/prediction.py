@@ -3255,6 +3255,32 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
         mz, peaks, x[1], 0.75 * mass_tolerance)] if x[0] and x[1] >= 2 and kc is None and x[0][0][0][1] is comp_struct_map else e
              for e, x, m_all, kc, mz, peaks in zip(extra, comps_out, multi_all, known_charges, red_masses, df_in['peak_d'])]
     extra = [e + a if x[0] and not lad else [] for e, a, x, lad in zip(extra, alts, comps_out, ladder)]
+    # Without accurate survey scans the instrument's charge state can be one too low: ion traps whose survey scans do not resolve z = 3 isotopes read
+    # tetrasialylated [M-3H]3- N-glycans as z = 2, so their compositions were never candidates. A fragment above the precursor m/z carries fewer charges than
+    # the precursor, so one whose own isotope peaks lie 1 / q apart (two more peaks, each 0.15-1.5x the one before; the fragment among the 30 most intense at
+    # >= 3% of the base peak, and fitting into a precursor of charge q + 1) proves a charge above q: such a spectrum also gets the in-class compositions at
+    # charge q + 1, and the annotation scores decide (Hex7HexNAc6Neu5Ac4dHex2 [M-3H]3- 1275.45 read as z = 2, its [M-Neu5Ac2-2H]2- ion 1622.5-1623.5 above it).
+    # Its header charge stays a candidate: a z = 2 precursor co-isolated with a z = 3 ion of another glycan shows the same ladder
+    if not ms1_ppm:
+        for i, (m_all, kc, mz, peaks) in enumerate(zip(multi_all, known_charges, red_masses, df_in['peak_d'])):
+            if kc is None or ladder[i] or not isinstance(peaks, dict) or not peaks:
+                continue
+            base, proved = max(peaks.values()), 0
+            for j, y in sorted(peaks.items(), key = lambda p: p[1], reverse = True)[:30]:
+                if j <= mz + 0.5 or y < 0.03 * base:
+                    continue
+                for q in range(abs(max_charge) - 1, abs(kc) - 1, -1):
+                    steps, prev = 0, y
+                    for k in (1, 2):
+                        w = max([v for m, v in peaks.items() if abs(m - j - k * ISOTOPE_SPACING / q) <= 0.08], default = 0)
+                        if not 0.15 * prev <= w <= 1.5 * prev:
+                            break
+                        steps, prev = k, w
+                    if steps == 2 and j * q <= mz * (q + 1) + 2:
+                        proved = max(proved, q + 1)
+                        break
+            if proved and proved in m_all and all(z != proved for _, z in extra[i]):
+                extra[i].append((m_all[proved], proved))
     # Compositions that no database of the run's taxon holds but the model's vocabulary does (vocabulary: database, composition map and topology map of its
     # structures, learned from labeled runs) join a spectrum only at a charge state that its fragments prove, by at least two pairs of a B/C ion and its
     # complement and more than at the charge it was read at, and where no in-class database composition fits its m/z; the annotation scores decide. The
@@ -5097,7 +5123,9 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
             # below 0.7 of its maximum separates them. Isomers keep their rows where a valley separates them, co-eluting ones where the model names them
             # apart (the ground-truth audit's looser tail, down to 0.3 with an MS2 cosine >= 0.8, took real later isomers, whose spectra are as alike)
             # Accurate survey scans give condense_dataframe real precursor intensities to cut at, so its rows there are isomers that elute as shoulders of
-            # one MS1 peak (high-mannose and sialyl linkage isomers, which the model names alike), and they stay; only the orphan test below runs there
+            # one MS1 peak (high-mannose and sialyl linkage isomers, which the model names alike), and they stay; only the orphan test below runs there.
+            # Not for permethylated glycans, whose isomers C18 separates by minutes (as the tail fold below has it) while their peaks are 2-3 min wide
+            # and DDA re-triggers them every half minute, each trigger a row of the same structure on the same peak
             shift, half_width = calibration
             ab, ns, xc = df_out.columns.get_loc('rel_abundance'), df_out.columns.get_loc('num_spectra'), df_out.columns.get_loc('xic')
             groups, into, keys1, orphans, climbed = {}, {}, None, set(), {}
@@ -5217,6 +5245,19 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                         med = np.median(trace[np.abs(t - t[j]) <= 2])
                         higher = [h for h in (np.flatnonzero(sm[:j] > sm[j])[-1:], j + 1 + np.flatnonzero(sm[j + 1:] > sm[j])[:1]) if len(h)]
                         valley = max((sm[min(j, h[0]):max(j, h[0]) + 1].min() / sm[j] for h in higher), default = 0)
+                        if not accurate_ms1:
+                            # On ion-trap survey scans the maximum stands at twice the background, the trace within 2 min outside its own peak (down to half
+                            # its height, or to the valley towards a neighbouring maximum): a peak wider than a minute (slow LTQ cycles, PGC) raised the
+                            # 2-min median it was measured against itself, and the valley clause that let such peaks through took any wiggle of a trace at
+                            # its noise level, whose windows of half a spacing per isotope fluctuate by a third from scan to scan and dip below half between
+                            # wiggles (rows passing by the clause alone: 629 false against 112 true over the ion-trap runs of the test sets, at any
+                            # signal-to-noise or width)
+                            before = np.flatnonzero((sm[:j] < 0.5 * sm[j]) | (sm[:j] > sm[1:j + 1]))
+                            after = j + 1 + np.flatnonzero((sm[j + 1:] < 0.5 * sm[j]) | (sm[j + 1:] > sm[j:-1]))
+                            outside = (np.abs(t - t[j]) <= 2) & ((np.arange(len(t)) <= before.max(initial = -1)) | (np.arange(len(t)) >= after.min(initial = len(t))))
+                            if sm[j] >= 2 * (np.median(trace[outside]) if outside.sum() >= 3 else med):
+                                break
+                            continue
                         if sm[j] >= 2 * med or (sm[j] >= med and valley < 0.5):
                             break
                         if accurate_ms1:
@@ -5229,7 +5270,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                     else:
                         orphans.add(i)
                 rows = [i for i in rows if i not in orphans]
-                if not rows or accurate_ms1:
+                if not rows or (accurate_ms1 and 'permethylated' not in sample_prep):
                     continue
                 apex = {}
                 for i in rows:
@@ -6576,15 +6617,20 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         _model_tops = {}
         # What the user excludes stays out here too; the default HexA does not, as this is how GlcA milk oligosaccharides come out
         _excluded = filter_out - {'HexA'}
+        # With accurate survey scans the precursor pins the composition, so a structure is mass-compatible only if one of its ions lies within the run's
+        # precursor calibration (median and 3 robust SD of the instrument's monoisotopic picks, at least the analyzer's floor; 20 ppm, as candidates are
+        # matched, without one): within the mass tolerance alone, the model's [M+H+NH4]2+ reading of a composition with a Neu5Gc for two Hex (its ion
+        # 11 mDa heavier, 6 ppm at m/z 900) took spectra of plain high-mannose and hybrid [M+2H]2+ ions, and as finalise_predictions cuts such a row by ppm and the
+        # spectrum then counted as named, the database structure of the composition its precursor fits was never tried either
+        _cal = None if not accurate_ms1 else (precursor_calibration[0], max(precursor_calibration[1], ms1_ppm_floor)) if precursor_calibration is not None else (0.0, 20.0)
         for i in _no_pred_indices:
             for g_name, g_conf in _raw_predictions[i]:
                 if g_conf <= pred_thresh:
                     break
                 if (in_classes(g_name, classes, g_conf, extra_thresh = extra_thresh) and not _excluded.intersection(get_comp(g_name))
-                        and mass_check(df_out.index[i], g_name, mode = mode, modification = modification,
-                                       mass_tag = mass_tag, sample_prep = sample_prep,
-                                       permitted_charges = [abs(int(df_out['charge'].iloc[i]))],
-                                       mass_tolerance = mass_tolerance, sialic_derivatization = sialic_derivatization)):
+                        and any(_cal is None or abs((df_out.index[i] - m) / m * 1e6 - _cal[0]) <= _cal[1] for m in mass_check(
+                            df_out.index[i], g_name, mode = mode, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
+                            permitted_charges = [abs(int(df_out['charge'].iloc[i]))], mass_tolerance = mass_tolerance, sialic_derivatization = sialic_derivatization) or [])):
                     _model_tops[i] = (g_name, g_conf)
                     break
         _struct_to_indices = defaultdict(list)
@@ -8194,18 +8240,23 @@ def assign_categories(all_ms2_spectra, intra_cat_thresh = 3):
         top = np.array([p[0][0] if isinstance(p, list) and p else None for p in mass_df['predictions']], dtype = object)
         remaining, groups = np.arange(len(mass_df)), []
         while len(remaining):
-            r, f, t = rts[remaining], files[remaining], top[remaining]
+            r, f, t, a = rts[remaining], files[remaining], top[remaining], abundance[remaining]
             near = np.abs(r[:, None] - r[None, :]) <= intra_cat_thresh
             support = (near.astype(int) @ (f[:, None] == np.unique(f)[None, :]) > 0).sum(axis = 1)
-            center = r[np.lexsort((r, -(near @ abundance[remaining]), -support))[0]]
+            center = r[np.lexsort((r, -(near @ a), -support))[0]]
             for _ in range(2):
-                dist = np.where(np.abs(r - center) <= intra_cat_thresh, np.abs(r - center), np.inf)
+                within = np.abs(r - center) <= intra_cat_thresh
+                # (a row below a tenth of its file's strongest row in the window does not take the file's place: a re-trigger on a peak's flank or a trace of
+                # another isomer nearer the center had taken it from the peak itself, which then opened a group of its own in a third of the files)
+                strongest = np.zeros(files.max() + 1)
+                np.maximum.at(strongest, f[within], a[within])
+                dist = np.where(within & (a >= strongest[f] / 10), np.abs(r - center), np.inf)
                 order = np.lexsort((r, dist, f))
                 first = order[np.r_[True, f[order][1:] != f[order][:-1]]]
                 members = first[np.isfinite(dist[first])]
                 center = np.median(r[members])
             own = dict(zip(f[members], t[members]))
-            members = np.union1d(members, np.array([i for i in np.flatnonzero(np.isfinite(dist)) if t[i] is not None and own.get(f[i]) == t[i]], dtype = int))
+            members = np.union1d(members, np.array([i for i in np.flatnonzero(within) if t[i] is not None and own.get(f[i]) == t[i]], dtype = int))
             groups.append(remaining[members])
             remaining = np.delete(remaining, members)
         order = [(g, i) for g, idx in enumerate(groups, 1) for i in sorted(idx, key = lambda i: (files[i], rts[i]))]
