@@ -4087,7 +4087,9 @@ def pair_spectra(df, max_scans = 30, ppm = 10.0):
     | :-
     | Returns the HCD scans of df (all scans but the electron-activated ones in a run without HCD; the electron-activated ones, unpaired, in a run of nothing else), with their
     | partners' peaks, activation, analyzer, and scan number in paired_peak_d, paired_activation, paired_analyzer, and paired_scan; a run whose electron-activated scans come
-    | before their HCD scans (more HCD scans find a partner within max_scans before than after) is paired backwards, each HCD scan with the nearest earlier one
+    | before their HCD scans (more HCD scans find a partner within max_scans before than after) is paired backwards, each HCD scan with the nearest earlier one. In a run whose
+    | HCD scans come at two collision energies, a precursor fragmented at both is one row, its scan at the higher energy, with its scan at the lower one in stepped_peak_d,
+    | stepped_scan, and stepped_collision_energy (the nearest such scan of its precursor within max_scans either way)
     """
     df = df.dropna(subset = ['precursor_charge']).sort_values('scan')
     # Survey scans stay with the reader's table: pandas compares attrs when runs are concatenated, which raises on the arrays of different runs
@@ -4099,6 +4101,24 @@ def pair_spectra(df, max_scans = 30, ppm = 10.0):
         hcd, electron = electron, electron.iloc[:0]
     # CID scans that an HCD scan triggered (HCD-pd-CID) are not the run's HCD spectra; a run without HCD keeps its other scans
     hcd = (hcd[hcd['activation'].eq('HCD')] if hcd['activation'].eq('HCD').any() else hcd).copy()
+    # A method that fragments each precursor by HCD at two collision energies (the oxonium-triggered 33% and 20% scans of the PXD035158 mouse brain runs, the 20% scan 1-3 scans
+    # after its 33% one; the 30% and 20% scans of PXD080194's stepped HILIC runs) gives the precursor one row, its scan at the higher energy, which keeps the nearest scan of its
+    # precursor at the lower energy within max_scans either way; runs of one energy, and energy series of more (MSV000091172's 5-50% cycles), stay as they are
+    energy = pd.to_numeric(hcd['collision_energy'], errors = 'coerce') if 'collision_energy' in hcd else pd.Series(np.nan, index = hcd.index)
+    levels = np.sort(energy.dropna().unique())
+    stepped = {}
+    if len(levels) == 2 and hcd['activation'].eq('HCD').all():
+        low, high = hcd[energy.eq(levels[0])], hcd[energy.eq(levels[1])]
+        h_scan, h_mz, h_z = high['scan'].values, high['m/z'].values, high['precursor_charge'].values
+        for i, scan, mz, z in zip(low.index, low['scan'].values, low['m/z'].values, low['precursor_charge'].values):
+            near = [j for j in range(np.searchsorted(h_scan, scan - max_scans), np.searchsorted(h_scan, scan + max_scans, side = 'right'))
+                    if h_z[j] == z and abs(h_mz[j] - mz) <= mz * ppm * 1e-6]
+            if near:
+                j = min(near, key = lambda j: abs(h_scan[j] - scan))
+                # a scan at the higher energy keeps the nearest of the lower-energy scans that chose it
+                if high.index[j] not in stepped or abs(h_scan[j] - scan) < abs(h_scan[j] - df.at[stepped[high.index[j]], 'scan']):
+                    stepped[high.index[j]] = i
+        hcd = hcd.drop(index = list(stepped.values()))
     e_scan, e_mz, e_z = electron['scan'].values, electron['m/z'].values, electron['precursor_charge'].values
     def partners(later):
         # The nearest electron-activated scan of the same precursor within max_scans after the HCD scan (later) or before it
@@ -4124,6 +4144,10 @@ def pair_spectra(df, max_scans = 30, ppm = 10.0):
     hcd['paired_peak_d'] = pd.Series([df.at[j, 'peak_d'] for j in rows.values], index = rows.index, dtype = object).reindex(hcd.index)
     for col in ('activation', 'analyzer', 'scan'):
         hcd[f'paired_{col}'] = pd.Series(df.loc[rows.values, col].values if col in df else None, index = rows.index).reindex(hcd.index)
+    stepped = pd.Series(stepped, dtype = object)
+    hcd['stepped_peak_d'] = pd.Series([df.at[i, 'peak_d'] for i in stepped.values], index = stepped.index, dtype = object).reindex(hcd.index)
+    for col in ('scan', 'collision_energy'):
+        hcd[f'stepped_{col}'] = pd.Series(df.loc[stepped.values, col].values if col in df else None, index = stepped.index, dtype = float).reindex(hcd.index)
     return hcd
 
 
