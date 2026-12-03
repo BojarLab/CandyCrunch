@@ -4719,9 +4719,14 @@ def filter_delayed_rts(df_out, mass_tolerance):
     # Group by m/z within mass_tolerance and identical top1 predictions
     # A flat background ion that triggers MS2 for minutes becomes one cluster of hundreds of spectra, so spectra would make it outweigh the real peak
     weight = df_out['rel_abundance'].to_numpy() if 'rel_abundance' in df_out.columns and (df_out['rel_abundance'] > 0).any() else df_out['num_spectra'].to_numpy()
-    cxn = np.array([p[0][1] if p else 0.0 for p in df_out['predictions']]) * weight
+    # A batch's rows carry their run's own first prediction (own_pred) beside their isomer group's structure: a delayed copy is one of the run's own reading of
+    # its spectra, and the group's structure, voted by other files, could rename the run's first row of a glycan (a sialyl-T peak named by its a2-6 isomer),
+    # so that its copies 15-30 min later were no longer delayed rows of anything
+    own = df_out['own_pred'].tolist() if 'own_pred' in df_out.columns else [None] * len(df_out)
+    cxn = np.array([o[1] if isinstance(o, tuple) else p[0][1] if p else 0.0 for o, p in zip(own, df_out['predictions'])]) * weight
     # numpy and a dict per window instead of a pandas groupby (rows without a top1 prediction belong to no group, as groupby leaves them out)
-    mzs, rts, n_spectra, top1 = df_out.index.values, df_out['RT'].to_numpy(dtype = float), df_out['num_spectra'].to_numpy(), df_out['top1_pred'].tolist()
+    mzs, rts, n_spectra = df_out.index.values, df_out['RT'].to_numpy(dtype = float), df_out['num_spectra'].to_numpy()
+    top1 = [o[0] if isinstance(o, tuple) and isinstance(t, str) else t for o, t in zip(own, df_out['top1_pred'])]
     for mz_val in df_out.index.unique():
         groups = {}
         for r in np.flatnonzero((mzs >= mz_val - mass_tolerance) & (mzs <= mz_val + mass_tolerance)):
@@ -4958,8 +4963,15 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         # of singly charged rows (0.2 m/z). Before, it was only set where the multiply charged rows read high as a population (median above half a spacing
         # of neutral mass), but survey scans that resolve the isotopes of weak ions merge them for intense ones: a 3D trap's space charge broadens its peaks
         # with the ion count, so along one [M-2H]2- N-glycan peak the precursors read +0.1 m/z in the tails and +0.42 at the apex, and a run's most abundant
-        # glycans fell to the ppm cut while the median of its multiply charged rows stayed near 0
-        offset, width = 0.0, 0.2
+        # glycans fell to the ppm cut while the median of its multiply charged rows stayed near 0. Merging only raises a reading, so where the multiply charged
+        # rows read low as a population, their median is the survey scans' calibration, below 0: an ion-trap run of [M+2H]2- / [M+3H]3- PA N-glycans whose
+        # survey scans read 0.3 m/z low throughout (resolved isotope ladders 0.5 apart from 777.95 for Man6P's 778.26) had lost every row read there
+        offset, width = min(float(np.median(errors[multi])), 0.0), 0.2
+    if not accurate_ms1 and singly.sum() < 5:
+        # Fewer than 5 singly charged rows give the file no z = 1 calibration, and they kept only the ppm cut, narrower than an ion trap's calibration at low
+        # m/z (0.14 m/z at 464): a small O-glycan run reading every [M-H]- 0.14-0.22 m/z low lost all its rows (sulfated core 1 at 463.93 for 464.11). They are
+        # kept within the narrowest window of singly charged rows (0.2 m/z) of the file's offset, as multiply charged rows are (0 where no row sets one)
+        keep = keep | ((z == 1) & (np.abs(errors - (offset or 0.0)) <= 0.2))
     if offset is not None:
         # ... unless fragments back a multiply charged row that the model or the database fallback named (annotation score of at least 10): its merged centroid
         # then counts from half the singly charged rows' window below the file's offset (2 robust SD), as the survey scan's calibration scatters every
@@ -5201,8 +5213,8 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
             # With accurate survey scans an adduct row ([M+Na]+, [M+Li]+ of permethylated glycans, the run's main ion) is placed and tested on its own ion,
             # with the rows of its composition, charge and adduct: skipped, its spectra on the flanks of peaks and in background stayed rows, which a model
             # that names many such spectra turned into dozens of false rows per run without any maximum of their ion (positive-mode permethylated runs).
-            # Not on ion-trap survey scans, whose window of a metal adduct of permethylated milk oligosaccharides holds a broad background that drowned the
-            # peaks of the run's main glycans (2'-FL, LNT, LNFP): there an adduct row is placed with the rows of its ion but not tested
+            # On ion-trap survey scans, whose window of a metal adduct of permethylated milk oligosaccharides holds a broad background that drowns the
+            # peaks of the run's weaker glycans, it is tested too but goes only beside a row of its ion that has a peak of its own (below)
             for i in range(len(df_out)):
                 if comps[i] is not None and offsets[i] == 0 and df_out['predictions'].iloc[i]:
                     groups.setdefault((comps[i], zs[i], df_out['adduct'].iat[i] if adducts[i] else None), []).append(i)
@@ -5255,7 +5267,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                     norm = np.bincount(at, weights, len(t))
                     sm, gains = np.bincount(at, weights * trace[nb], len(t)) / norm, np.sqrt(np.bincount(at, weights ** 2, len(t))) / norm
                 for i in rows:
-                    if (accurate_ms1 and not trace[np.abs(t - rts[i]) <= 0.5].any()) or (adducts[i] and not accurate_ms1):
+                    if accurate_ms1 and not trace[np.abs(t - rts[i]) <= 0.5].any():
                         continue
                     js = list(np.flatnonzero(np.abs(t - rts[i]) <= 0.5))
                     if accurate_ms1:
@@ -5293,6 +5305,12 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                                 break
                     else:
                         orphans.add(i)
+                # On ion-trap survey scans the window of a metal adduct holds a broad background that can drown a weak glycan's only peak (sodiated
+                # permethylated milk oligosaccharides at 1.3-1.9x it), so adduct rows go only where another row of their composition, charge and
+                # adduct has a peak of its own: the trace shows that ion's peaks, and a row without one is a re-trigger (targeted MS2 of a standard
+                # every cycle, [M+2Li]2+ readings of high-mannose glycans at RTs their ion is flat)
+                if not accurate_ms1 and adducts[rows[0]] and not set(rows) - orphans:
+                    orphans -= set(rows)
                 rows = [i for i in rows if i not in orphans]
                 if not rows or (accurate_ms1 and 'permethylated' not in sample_prep):
                     continue
@@ -7747,6 +7765,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     assigned_cats = assign_categories(all_ms2.assign(RT = all_ms2['RT'] + drift(all_ms2['RT'], all_ms2['condition_label'], all_ms2['composition']), RT_own = all_ms2['RT']),
                                       intra_cat_thresh = intra_cat_thresh)
     assigned_cats['RT'] = assigned_cats.pop('RT_own')
+    # (each row's own first prediction, by which augment_predictions judges delayed copies within its file: filter_delayed_rts)
+    assigned_cats['own_pred'] = [p[0] if p else None for p in assigned_cats['predictions']]
     smoothed_category_predictions = assign_modal_category_prediction(assigned_cats)
     # Cross-run library: a row still without a structure takes the one of the most similar row of another file with a structure of glycan_class, at the
     # same m/z (within mass_tolerance) and charge, if their pooled MS2 spectra (square-root intensities in 1 Da bins, as in condense_dataframe) have a
@@ -7805,7 +7825,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                                          max_charge = abs(max_charge) * (-1 if file_mode == 'negative' else 1),
                                          sialic_derivatization = sialic_derivatization, trust_header_charge = accurate_ms1s[file_label],
                                          accurate_ms2 = accurate_ms2s[file_label], fragment_tolerance = fragment_tolerances[file_label][0],
-                                         fragment_ppm = fragment_tolerances[file_label][1], allowed = allowed)
+                                         fragment_ppm = fragment_tolerances[file_label][1], allowed = allowed).drop(columns = 'own_pred', errors = 'ignore')
             if len(df_out) > 0:
                 augmented[file_label] = df_out
                 df_out, spectra_out = finalise_file(file_label, df_out, run_anion = run_anion)
