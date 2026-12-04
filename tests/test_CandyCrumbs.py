@@ -448,6 +448,20 @@ def test_rank_glycopeptide_sites_splits_and_priors():
         rank_glycopeptide_sites(pep, ['H1A1'], between, **args)
     single = rank_glycopeptide_sites('APAGPGTPGK', ['H1N1A1'], spectrum({}), **args)
     assert single['glycosites'][0] == [6] and single.attrs['localization'] == 'single_site' and len(single) == 1
+    # a single Hex or Fuc joins only a total that glycans holding a HexNAc cannot make (O-mannose, C-mannose, O-fucose): a mucin total keeps its splits, a total of
+    # hexoses places one on each of up to seven sites, and a Trp carries a single Hex (C-mannose) and no other glycan
+    initiating = space + [{'dHex': 1}]
+    assert glycan_splits('H2N2', initiating) == [('H1N1', 'H1N1'), ('H2N2',)] and glycan_splits('H2', initiating) == [('H1', 'H1')]
+    assert glycan_splits('N1F1', initiating) == [('N1', 'F1')] and ('N1', 'H1') in glycan_splits('H1N1', initiating, glycan_class = None)
+    five = rank_glycopeptide_sites('STSTVTSTGK', ['H5'], {204.087: 1.0}, **args)
+    assert len(five) == 21 and all(g == ['H1'] * 5 for g in five['glycans'])
+    pep = 'GAWSDWQSPK'
+    residues = [AA_masses[r] for r in pep]
+    trp = [k for k, r in enumerate(pep) if r in 'STW']
+    c_man = rank_glycopeptide_sites(pep, ['H1'], spectrum({5: composition_to_mass('H1') - WATER_MASS}, range(1, len(pep))), candidate_sites = trp, **args)
+    assert c_man['glycosites'][0] == [5] and c_man.attrs['localization'] == 'localized'
+    sialyl_t = rank_glycopeptide_sites(pep, ['H1N1A1'], spectrum({5: glycan['H1N1A1']}, range(1, len(pep))), candidate_sites = trp, **args)
+    assert all(pep[k] in 'ST' for sites in sialyl_t['glycosites'] for k in sites)
     # C1-INH's TSSSSQDPESLQDR with sialyl-T on Thr1: c1 and c3 carry the glycan and z13 lacks it, but the charge-reduced precursor - Neu5Ac lies 19 ppm from z11 with
     # the glycan (Ser4); as the precursor's peak it is no evidence, and the backbone ions place the glycan on Thr1
     pep, gm = 'TSSSSQDPESLQDR', composition_to_mass({'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1}) - WATER_MASS
@@ -782,8 +796,9 @@ def test_dimethyl_labels():
     from candycrunch.analysis import (AA_masses, CandyCrumbs, MODIFICATION_TOKENS, WATER_MASS, backbone_ions, build_glycopeptide_input, fragment_residue_mass,
                                       peptide_modification_mass, peptide_to_glycowork, rank_glycopeptide_sites)
     from glycowork.motif.tokenization import PROTON_MASS, PEPTIDE_MODIFICATIONS, composition_to_mass
-    light = {token: AA_masses[token] - AA_masses['K'] for token in 'bouz'}
-    assert [round(light[t], 6) for t in 'bouz'] == [28.0313, 32.056407, 34.063117, 36.07567]
+    light = {token: AA_masses[token] - AA_masses['K'] for token in 'bouzeh'}
+    assert [round(light[t], 6) for t in 'bouzeh'] == [28.0313, 32.056407, 34.063117, 36.07567, 56.0626, 60.076021]
+    assert MODIFICATION_TOKENS['Diethyl']['K'] == 'e' and MODIFICATION_TOKENS['Diethyl:13C(4)']['K'] == 'h' and peptide_to_glycowork('SAPh') == 'SAPK[Diethyl:13C(4)]'
     # by its name where glycowork has it, else by its mass (glycowork 1.12.0)
     assert peptide_to_glycowork('SAPo') == ('SAPK[Dimethyl:2H(4)]' if 'Dimethyl:2H(4)' in PEPTIDE_MODIFICATIONS else 'SAPK[+32.056407]') and MODIFICATION_TOKENS['Dimethyl:2H(4)']['K'] == 'o'
     assert build_glycopeptide_input('VTGGIFSVTK', 'S7(HexNAc(1));K10(Dimethyl:2H(4))')['peptide'] == 'VTGGIFSVTo'

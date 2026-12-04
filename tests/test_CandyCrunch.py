@@ -1086,6 +1086,22 @@ def test_label_inputs_open_rows():
     assert [r['status'] for r in labelled.attrs['map_rows']] == ['labelled', 'no_structure', 'open_row_nearer', 'no_structure']
 
 
+def test_label_inputs_precursor_only():
+    # An input without a peak more than 5 m/z from its precursor holds the isolated precursor alone and labels nothing, though a row with RT labels inputs
+    # below crumbs_thresh: of two isomers' rows only the one whose input holds fragments is labelled, the other says why not
+    import training.pipeline_labels as pl
+    glycans = ['Gal(b1-3)[GlcNAc(b1-6)]GalNAc', 'Gal(b1-4)GlcNAc(b1-6)GalNAc']
+    peaks = [{587.23: 100.0, 588.24: 20.0, 584.9: 3.0}, {384.15: 100.0, 425.18: 50.0, 587.23: 10.0}]
+    inputs = pd.DataFrame({'spec_id': range(2), 'RT': [10.0, 12.0], 'intensity': 1e5, 'peak_d': peaks, 'rt_range': [(10.0, 10.0), (12.0, 12.0)], 'num_spectra': 3,
+                           'composition': [{'Hex': 1, 'HexNAc': 2}] * 2, 'charge': [1, 1], 'annotation_score': 0.0, 'model_input': [np.zeros((3, 1), np.float32)] * 2,
+                           'RT2': 0.3, 'glycan_type': 1, 'compositional_vector': [np.zeros(12)] * 2}, index = pd.Index([587.2305, 587.2305], name = 'm/z'))
+    inputs.attrs.update(mode = 'negative', trap = 'other', lc = 'PGC', modification = 'reduced', mass_tag = None, sample_prep = 'underivatized')
+    mapping = pd.DataFrame({'Mass': [587.2305, 587.2305], 'RT': [10.0, 12.0], 'glycan': glycans})
+    labelled, unlabelled = pl.label_inputs(inputs, mapping)
+    assert labelled['spec_id'].tolist() == [1] and labelled['glycan'].tolist() == [glycans[1]] and len(unlabelled) == 1
+    assert [r['status'] for r in labelled.attrs['map_rows']] == ['precursor_only', 'labelled']
+
+
 def test_label_inputs_own_rt():
     # Mapping RTs read in the run itself (rt_own, from a map's RT_<run> column) are never dropped: each composition's strongest input sits 3-20 min from
     # its row (another peak of it), which scatters the anchors past the drop rule, yet the weak inputs 0.2 min from the rows are the mapped peaks

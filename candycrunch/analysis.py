@@ -94,10 +94,12 @@ W_SIDE_CHAIN_LOSSES = {'C': 32.979896, 'D': 44.997655, 'E': 59.013305, 'F': 77.0
                        'W': 116.050024, 'Y': 93.034040}
 W_SIDE_CHAIN_LOSSES['c'] = 90.001360  # Carbamidomethyl Cys, cleaved at Cbeta-Sgamma
 W_SIDE_CHAIN_LOSSES['m'] = W_SIDE_CHAIN_LOSSES['M'] + 15.994915  # Met sulfoxide, the lost radical keeps the oxygen
-# the radical lost by a labeled Lys keeps the label on its Nepsilon (j: guanidinyl CH2N2, k: TMT, b, o, u, z: dimethyl light, 2H(4), 2H(4)13C(2), 2H(6)13C(2))
+# the radical lost by a labeled Lys keeps the label on its Nepsilon (j: guanidinyl CH2N2, k: TMT, b, o, u, z: dimethyl light, 2H(4), 2H(4)13C(2), 2H(6)13C(2), e, h:
+# diethyl light, 13C(4))
 W_SIDE_CHAIN_LOSSES['j'] = W_SIDE_CHAIN_LOSSES['K'] + 42.02180
 W_SIDE_CHAIN_LOSSES['k'] = W_SIDE_CHAIN_LOSSES['K'] + 229.16293
-W_SIDE_CHAIN_LOSSES |= {token: W_SIDE_CHAIN_LOSSES['K'] + mass for token, mass in (('b', 28.0313), ('o', 32.056407), ('u', 34.063117), ('z', 36.07567))}
+W_SIDE_CHAIN_LOSSES |= {token: W_SIDE_CHAIN_LOSSES['K'] + mass for token, mass in (('b', 28.0313), ('o', 32.056407), ('u', 34.063117), ('z', 36.07567),
+                                                                                   ('e', 56.0626), ('h', 60.076021))}
 # deamidated Asn and Gln are Asp and Glu
 W_SIDE_CHAIN_LOSSES['n'] = W_SIDE_CHAIN_LOSSES['D']
 W_SIDE_CHAIN_LOSSES['q'] = W_SIDE_CHAIN_LOSSES['E']
@@ -113,13 +115,15 @@ ranks = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta', '
 AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items()}
 # the tokens of the modified residues, by residue and the modification's Unimod name in glycowork's PEPTIDE_MODIFICATIONS (TMT-labeled Lys, Carbamidomethyl Cys,
 # Guanidinyl Lys, Met sulfoxide, the variable modification of nearly every glycoproteomics search, deamidated Asn and Gln, which PNGase F leaves at
-# released N-glycosites, carbamidomethylated Met, the sulfonium iodoacetamide makes beside every Cys, and the Lys of stable-isotope dimethyl labeling, light,
-# 2H(4), 2H(4)13C(2), and 2H(6)13C(2), whose letters are no amino acid's), so that peptide_to_glycowork can write them as glycowork does
+# released N-glycosites, carbamidomethylated Met, the sulfonium iodoacetamide makes beside every Cys, the Lys of stable-isotope dimethyl labeling, light,
+# 2H(4), 2H(4)13C(2), and 2H(6)13C(2), and of diethyl labeling, light (Unimod 518) and 13C(4) (no Unimod entry; named after its pattern), whose letters are no amino
+# acid's), so that peptide_to_glycowork can write them as glycowork does
 TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j': ('K', 'Guanidinyl'), 'm': ('M', 'Oxidation'), 'n': ('N', 'Deamidated'),
                        'q': ('Q', 'Deamidated'), 'x': ('M', 'Carbamidomethyl'), 'b': ('K', 'Dimethyl'), 'o': ('K', 'Dimethyl:2H(4)'), 'u': ('K', 'Dimethyl:2H(4)13C(2)'),
-                       'z': ('K', 'Dimethyl:2H(6)13C(2)')}
-# The isotope-coded dimethyl labels by their Unimod masses, for a glycowork that does not name them in PEPTIDE_MODIFICATIONS yet (1.12.0)
-LABEL_MASSES = {'Dimethyl:2H(4)': '+32.056407', 'Dimethyl:2H(4)13C(2)': '+34.063117', 'Dimethyl:2H(6)13C(2)': '+36.07567'}
+                       'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)')}
+# The isotope-coded dimethyl labels and the diethyl labels by their masses, for a glycowork that does not name them in PEPTIDE_MODIFICATIONS yet (1.12.1)
+LABEL_MASSES = {'Dimethyl:2H(4)': '+32.056407', 'Dimethyl:2H(4)13C(2)': '+34.063117', 'Dimethyl:2H(6)13C(2)': '+36.07567', 'Diethyl': '+56.0626',
+                'Diethyl:13C(4)': '+60.076021'}
 
 
 def peptide_modification_mass(modification):
@@ -141,6 +145,8 @@ MODIFICATION_TOKENS = {
     'Dimethyl:2H(4)': {'K': 'o'},
     'Dimethyl:2H(4)13C(2)': {'K': 'u'},
     'Dimethyl:2H(6)13C(2)': {'K': 'z'},
+    'Diethyl': {'K': 'e'},
+    'Diethyl:13C(4)': {'K': 'h'},
     'Oxidation': {'M': 'm'},
     'Deamidated': {'N': 'n', 'Q': 'q'},
 }
@@ -4223,6 +4229,10 @@ EXTENDED_OXONIUM = np.array(sorted(composition_to_mass(c) - calculate_adduct_mas
     {'HexNAc': 2}, {'Hex': 1, 'HexNAc': 2}, {'Hex': 2, 'HexNAc': 2}, {'HexNAc': 2, 'Neu5Ac': 1}, {'Hex': 1, 'HexNAc': 2, 'Neu5Ac': 1}, {'Hex': 2, 'HexNAc': 2, 'Neu5Ac': 1})))
 
 
+# The glycans without HexNAc that start an O-glycan on a Ser/Thr: a single Hex (O-mannose, O-glucose) or a single Fuc (O-fucose); a single Hex on a Trp is C-mannose
+INITIATING_MONOSACCHARIDES = [{'Hex': 1}, {'dHex': 1}]
+
+
 def glycan_splits(composition, glycan_space, max_glycans = 4, glycan_class = 'O'):
     """Lists the ways a glycopeptide's total composition is made of glycans of a glycan space, one glycan per occupied site\n
     | Arguments:
@@ -4231,7 +4241,8 @@ def glycan_splits(composition, glycan_space, max_glycans = 4, glycan_class = 'O'
     | glycan_space (list): the glycans a site can carry, as composition dicts
     | max_glycans (int): most glycans in a split; default:4
     | glycan_class (string): with 'O', only glycans holding a HexNAc (the GalNAc of mucin-type O-glycans) take part, as glycowork's mammalian O-glycans also hold
-    |                        compositions without one (H2A2, H1), which otherwise made splits such as H2A2 + N1 + N1 for H2N2A2 and lifted localization by chance; default:'O'\n
+    |                        compositions without one (H2A2, H1), which otherwise made splits such as H2A2 + N1 + N1 for H2N2A2 and lifted localization by chance; a single
+    |                        Hex or Fuc (INITIATING_MONOSACCHARIDES: O-mannose, C-mannose on a Trp, O-fucose) joins them only for a total they cannot make; default:'O'\n
     | Returns:
     | :-
     | Returns a list of splits, each a tuple of canonical composition strings in the order of glycan_space
@@ -4241,13 +4252,13 @@ def glycan_splits(composition, glycan_space, max_glycans = 4, glycan_class = 'O'
     want = np.array([total.get(r, 0) for r in keys])
     parts = np.array([[g.get(r, 0) for r in keys] for g in glycan_space]).reshape(len(glycan_space), len(keys))
     usable = (parts <= want).all(axis = 1) & (parts.sum(axis = 1) > 0)
+    initiating = np.array([{r: v for r, v in g.items() if v} in INITIATING_MONOSACCHARIDES for g in glycan_space], dtype = bool)
     if glycan_class == 'O':
         usable &= np.array([g.get('HexNAc', 0) > 0 for g in glycan_space], dtype = bool)
-    fit = np.flatnonzero(usable)
-    names = {j: canonicalize_composition(dict(glycan_space[j]), as_string = True) for j in fit}
+    names = {j: canonicalize_composition(dict(glycan_space[j]), as_string = True) for j in np.flatnonzero(usable | initiating)}
     out = []
 
-    def grow(rest, start, chosen):
+    def grow(rest, start, chosen, fit):
         if not rest.any():
             out.append(tuple(names[j] for j in chosen))
             return
@@ -4255,9 +4266,11 @@ def glycan_splits(composition, glycan_space, max_glycans = 4, glycan_class = 'O'
             return
         for j in fit[fit >= start]:
             if (parts[j] <= rest).all():
-                grow(rest - parts[j], j, chosen + [j])
+                grow(rest - parts[j], j, chosen + [j], fit)
 
-    grow(want, 0, [])
+    grow(want, 0, [], np.flatnonzero(usable))
+    if glycan_class == 'O' and not out:
+        grow(want, 0, [], np.flatnonzero(usable | (initiating & (parts <= want).all(axis = 1))))
     return out
 
 
@@ -4277,7 +4290,8 @@ def rank_glycopeptide_sites(peptide, glycans, fragment_masses, intensities = Non
     |                                 dictionaries (several spectra of the glycopeptide, scored apart and averaged)
     | intensities (list): intensities of the m/z values if fragment_masses is a list of m/z; default:None (all equal)
     | charge (int or list): precursor charge state, one per spectrum with several; default:2
-    | candidate_sites (list): 0-based positions the glycans can occupy; default:None (those infer_glycosites finds for glycan_class)
+    | candidate_sites (list): 0-based positions the glycans can occupy; a Trp among them takes a single Hex (C-mannose) and no other glycan; default:None (those
+    |                         infer_glycosites finds for glycan_class)
     | glycan_class (string): 'N' or 'O', for the default candidate sites and the site prior; default:None (both)
     | fragmentation_method (string or list): 'CID'/'HCD' (b/y ions), 'ETD'/'ECD' (c/z ions), 'EThcD'/'ETciD' (both), one per spectrum with several; default:None (both)
     | mass_threshold (float or list): fragment tolerance in Da, used where mass_threshold_ppm is None (ion-trap spectra); default:0.2
@@ -4335,7 +4349,9 @@ def rank_glycopeptide_sites(peptide, glycans, fragment_masses, intensities = Non
         total = Counter()
         for k in keys:
             total.update(composition_of[k])
-        splits = sorted([s for s in glycan_splits(dict(total), glycan_space, max_glycans = min(4, len(sites)), glycan_class = glycan_class) if len(s) <= len(sites)], key = len)
+        # a total of hexoses alone can be one O-mannose on each of up to seven Ser/Thr (cadherin repeats) or C-mannoses on Trp, each a glycan of its own
+        most = min(int(total.get('Hex', 0)) if set(k for k, v in total.items() if v) == {'Hex'} else 4, len(sites))
+        splits = sorted([s for s in glycan_splits(dict(total), glycan_space, max_glycans = max(most, min(4, len(sites))), glycan_class = glycan_class) if len(s) <= len(sites)], key = len)
     else:
         if len(sites) < len(glycans):
             raise ValueError(f"{len(glycans)} glycans do not fit on the {len(sites)} candidate sites of {peptide}")
@@ -4353,6 +4369,11 @@ def rank_glycopeptide_sites(peptide, glycans, fragment_masses, intensities = Non
         raise ValueError(f"No placement of {glycans} on the candidate sites of {peptide}")
     placed = {k for p in placements for _, k in p}
     composition_of |= {k: canonicalize_composition(k) for k in placed - composition_of.keys()}
+    # a Trp carries a C-mannose, a single Hex, and nothing else
+    if any(peptide[s] == 'W' for s in sites):
+        placements = [p for p in placements if all(peptide[s] != 'W' or composition_of[k] == {'Hex': 1} for s, k in p)]
+        if not placements:
+            raise ValueError(f"No placement of {glycans} on the candidate sites of {peptide}")
     mass = {k: composition_to_mass(composition_of[k]) - WATER_MASS for k in placed}
     on_residue = np.zeros((len(placements), len(peptide)))
     for i, placement in enumerate(placements):

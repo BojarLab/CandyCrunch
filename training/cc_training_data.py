@@ -311,9 +311,15 @@ def convert_run(task):
         # whole m/z, as 814.000 / 816.000), so their inputs' compositions and labels would be wrong: such a run keeps no inputs
         precursors = np.concatenate([labelled.index.to_numpy(float), unlabelled.index.to_numpy(float)])
         on_grid = len(precursors) >= 20 and np.mean(np.abs(precursors - np.round(precursors)) < 0.002) >= 0.9
-        if on_grid:
+        # A run whose activation left its precursors whole has mostly inputs without a peak more than 5 m/z from their precursor (the isolated precursor
+        # alone, nearer than any fragment or neutral loss of a glycan, often a few m/z below the trigger m/z): 0.65-0.88 of its inputs, against < 0.06 in
+        # nearly every other run and 0.26 at most. Its other inputs at the map's glycans are the precursor too, with a stray peak at < 1% of it (annotation
+        # scores 0-1), so such a run keeps no inputs either
+        whole = [bool(d) and all(abs(m - p) <= 5 for m in d) for x in (labelled, unlabelled) if 'peak_d' in x.columns for p, d in zip(x.index.to_numpy(float), x['peak_d'])]
+        precursor_only = not on_grid and len(whole) >= 20 and np.mean(whole) >= 0.5
+        if on_grid or precursor_only:
             labelled, unlabelled = labelled.iloc[:0], unlabelled.iloc[:0]
-            map_rows = map_rows.assign(status = 'no_precursor_mz')
+            map_rows = map_rows.assign(status = 'no_precursor_mz' if on_grid else 'precursor_only')
         info.update(rt_shift = labelled.attrs.get('rt_shift'), rt_alignment = labelled.attrs.get('rt_alignment'), rt_anchors = labelled.attrs.get('rt_anchors'),
                     masses_rescued = rescued, settings_fitted = fitted, inputs_cached = f'{reused}/{len(used)}')
         end = settings['modification'] if settings['modification'] != 'custom' else ('free' if settings.get('mass_tag') is None else f"custom {settings['mass_tag']}")
@@ -330,7 +336,8 @@ def convert_run(task):
             labelled, unlabelled = [x.assign(reducing_end = x['reducing_end_part'], mass_tag = x['reducing_end_part'].map(tags)).drop(columns = 'reducing_end_part')
                                     for x in (labelled, unlabelled)]
         mapped = mapping[mapping['glycan'].notna()]
-        info.update(status = 'no_precursor_mz' if on_grid else 'ok', settings = json.dumps({k: v for k, v in settings.items()}, default = str), inputs = len(labelled) + len(unlabelled),
+        info.update(status = 'no_precursor_mz' if on_grid else 'precursor_only' if precursor_only else 'ok', settings = json.dumps({k: v for k, v in settings.items()}, default = str),
+                    inputs = len(labelled) + len(unlabelled),
                     labelled = len(labelled), unique = int((labelled['glycan_match_status'] == 'unique').sum()), structures = labelled['glycan'].nunique(),
                     map_rows = len(mapped), map_rows_with_rt = int(pd.to_numeric(mapped.get('RT', pd.Series(dtype = float)), errors = 'coerce').notna().sum()),
                     map_row_status = json.dumps(map_rows.loc[map_rows['status'] != 'no_structure', 'status'].value_counts().to_dict()), unlabelled = len(unlabelled))

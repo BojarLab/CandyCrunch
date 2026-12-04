@@ -140,7 +140,7 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
    |     rt_shift (the median shift applied to the mapping's RTs), rt_alignment ('none', 'median', 'model' or 'dropped'), rt_anchors (compositions
    |     the shift rests on), map_rows (records, one per mapping row: Mass, RT, glycan, any map_file / map_row columns of the mapping, status (labeled, or why
    |     not: no_structure, no_mass, unreadable, no_input_at_mass, other_composition, outside_rt, open_row_nearer (its inputs sit nearer a same-mass
-   |     row without structure), not_strongest (a row without RT whose composition's
+   |     row without structure), precursor_only (its inputs hold the isolated precursor alone), not_strongest (a row without RT whose composition's
    |     strongest passing inputs were taken by its isomers or failed crumbs_thresh), spectrum_taken (its spectra kept another composition's label)),
    |     inputs (labeled inputs with it in their candidate set) and labels (of them, with it as the nearest row))
    | (2) unlabelled pooled spectra (for pretraining), one row per spectrum that got no label: index m/z, the spectrum columns of (1), compositions,
@@ -434,6 +434,12 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
         open_dist = np.array([np.nanmin(np.abs(open_run[n][f] - rt), initial = np.inf) for f, rt, n in zip(open_fits, inputs['RT'], input_acid)])
         near = [[k for k in n if not open_dist[i] < abs(map_rts[k] - rt)] for i, (n, rt) in enumerate(zip(near, inputs['RT']))]
     open_taken = windowed - {k for n in near for k in n}
+    # An input without a peak more than 5 m/z from its precursor (nearer than any fragment or neutral loss of a glycan) holds the isolated precursor alone
+    # and labels nothing: rows with RT label inputs below crumbs_thresh, and took such spectra (annotation score 0), most in runs whose activation left
+    # the precursors whole, single ones in others
+    bare = np.array([bool(d) and all(abs(m - p) <= 5 for m in d) for p, d in zip(mz_values, inputs['peak_d'])]) if 'peak_d' in inputs.columns else np.zeros(len(inputs), bool)
+    bare_taken = {k for n, b in zip(near, bare) if b for k in n} - {k for n, b in zip(near, bare) if not b for k in n}
+    near = [[] if b else n for n, b in zip(near, bare)]
     # A run holds about as many peaks of a composition as the mapping lists isomers of it, plus PGC tails, isotope picks and noise, so a row without RT only
     # labels the most intense inputs of its composition at each charge whose fragments pass the pipeline's crumbs_thresh, as many as the mapping has rows of
     # that composition (26 audited test runs with their mappings' RTs removed: 37% of labels off every ground-truth peak and 92% with the right structure in
@@ -512,6 +518,8 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
             status = 'outside_rt'
         elif not takes[k] and k in open_taken:
             status = 'open_row_nearer'
+        elif not takes[k] and k in bare_taken:
+            status = 'precursor_only'
         elif not takes[k]:
             status = 'not_strongest'
         elif not any(i in kept_orders for i in takes[k]):

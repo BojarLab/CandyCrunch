@@ -1666,12 +1666,19 @@ def fit_rt_drift(rts, diffs, acidic = None):
     """
     rts, y = np.asarray(rts, dtype = float), np.asarray(diffs, dtype = float)
     n_acid = np.zeros(len(y)) if acidic is None else np.asarray(acidic, dtype = float)
-    if len(y) < 3:
+    if len(y) < 3 or np.median(np.abs(y - np.median(y))) > 1:
         return None
+    # An anchor beyond Tukey's rejection point (4.685 robust SDs) from the median difference of its acid group (anchors with and without charged residues, each
+    # group of at least 3, as sialic acids shift on PGC) is an analyte paired across two of its isomer peaks, not drift: it goes before the terms are chosen and
+    # fitted, as such an anchor at the end of the gradient has the leverage to pull the robust fit through itself (two anchors 18 and 21 min off, beside eight
+    # within 1.5 min, gave a slope that moved a run's late rows by 20 min, and stretched the anchors' RT span that admits the term)
+    acid = n_acid > 0
+    center = np.where(acid, np.median(y[acid]) if acid.sum() >= 3 else np.median(y), np.median(y[~acid]) if (~acid).sum() >= 3 else np.median(y))
+    inlier = np.abs(y - center) <= 4.685 * (1.4826 * np.median(np.abs(y - center)) + 0.01)
+    if inlier.sum() >= 3:
+        rts, y, n_acid = rts[inlier], y[inlier], n_acid[inlier]
     use_rt = bool(len(y) >= 10 and np.percentile(rts, 90) - np.percentile(rts, 10) >= 5)
     use_acid = bool(len(y) >= 10 and (n_acid == 0).sum() >= 3 and (n_acid > 0).sum() >= 3)
-    if np.median(np.abs(y - np.median(y))) > 1:
-        return None
     beta, resid = np.array([np.median(y)]), y - np.median(y)
     if use_rt or use_acid:
         # Iteratively reweighted least squares from the median, Huber then Tukey's biweight, so a mismatched anchor (often at the end of the gradient, where it pulls
@@ -5278,6 +5285,12 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                     for j in js:
                         if not (0 < j < len(sm) - 1 and sm[j] > sm[j - 1] and sm[j] >= sm[j + 1]):
                             continue
+                        # Accurate survey scans hold only the ion's own isotopes, so at the detection limit its trace is empty in most scans and a single
+                        # centroid in one scan (noise, or a spike of another ion within the window) stands as a maximum above a median of 0; a chromatographic
+                        # peak spans several survey scans, so a maximum counts only where the ion shows in two of them within the smoothing kernel (not two
+                        # adjacent ones: methods that alternate survey scans of two kinds, polarity switching, show an ion in every other one)
+                        if accurate_ms1 and (trace[np.abs(t - t[j]) <= 3 * sig[j]] > 0).sum() < 2:
+                            continue
                         med = np.median(trace[np.abs(t - t[j]) <= 2])
                         higher = [h for h in (np.flatnonzero(sm[:j] > sm[j])[-1:], j + 1 + np.flatnonzero(sm[j + 1:] > sm[j])[:1]) if len(h)]
                         valley = max((sm[min(j, h[0]):max(j, h[0]) + 1].min() / sm[j] for h in higher), default = 0)
@@ -5300,7 +5313,10 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                             near = np.flatnonzero(np.abs(t - t[j]) <= 1)
                             left = max([near[0]] + [h[0] for h in higher if h[0] < j])
                             right = min([near[-1]] + [h[0] for h in higher if h[0] > j])
-                            noise = 1.4826 * np.median(np.abs(trace - sm)[np.abs(t - t[j]) <= 0.5]) * gains[j] if sig[j] > 0.7 * dt[j] else 0.0
+                            # (the kernel's gain at most down to 0.64, its gain where scans come every 4.3 s: denser survey scans average away the
+                            # scatter from scan to scan that the noise is read from, but not what moves the trace over seconds, so with the gain over all of
+                            # them the bar fell with the interval, and at 1-2 s it passed undulations a few percent high on tails and flat stretches)
+                            noise = 1.4826 * np.median(np.abs(trace - sm)[np.abs(t - t[j]) <= 0.5]) * max(gains[j], 0.64) if sig[j] > 0.7 * dt[j] else 0.0
                             if sm[j] - max(sm[left:j + 1].min(), sm[j:right + 1].min()) > 5 * noise:
                                 break
                     else:
@@ -6307,6 +6323,15 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # Prepare file for processing
     loaded_file = loaded_file.dropna(subset = ['peak_d'])
     idx_col = 'm/z' if 'm/z' in loaded_file.columns else 'reducing_mass'
+    if not _return_intermediate and len(loaded_file) >= 20:
+        # An MS2 spectrum without a peak more than 5 m/z from its precursor (nearer than any fragment or neutral loss of a glycan) holds the isolated
+        # precursor alone, which nothing annotates: in runs whose activation left the precursors whole, 35-62% of the spectra, their peak often a few m/z
+        # below the trigger m/z, against < 1% in nearly every other run (24% at most); such a run would otherwise end in few or no rows with a word
+        # only about its settings
+        whole = np.mean([bool(d) and all(abs(m - p) <= 5 for m in d) for d, p in zip(loaded_file['peak_d'], loaded_file[idx_col])])
+        if whole >= 0.3:
+            print(f"WARNING: {whole:.0%} of the MS2 spectra of {os.path.basename(spectra_filepath)} hold only the isolated precursor, without fragment ions, "
+                  f"so nothing can be annotated in them; check the run's fragmentation (activation, collision energy).")
     if trap in ('linear', 'amazon') and len(loaded_file):
         # An ion trap scans fragments only up to its upper m/z limit; the singly charged fragments of a multiply charged precursor heavier than that limit
         # leave a smear just below it: a hundred centroids about one per m/z, none much stronger than the rest, which in positive-mode CID of large labelled
@@ -6350,7 +6375,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # With a header charge, the precursor m/z is the instrument's own monoisotopic pick in the orbitrap survey scan, which for large multiply charged
         # glycans sometimes lands on the 13C isotope. Such a precursor sits one or two isotope spacings / z above a
         # composition, and only the accurate m/z tells this from a composition at the m/z itself (isobaric combinations, e.g., Neu5Gc2 vs Hex2Neu5Ac, differ from
-        # 13C by several ppm), so it moves down when only an isotope fits within the file's own calibration (median and spread of the ppm errors within 20 ppm).
+        # 13C by several ppm), so it moves down when only an isotope fits within the file's own calibration (center and spread of the ppm errors within 20 ppm).
         # A targeted run's precursors are its targets as set, computed m/z that are often of the 13C peak (the most intense isotope of large glycans: all 30
         # PRM targets of GPST000403, at 0.6-5 ppm), so they move down alike, within 10 ppm of the computed m/z instead of a calibration
         known = loaded_file['precursor_charge'].notna().values
@@ -6377,6 +6402,27 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         if targeted or len(exact) >= 5:
             cal = 0 if targeted else np.median(exact)
             tol = 10 if targeted else max(3 * 1.4826 * np.median(np.abs(exact - cal)), 2)
+            if not targeted:
+                # With a large database (N-glycans with Neu5Gc, sulfate, phosphate) most exact fits are chance hits spread over the 20 ppm, and near-isobaric
+                # compositions pile up beside the real ones at a fixed mass offset (permethylated: three Neu5Ac for three HexNAc and two dHex, 36 mDa, -8 to
+                # -18 ppm): their spread widened the calibration to 12-29 ppm in runs whose glycans read within 3-5 ppm, and a median between the two piles
+                # missed both (a run reading +3.6 ppm got -2.4 +- 26). The densest pile of fits is the calibration where it stands at three times the fits'
+                # mean density or more and is narrower than their spread: the median of its fits within its half width at half maximum, and four standard
+                # deviations of a Gaussian of that half width (less the spread of the counting window, the narrowest of 2-8 ppm that holds 40 fits, as few
+                # fits make spikes in a narrow one)
+                piled, ppm_grid = np.sort(exact), np.arange(-20, 20.001, 0.1)
+                for window in (2, 3, 4, 6, 8):
+                    counts = np.searchsorted(piled, ppm_grid + window / 2, side = 'right') - np.searchsorted(piled, ppm_grid - window / 2)
+                    if counts.max() >= 40:
+                        break
+                densest = np.flatnonzero(counts == counts.max())
+                peak = densest[len(densest) // 2]
+                if counts[peak] / window >= 3 * len(piled) / 40:
+                    above, below = np.flatnonzero(counts[peak:] <= counts[peak] / 2), np.flatnonzero(counts[peak::-1] <= counts[peak] / 2)
+                    hwhm = 0.1 * ((above[0] if len(above) else len(ppm_grid) - 1 - peak) + (below[0] if len(below) else peak)) / 2
+                    width = max(4 * np.sqrt(max((hwhm / 1.1774) ** 2 - window ** 2 / 12, 0.01)), 2)
+                    if width < tol:
+                        cal, tol = np.median(piled[np.abs(piled - ppm_grid[peak]) <= max(hwhm, 0.5)]), width
             precursor_calibration = None if targeted else (cal, tol)
             fits = []
             for k in range(3):
@@ -6384,21 +6430,31 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                 fits.append(np.isin(np.arange(len(mzs)), rows[np.abs(errors - cal) < tol]))
             moves = np.where(fits[0], 0, np.where(fits[1], 1, np.where(fits[2], 2, 0)))
             if not targeted and ms1 is not None and len(ms1[0]):
-                # A precursor whose survey scan shows it is only a 13C pick if that scan also shows the lighter peak it moves to (at least a tenth of the
-                # picked one; M is over a third of M+1 and M+2 up to ~4500 Da). Glycans 2 H heavier than the reducing end set (alditols processed as free)
-                # sit 2 spacings / z above a composition, 2.016 vs 2.007 Da, 3-5 ppm, inside the calibration of a run whose exact fits are mostly chance
-                # hits: such precursors moved onto free compositions with no signal at their m/z. The peaks are summed over that scan and its two
-                # neighbors (as refine_precursor_mz centroids them): a weak precursor's lighter isotope drops out of single noisy scans or is centroided
-                # more than 10 ppm off, and its real 13C picks stayed on the 13C peak (an [M+4H]4+ at 1e5 whose M was in the scans before and after its own)
+                # A precursor whose survey scan shows it is only a 13C pick if that scan also shows the lighter peak it moves to, with at least half of
+                # what the isotope envelope of a glycan of its mass gives it against the picked peak (as the M+1 test of finalise_predictions' isotope
+                # support). Glycans 2 H heavier than the reducing end set (alditols processed as free) sit 2 spacings / z above a composition, 2.016 vs
+                # 2.007 Da, 3-5 ppm, inside the calibration of a run whose exact fits are mostly chance hits: such precursors moved onto free compositions
+                # with no signal at their m/z. With a large database (N-glycans with Neu5Gc, sulfate, phosphate) those chance hits widen the calibration to
+                # 12 ppm, and real monoisotopic picks moved one spacing down onto a composition there, beside a peak a tenth of theirs (the floor until
+                # then; the composition's own M+1, the picked peak, at 3-700x what its envelope gives it), each a row of a glycan absent from the run.
+                # The peaks are summed over that scan and its two neighbors (as refine_precursor_mz centroids them): a weak precursor's lighter isotope
+                # drops out of single noisy scans or is centroided more than 10 ppm off, and its real 13C picks stayed on the 13C peak (an [M+4H]4+ at 1e5
+                # whose M was in the scans before and after its own)
                 ms1_rts, ms1_mzs, ms1_ints, ms1_offsets = ms1
                 scans = np.clip(np.searchsorted(ms1_rts, loaded_file['RT'].values[known], side = 'right') - 1, 0, len(ms1_rts) - 1)
+                # atoms per Da of a disialylated biantennary N-glycan as the run's sample prep makes it, and its envelope per 10 Da
+                prep, envelopes = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep, {}
+                per_da = {el: int(n or 1) / composition_to_mass({'Hex': 5, 'HexNAc': 4, 'Neu5Ac': 2}, sample_prep = prep) for el, n in re.findall(r'([A-Z][a-z]?)(\d*)', get_formula({'Hex': 5, 'HexNAc': 4, 'Neu5Ac': 2}, sample_prep = prep))}
                 for i in np.flatnonzero(moves):
                     lighter, picked, below = mzs[i] - moves[i] * ISOTOPE_SPACING / z_all[i], 0.0, 0.0
                     for scan in range(max(scans[i] - 1, 0), min(scans[i] + 2, len(ms1_rts))):
                         m, x = ms1_mzs[ms1_offsets[scan]:ms1_offsets[scan + 1]], ms1_ints[ms1_offsets[scan]:ms1_offsets[scan + 1]]
                         picked += x[np.abs(m - mzs[i]) <= 1e-5 * mzs[i]].max(initial = 0)
                         below += x[np.abs(m - lighter) <= 1e-5 * lighter].max(initial = 0)
-                    if picked and below < 0.1 * picked:
+                    mass = int(lighter * z_all[i] // 10) * 10
+                    if mass not in envelopes:
+                        envelopes[mass] = isotope_distribution({el: round(n * mass) for el, n in per_da.items()}, 3)
+                    if picked and below < 0.5 * envelopes[mass][0] / envelopes[mass][moves[i]] * picked:
                         moves[i] = 0
             loaded_file.loc[known, idx_col] -= moves * ISOTOPE_SPACING / charges.ravel()
             if targeted and (fits[0] | fits[1] | fits[2]).mean() >= 0.5:
@@ -6660,7 +6716,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # What the user excludes stays out here too; the default HexA does not, as this is how GlcA milk oligosaccharides come out
         _excluded = filter_out - {'HexA'}
         # With accurate survey scans the precursor pins the composition, so a structure is mass-compatible only if one of its ions lies within the run's
-        # precursor calibration (median and 3 robust SD of the instrument's monoisotopic picks, at least the analyzer's floor; 20 ppm, as candidates are
+        # precursor calibration (center and width of the instrument's monoisotopic picks, at least the analyzer's floor; 20 ppm, as candidates are
         # matched, without one): within the mass tolerance alone, the model's [M+H+NH4]2+ reading of a composition with a Neu5Gc for two Hex (its ion
         # 11 mDa heavier, 6 ppm at m/z 900) took spectra of plain high-mannose and hybrid [M+2H]2+ ions, and as finalise_predictions cuts such a row by ppm and the
         # spectrum then counted as named, the database structure of the composition its precursor fits was never tried either
