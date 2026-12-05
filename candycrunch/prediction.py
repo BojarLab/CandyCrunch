@@ -38,7 +38,8 @@ from glycowork.motif.tokenization import (composition_to_mass, get_ion_mzs,
 from candycrunch.inference import CandyCrunchCNN, load_weights, set_num_threads, transform_mz, transform_rt
 from candycrunch.analysis import CandyCrumbs, PEPTIDE_ION_TYPES, supporting_ions, run_jobs, deisotope_ms2, precursor_metals, is_metal_cut
 from candycrunch.confidence import calibrated_confidence
-from candycrunch.utils import read_mzml, read_mzxml, read_mzdata, read_mgf, read_raw_scan_table, read_raw_packet, read_masshunter, read_wiff, read_baf, read_tsf, read_waters, centroid_ion_trap, centroid_tof, mz_order, read_glycan_database, read_transition_list, run_labels, TIMS_MS1_PEAKS, TIMS_MS2_PEAKS
+# (rt_drift, acidic_count and ACIDIC_RESIDUES live in utils, which the app and the reports import without this module; scripts import them from here too)
+from candycrunch.utils import read_mzml, read_mzxml, read_mzdata, read_mgf, read_raw_scan_table, read_raw_packet, read_masshunter, read_wiff, read_baf, read_tsf, read_waters, centroid_ion_trap, centroid_tof, mz_order, read_glycan_database, read_transition_list, run_labels, rt_drift, acidic_count, ACIDIC_RESIDUES, TIMS_MS1_PEAKS, TIMS_MS2_PEAKS
 
 this_dir = os.path.dirname(__file__)
 with open(os.path.join(this_dir, 'glycans.pkl'), 'rb') as f:
@@ -949,7 +950,8 @@ def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
    | :-
-   | Returns a pandas dataframe of spectra with m/z, peak dictionary, retention time, charge, intensity if True, scan (the precursor's Id), activation
+   | Returns a pandas dataframe of spectra with m/z, peak dictionary, retention time, charge, intensity if True, scan (the precursor's Id), activation,
+   | ion_mobility (the precursor's 1/K0 in V s/cm2 where the file records it, else NaN)
    | and the SPECTRUM_DETAILS as in process_mzML_stack, one spectrum per precursor (its PASEF scans summed); survey frames are summed over their ion mobility
    | scans; both are centroided with centroid_tof, on m/z from the file's own TOF calibration (MzCalibration)
    """
@@ -976,7 +978,12 @@ def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
         tims_ids = dict(db.execute('SELECT Id, TimsId FROM Frames').fetchall())
         frames = {i: (t, p, k, c, t1, t2, n) for i, t, p, k, c, t1, t2, n in db.execute('SELECT Id, Time, Polarity, MsMsType, MzCalibration, T1, T2, NumPeaks FROM Frames')}
         calibrations = {row[0]: row[1:] for row in db.execute('SELECT Id, ModelType, DigitizerTimebase, DigitizerDelay, T1, T2, dC1, dC2, C0, C1, C2, C3, C4 FROM MzCalibration')}
-        precursors = db.execute('SELECT Id, LargestPeakMz, MonoisotopicMz, Charge, Intensity, Parent FROM Precursors').fetchall()
+        # with each precursor's TIMS scan at its mobility peak, which reads as 1/K0 on a line from the top of the acquired range (scan 0) to its bottom (the frames' last
+        # scan), as open readers (timsrust, AlphaTims) read it, since Bruker's own model (TimsCalibration) is not documented
+        scan_column = 'ScanNumber' if 'ScanNumber' in {row[1] for row in db.execute('PRAGMA table_info(Precursors)')} else 'NULL'
+        precursors = db.execute(f'SELECT Id, LargestPeakMz, MonoisotopicMz, Charge, Intensity, Parent, {scan_column} FROM Precursors').fetchall()
+        num_scans = db.execute('SELECT MAX(NumScans) FROM Frames').fetchone()[0] if 'NumScans' in {row[1] for row in db.execute('PRAGMA table_info(Frames)')} else None
+        k0_top, k0_bottom = (float(metadata[k]) if metadata.get(k) else None for k in ('OneOverK0AcqRangeUpper', 'OneOverK0AcqRangeLower'))
         # with the collision energy where the table has it
         energy_column = 'CollisionEnergy' if 'CollisionEnergy' in {row[1] for row in db.execute('PRAGMA table_info(PasefFrameMsMsInfo)')} else 'NULL'
         pasef = db.execute(f'SELECT Frame, ScanNumBegin, ScanNumEnd, Precursor, IsolationMz, IsolationWidth, {energy_column} FROM PasefFrameMsMsInfo ORDER BY Frame').fetchall()
@@ -1070,8 +1077,46 @@ def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
             ms2_ints[pid].append(ints[begin:end])
             ms2_frames.setdefault(pid, frame_id)
     tdf_bin.close()
-    peak_ds, rts, mzs, charges, scans, ms1_scans, details = [], [], [], [], [], [], []
-    for pid, largest, mono, charge, _, parent in precursors:
+    # Ions of one charge state lie on one line of 1/K0 against m/z in a run (r 0.95-0.99), the lines of z and z + 1 several times their spread apart, while
+    # Bruker's charge state is 1 for some multiply charged glycans (a trisialylated [M-2H]2- 1512.53, a run's most intense trigger, on the z = 2 line and
+    # 6 robust SD below the z = 1 line, its survey M+1 half a unit above). Each multiple charge's line is fitted on the run's precursors of that charge
+    # (at least 20), refitted without those beyond 3 robust SD, and a charge 1 precursor within 3 robust SD of such a line takes that charge where its
+    # survey frames (the parent and its neighbors) show the M+1 of that charge at a fifth of M or more: real singly charged glycans lie 19-24 robust SD
+    # off the z = 2 line above m/z 1200, but the lines meet at low m/z, and salt clusters of the void volume lie on the z = 2 line there, their survey
+    # M+1 1.003 above. Other charges stay: in glyco-PASEF runs the lines of z = 2-5 overlap (2-4% of precursors nearer another line), and the survey
+    # frames do not refute a divisor (z = 4 shows an M+1 at 1 / 2)
+    k0 = {p[0]: k0_top - (k0_top - k0_bottom) * p[6] / num_scans for p in precursors if None not in (p[6], num_scans, k0_top, k0_bottom)}
+    lines = {}
+    for z in {p[3] for p in precursors if p[2] and p[3] and p[3] > 1}:
+        x, y = np.array([(p[2], k0[p[0]]) for p in precursors if p[2] and p[3] == z and p[0] in k0], dtype = float).reshape(-1, 2).T
+        keep = np.ones(len(x), dtype = bool)
+        for _ in range(2):
+            if keep.sum() < 20:
+                break
+            b, a = np.polyfit(x[keep], y[keep], 1)
+            r = y - a - b * x
+            spread = 1.4826 * np.median(np.abs(r[keep]))
+            keep = np.abs(r) <= 3 * spread
+        else:
+            lines[z] = (a, b, spread)
+
+    def off_line(pid, mz, z):
+        return abs(k0[pid] - lines[z][0] - lines[z][1] * mz) / lines[z][2]
+
+    def survey_shows(parent, mz, z):
+        s, found = bisect.bisect_right(ms1_ids, parent) - 1, np.zeros(2)
+        for k in range(max(s - 1, 0), min(s + 2, len(ms1[0]))) if s >= 0 else ():
+            scan_mzs, scan_ints = ms1[1][ms1[3][k]:ms1[3][k + 1]], ms1[2][ms1[3][k]:ms1[3][k + 1]]
+            found += [scan_ints[np.abs(scan_mzs - c) <= 2e-5 * c].sum() for c in (mz, mz + ISOTOPE_SPACING / z)]
+        return found[0] > 0 and found[1] >= 0.2 * found[0]
+
+    for n, p in enumerate(precursors):
+        if p[2] and p[3] == 1 and p[0] in k0:
+            other = min((q for q in lines if off_line(p[0], p[2], q) <= 3 and survey_shows(p[5], p[2], q)), key = lambda q: off_line(p[0], p[2], q), default = None)
+            if other:
+                precursors[n] = p[:3] + (other,) + p[4:]
+    peak_ds, rts, mzs, charges, scans, ms1_scans, details, mobilities = [], [], [], [], [], [], [], []
+    for pid, largest, mono, charge, _, parent, scan_number in precursors:
         if pid not in ms2_tofs:
             continue
         tof, inverse = np.unique(np.concatenate(ms2_tofs[pid]), return_inverse = True)
@@ -1092,6 +1137,7 @@ def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
         charges.append(int(charge) if mono and charge else None)
         rts.append(frames[frame_id][0] / 60)
         scans.append(pid)
+        mobilities.append(k0_top - (k0_top - k0_bottom) * scan_number / num_scans if None not in (scan_number, num_scans, k0_top, k0_bottom) else np.nan)
         ms1_scans.append(bisect.bisect_right(ms1_ids, frame_id) - 1)
         # SPECTRUM_DETAILS (the file gives the collision energy with the polarity's sign); header_shift holds the header m/z until refinement
         details.append(('tof', frames[frame_id][1], abs(energy) if energy is not None else None, iso_width, scan_low, mzs[-1]))
@@ -1099,7 +1145,7 @@ def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
     df_out['m/z'], drop, intensities = refine_tof_precursors(ms1, mzs, rts, ms1_scans, charges)
     if intensity:
         df_out['intensity'] = intensities
-    df_out['scan'], df_out['activation'] = scans, ['CID'] * len(df_out)
+    df_out['scan'], df_out['activation'], df_out['ion_mobility'] = scans, ['CID'] * len(df_out), mobilities
     df_out = df_out[~drop].reset_index(drop = True)
     df_out['header_shift'] = df_out['header_shift'] - df_out['m/z']
     df_out.attrs['detected_mode'] = detected_mode
@@ -1696,22 +1742,6 @@ def fit_rt_drift(rts, diffs, acidic = None):
     coefs = iter(beta[1:])
     return (float(beta[0]), float(next(coefs)) if use_rt else 0.0, float(next(coefs)) if use_acid else 0.0, rts.min(), rts.max(), n_acid.max(),
             float(np.median(np.abs(resid))))
-
-
-def rt_drift(model, rts, acidic = None):
-    """the drift of fit_rt_drift at retention times rts and acidic residues (each within the range of the anchors), to add to this run's RTs for the other run's\n
-    | Arguments:
-    | :-
-    | model (tuple): from fit_rt_drift
-    | rts (array-like): retention times in this run
-    | acidic (array-like): charged residues of each; default:None (none)\n
-    | Returns:
-    | :-
-    | Returns an array of drifts in minutes
-    """
-    a, b, c, lo, hi, n_max = model[:6]
-    rts = np.asarray(rts, dtype = float)
-    return a + b * np.clip(rts, lo, hi) + c * np.minimum(np.zeros(len(rts)) if acidic is None else acidic, n_max)
 
 
 def transfer_features(ms1, target_mzs, rt_centers, charges, formulas, apex_tolerance = 0.15, mz_calibration = None, min_dotp = 0.9, isotopes = 3, other_charges = None,
@@ -6032,10 +6062,13 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
             spectra = list(spectra) + [None] * len(rows) if spectra is not None else None
             if features is not None and run in features.columns:
                 features[run] = features[run] * factor
+                # (a batch's feature RTs are on its reference clock, where a row of this run stands at its own RT with the run's drift added)
+                model = features.attrs.get('rt_drift', {}).get(run)
                 for mz, row in df.iloc[-len(rows):].iterrows():
                     comp = plain_composition(row['composition']) if isinstance(row['composition'], dict) else None
-                    open_cells = [(abs(rt - row['RT']), k) for k, (c, rt, v) in enumerate(zip(features['composition'], features['RT'], features[run]))
-                                  if comp is not None and isinstance(c, dict) and plain_composition(c) == comp and abs(rt - row['RT']) <= intra_cat_thresh and not v > 0]
+                    rt_ref = row['RT'] + (float(rt_drift(model, [row['RT']], [acidic_count(row['composition'])])[0]) if model else 0.0)
+                    open_cells = [(abs(rt - rt_ref), k) for k, (c, rt, v) in enumerate(zip(features['composition'], features['RT'], features[run]))
+                                  if comp is not None and isinstance(c, dict) and plain_composition(c) == comp and abs(rt - rt_ref) <= intra_cat_thresh and not v > 0]
                     if open_cells:
                         k = features.index[min(open_cells)[1]]
                         features.loc[k, run] = row['rel_abundance']
@@ -6044,13 +6077,14 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
                     else:
                         entry = new_features.setdefault(row['notes'], {'top1_pred': row['top1_pred'], 'm/z': mz, 'RT': [], 'charge': row['charge'], 'composition': row['composition'],
                                                                        'GlyTouCan_ID': row['GlyTouCan_ID'], 'n_files_ms2': 0, 'flag': ''})
-                        entry['RT'].append(row['RT'])
+                        entry['RT'].append(rt_ref)
                         entry[run], entry[f'evidence_{run}'] = row['rel_abundance'], 'ms1_only'
         filled[run] = (df.reset_index() if 'm/z' in (table[0] if isinstance(table, tuple) else table).columns else df, spectra) if isinstance(table, tuple) else (
             df.reset_index() if 'm/z' in table.columns else df)
     if features is not None and new_features:
-        added = pd.DataFrame([{**entry, 'RT': round(float(np.mean(entry['RT'])), 2)} for entry in new_features.values()])
+        added, attrs = pd.DataFrame([{**entry, 'RT': round(float(np.mean(entry['RT'])), 2)} for entry in new_features.values()]), features.attrs
         features = pd.concat([features, added[[c for c in added.columns if c in features.columns]]], ignore_index = True)
+        features.attrs = attrs
     return filled, features, messages
 
 
@@ -6604,7 +6638,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
             smear = len(band) >= 50 and sum(band) > 0.5 * sum(d.values()) and sum(band[:3]) < 0.5 * sum(band)
             peaks.append({m: y for m, y in d.items() if m <= 0.94 * top} if smear else d)
         loaded_file['peak_d'] = peaks
-        loaded_file = loaded_file[[bool(d) for d in loaded_file['peak_d']]]
+        loaded_file = loaded_file[np.array([bool(d) for d in loaded_file['peak_d']], dtype = bool)]
     # A targeted run (PRM, tMS2) isolates a list of precursor m/z over and over, without survey scans and so without precursor intensities; there each
     # MS2's own signal (PRM quantifies by fragments) traces its target's elution, so it finds the peaks and abundances that precursor intensities give
     targeted = not intensity and len(loaded_file) >= 100 and (loaded_file[idx_col].round(4).map(loaded_file[idx_col].round(4).value_counts()) >= 20).mean() >= 0.9
@@ -6841,7 +6875,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     if _pair is not None:
         # and only compositions of the other class can give one of its structures, so only they go to the model
         pair_comps = set(df_use.loc[df_use['glycan_type'] == _pair[0], 'comp_str'])
-        df_out = df_out[[isinstance(c, dict) and stringify_dict(c) in pair_comps for c in df_out['composition']]]
+        df_out = df_out[np.array([isinstance(c, dict) and stringify_dict(c) in pair_comps for c in df_out['composition']], dtype = bool)]
     # Orbitrap fragment errors scale with m/z (0.02 Da is 100 ppm at m/z 200), so they are matched within 15 ppm, as the app annotates them: GPST000548 +0.010,
     # GPST000403 +0.001 (10 ppm +0.010/+0.006, 20 ppm as 15). TOF MS2 keep 0.05 Da: 50 ppm lost GPST000570 N 0.032 and O 0.015
     fragment_ppm = 15 if trap == 'orbitrap' else None
@@ -7200,7 +7234,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
             (df_out['annotation_score'].values >= 10) & ((df_out['charge'].values <= 2) | z3) & ~df_out['spec_id'].isin(set(df_out['spec_id'][has_pred])).values
             & (np.array([isinstance(c, dict) and ('Neu5Gc' in c or ('free' in classes and (len(classes) == 1 or g in free))) for c, g in zip(
                 df_out['composition'], df_out['candidate_structure'])], dtype = bool) | z3 | clear))))
-        picks = df_out.reset_index(drop = True).assign(_fit = fits, _reach = reachable)[ok].sort_values(['_fit', '_reach', 'annotation_score'], ascending = False).groupby('spec_id').head(1)
+        picks = df_out.reset_index(drop = True).assign(_fit = fits, _reach = reachable)[ok.astype(bool)].sort_values(['_fit', '_reach', 'annotation_score'], ascending = False).groupby('spec_id').head(1)
         for i in picks.index.values:
             g = df_out['candidate_structure'].iloc[i]
             df_out.iat[i, df_out.columns.get_loc('predictions')] = [(g, round(pred_thresh, 4))]
@@ -7662,7 +7696,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
             offset = modification_mass_dict.get(end, 0) - label
             df_end = df_end.assign(re_offset = offset, reducing_end = end or 'free')[[c for c in df_out.columns if c in df_end.columns or c in ('re_offset', 'reducing_end')]]
             df_end.index = pd.Index(df_end.index.values - offset / np.abs(df_end['charge'].values), name = df_out.index.name)
-            df_out = pd.concat([df_out[[key not in taken for key in keys]], df_end])
+            df_out = pd.concat([df_out[np.array([key not in taken for key in keys], dtype = bool)], df_end])
         # ... and the run's own rows name their reducing end as well
         own_end = modification or ('free' if not mass_tag else f'custom {mass_tag}')
         df_out['reducing_end'] = [own_end if o == 0 else e for o, e in zip(df_out['re_offset'], df_out['reducing_end'])]
@@ -7818,14 +7852,6 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     return (df_out, spectra_out) if spectra else df_out.drop(columns = ['ms3'], errors = 'ignore')
 
 
-ACIDIC_RESIDUES = {'Neu5Ac', 'Neu5Gc', 'Kdn', 'S', 'P', 'HexA'}
-
-
-def acidic_count(composition):
-    # Charged residues of a composition (linkage-split keys of derivatized sialic acids are neutral and do not count)
-    return sum(v for k, v in composition.items() if k in ACIDIC_RESIDUES) if isinstance(composition, dict) else 0
-
-
 def concat_files(frames):
     # The row tables of several files as one: a column without any value in one file (precursor_charge of a file without instrument charges) would set
     # the dtype of the concatenation in future pandas; it takes the dtype that the files with values give it, which is what pandas does so far
@@ -7903,7 +7929,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
    |                               feature of its own; default:None\n
    | Returns:
    | :-
-   | Returns a tuple of (feature table with one row per composition of an isomer group (by its structure, or by its composition where no file names one and MS2 shows it in some file; a glycan that files report at different charge states is one row): top1_pred, consensus m/z, RT, charge, composition, GlyTouCan_ID, number of files with MS2 evidence, flag (what most of its files with MS2 evidence note it as: in-source fragment, peeling product, other class, glucose oligomer, joined by '; '; empty for most; group comparisons leave flagged features out), then per file its rel_abundance (num_spectra if no file has intensities) and evidence_<file> ('ms2', or 'ms1_only' where the file has only MS1 signal of it); dict of per-file dataframes with the confidence of each structure (none for MS1-only rows) and the evidence of each row ('ms2' or 'ms1_only'), or of (dataframe, spectra) tuples if spectra=True, with the columns xic and confidence_terms, and ms3 for files with MS3 spectra, as in wrap_inference)
+   | Returns a tuple of (feature table with one row per composition of an isomer group (by its structure, or by its composition where no file names one and MS2 shows it in some file; a glycan that files report at different charge states is one row): top1_pred, consensus m/z, RT (on the clock of the file the others are aligned to, see intra_cat_thresh: the median of its rows' RTs with their file's drift added; the table's attrs['rt_reference'] names that file (None where no file was aligned) and attrs['rt_drift'] holds each aligned file's drift, a fit_rt_drift model for rt_drift), charge, composition, GlyTouCan_ID, number of files with MS2 evidence, flag (what most of its files with MS2 evidence note it as: in-source fragment, peeling product, other class, glucose oligomer, joined by '; '; empty for most; group comparisons leave flagged features out), then per file its rel_abundance (num_spectra if no file has intensities) and evidence_<file> ('ms2', or 'ms1_only' where the file has only MS1 signal of it); dict of per-file dataframes with the confidence of each structure (none for MS1-only rows) and the evidence of each row ('ms2' or 'ms1_only'), or of (dataframe, spectra) tuples if spectra=True, with the columns xic and confidence_terms, and ms3 for files with MS3 spectra, as in wrap_inference)
    """
     if not spectra_filepath_list:
         raise ValueError('spectra_filepath_list holds no files')
@@ -8486,7 +8512,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     value_col = 'rel_abundance' if 'rel_abundance' in all_outputs.columns else 'num_spectra'
     # One glycan stays one feature when files report it at different charge states or in neighboring m/z clusters: groups with the same structure, RTs
     # within intra_cat_thresh and no file in common join the group seen in the most files, which supplies m/z, RT and charge
-    groups = all_outputs.assign(RT = all_outputs['RT'] + drift(all_outputs['RT'], all_outputs['condition_label'], all_outputs['composition'])).groupby(group_keys).agg(
+    aligned = all_outputs['RT'].values + drift(all_outputs['RT'], all_outputs['condition_label'], all_outputs['composition'])
+    groups = all_outputs.assign(RT = aligned).groupby(group_keys).agg(
         top1 = ('top1_pred', 'first'), rt = ('RT', 'median'), files = ('condition_label', set)).reset_index()
     groups = groups.assign(n = groups['files'].map(len)).sort_values('n', ascending = False, kind = 'stable')
     target = {}
@@ -8503,7 +8530,9 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     rep = np.array([k not in target for k in keys], dtype = bool)
     merged = [target.get(k, k) for k in keys]
     all_outputs = all_outputs.assign(mass_label = [k[0] for k in merged], category_label = [k[1] for k in merged], comp_key = [k[2] for k in merged])
-    combined_batch = all_outputs[rep].groupby(group_keys).agg(top1_pred = ('top1_pred', 'first'), mz = ('m/z', 'median'),
+    # A feature's RT is on the reference file's clock, on which its isomer groups were formed and merged: the files' own RTs differ by their drift, and
+    # their median had put features up to minutes off that clock and listed isomers of drifting runs out of their order
+    combined_batch = all_outputs[rep].assign(RT = aligned[rep]).groupby(group_keys).agg(top1_pred = ('top1_pred', 'first'), mz = ('m/z', 'median'),
                                                          RT = ('RT', 'median'), charge = ('charge', 'first'),
                                                          composition = ('composition', 'first'),
                                                          GlyTouCan_ID = ('GlyTouCan_ID', 'first'))
@@ -8529,6 +8558,11 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     combined_batch = combined_batch.rename(columns = {'mz': 'm/z'})
     combined_batch = combined_batch.iloc[np.argsort(mz_order(combined_batch['m/z'], combined_batch['RT'], combined_batch['charge'].values,
                                                              combined_batch['composition'].tolist()))].reset_index(drop = True)
+    # Each aligned file's drift (fit_rt_drift's model, plain floats), by which a reader finds a feature in that file's own RTs (glycan_report's searches,
+    # the app's rows of a feature): a feature's RT R lies at T in the file where T + rt_drift(model, [T], [its acidic residues]) = R; and the file whose
+    # clock the RTs are on, which the report and the app name (None where no file was aligned, and the RTs are the medians of the files' own)
+    combined_batch.attrs['rt_drift'] = {k: tuple(float(x) for x in model) for k, model in rt_shift.items()}
+    combined_batch.attrs['rt_reference'] = str(ref) if rt_shift else None
     return combined_batch, inference_dfs
 
 

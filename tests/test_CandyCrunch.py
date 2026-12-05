@@ -669,6 +669,9 @@ def test_candycrunch_batch(batch_set, result_collector, verbose):
                if top is None and evidence == 'ms2' and isinstance(c, dict) and c)
     assert all(label in combined.columns and f'evidence_{label}' in combined.columns for label in labels)
     assert (combined['n_files_ms2'] > 0).all()
+    # The file whose clock the feature RTs are on, which has no drift of its own
+    reference = combined.attrs['rt_reference']
+    assert reference in labels and reference not in combined.attrs['rt_drift'] if combined.attrs['rt_drift'] else reference is None
 
 
 def test_reducing_end_check(capsys):
@@ -846,6 +849,16 @@ def test_transition_list(tmp_path, monkeypatch):
     assert np.isclose(filled['rel_abundance'].iloc[1] / filled['rel_abundance'].iloc[0], row['rel_abundance'] / 5e6, rtol = 1e-3)
     assert np.allclose(features['run'], filled['rel_abundance']) and list(features['evidence_run']) == ['ms2', 'ms1_only'] and len(features) == 2
     assert messages == ['run: 1 quantified from the survey scans, 1 reported already; no peak within its window: core 2.']
+    # A batch's feature RTs are on its reference clock, which this run's RTs trail by 2 min: sialyl-T at 12.0 fills the feature at 14.4 there, or, where the
+    # table has none, is a feature of its own at 14.0; the table keeps its drifts
+    drift = {'run': (2.0, 0.0, 0.0, 0.0, 20.0, 0.0, 0.0)}
+    for kept in (2, 1):
+        drifted = pd.DataFrame({'top1_pred': [None, None], 'm/z': [ion(glycans[1][0]), ion(glycans[0][0])], 'RT': [10.0, 14.4], 'charge': [-1, -1],
+                                'composition': [glycans[1][0], glycans[0][0]], 'run': [100.0, np.nan], 'evidence_run': ['ms2', None]}).iloc[:kept]
+        drifted.attrs['rt_drift'] = drift
+        features = fill_transitions({'run': (table.assign(top1_pred = None, GlyTouCan_ID = ''), [{204.09: 1.0}])}, entries[:3], ['run.mzML'], features = drifted)[1]
+        assert len(features) == 2 and features['run'].notna().all() and features.attrs['rt_drift'] == drift
+        assert abs(features['RT'].iloc[1] - (14.4 if kept == 2 else 14.0)) <= 0.02
 
 
 def test_quantification_synthetic(result_collector):
@@ -2170,7 +2183,9 @@ def test_tof_precursors():
 def test_tdf_frames(tmp_path):
     # A DDA-PASEF .d with one survey frame and one PASEF frame, written as compression type 2 (zstd) and as type 1 (LZF per scan, as literal runs and one
     # overlapping back reference): survey peaks come back at the m/z of their TOF index, summed over scans, and the precursor's MS2 spectrum sums only its
-    # own scans (2-5; the peak in scan 8 belongs to another precursor)
+    # own scans (2-5; the peak in scan 8 belongs to another precursor). Both precursors are charge 1 in the header and lie on the z = 2 line of 1/K0
+    # against m/z, which 20 precursors of each charge without spectra set: the first takes charge 2, as the survey frame shows its M+1 half a unit
+    # above, the second keeps charge 1 without it
     try:
         from compression.zstd import compress
     except ImportError:
@@ -2179,7 +2194,8 @@ def test_tdf_frames(tmp_path):
         return round((300 + np.sqrt(1e12 / 157000 * mz) - 24864) / 0.2)
     def mz(tof):
         return (tof * 0.2 + 24864 - 300) ** 2 * 157000 / 1e12
-    survey = {3: [(tof(1000.0), 500)], 5: [(tof(1111.392), 100)], 6: [(tof(1111.392), 50)]}
+    # (a peak over two neighboring TOF bins at 1500 gives the grid its bin width, which keeps the precursor's M+1 apart from its M)
+    survey = {3: [(tof(1000.0), 500), (tof(1500.0), 20), (tof(1500.0) + 1, 20)], 5: [(tof(1111.392), 100), (tof(1111.392 + 1.00336 / 2), 80)], 6: [(tof(1111.392), 50)]}
     pasef = {2: [(tof(500.0), 40)], 3: [(tof(600.0), 100), (tof(600.0) + 1, 100), (tof(600.0) + 2, 100)], 4: [(tof(500.0), 60), (tof(700.0), 30)],
              8: [(tof(800.0), 1000)]}
     outputs = []
@@ -2217,26 +2233,35 @@ def test_tdf_frames(tmp_path):
         db = sqlite3.connect(folder / 'analysis.tdf')
         db.execute('CREATE TABLE GlobalMetadata (Key TEXT, Value TEXT)')
         db.execute("INSERT INTO GlobalMetadata VALUES ('TimsCompressionType', ?)", (compression,))
-        db.execute('CREATE TABLE Frames (Id INTEGER, Time REAL, Polarity TEXT, MsMsType INTEGER, TimsId INTEGER, NumPeaks INTEGER, MzCalibration INTEGER, T1 REAL, T2 REAL)')
-        db.executemany('INSERT INTO Frames VALUES (?, ?, ?, ?, ?, ?, 1, 25.0, 25.0)', [(1, 600.0, '-', 0, tims_ids[0], 3), (2, 600.1, '-', 8, tims_ids[1], 7)])
+        db.executemany('INSERT INTO GlobalMetadata VALUES (?, ?)', [('OneOverK0AcqRangeLower', '0.6'), ('OneOverK0AcqRangeUpper', '1.6')])
+        db.execute('CREATE TABLE Frames (Id INTEGER, Time REAL, Polarity TEXT, MsMsType INTEGER, TimsId INTEGER, NumPeaks INTEGER, MzCalibration INTEGER, T1 REAL, T2 REAL, NumScans INTEGER)')
+        db.executemany('INSERT INTO Frames VALUES (?, ?, ?, ?, ?, ?, 1, 25.0, 25.0, 10)', [(1, 600.0, '-', 0, tims_ids[0], 6), (2, 600.1, '-', 8, tims_ids[1], 7)])
         db.execute('CREATE TABLE MzCalibration (Id INTEGER, ModelType INTEGER, DigitizerTimebase REAL, DigitizerDelay REAL, T1 REAL, T2 REAL, dC1 REAL, dC2 REAL, C0 REAL, C1 REAL, C2 REAL, C3 REAL, C4 REAL)')
         db.execute('INSERT INTO MzCalibration VALUES (1, 1, 0.2, 24864, 25.0, 25.0, 0, 0, 300, 157000, 0, 0, 0)')
-        db.execute('CREATE TABLE Precursors (Id INTEGER, LargestPeakMz REAL, MonoisotopicMz REAL, Charge INTEGER, Intensity REAL, Parent INTEGER)')
-        db.execute('INSERT INTO Precursors VALUES (1, ?, ?, 2, 100, 1)', (mz(tof(1111.392)), mz(tof(1111.392))))
+        db.execute('CREATE TABLE Precursors (Id INTEGER, LargestPeakMz REAL, MonoisotopicMz REAL, Charge INTEGER, Intensity REAL, Parent INTEGER, ScanNumber REAL)')
+        db.execute('INSERT INTO Precursors VALUES (1, ?, ?, 1, 100, 1, 4.0)', (mz(tof(1111.392)), mz(tof(1111.392))))
+        db.execute('INSERT INTO Precursors VALUES (2, ?, ?, 1, 100, 1, ?)', (mz(tof(1000.0)), mz(tof(1000.0)), (1.6 - 1.2 - 0.00046 * (1000.0 - 1111.392)) * 10))
+        # the lines: 1/K0 = 1.2 + 0.00046 (m/z - 1111.392) for z = 2 and 0.6 + 0.00065 m/z for z = 1, each precursor 0.005 off them
+        db.executemany('INSERT INTO Precursors VALUES (?, ?, ?, ?, 100, 1, ?)', [(3 + 2 * k + z - 1, m, m, z, (1.6 - k0 - 0.005 * (-1) ** k) * 10) for k in range(20)
+                                                                               for z, m, k0 in ((1, 400 + 50 * k, 0.6 + 0.00065 * (400 + 50 * k)),
+                                                                                                (2, 600 + 50 * k, 1.2 + 0.00046 * (600 + 50 * k - 1111.392)))])
         db.execute('CREATE TABLE PasefFrameMsMsInfo (Frame INTEGER, ScanNumBegin INTEGER, ScanNumEnd INTEGER, Precursor INTEGER, IsolationMz REAL, IsolationWidth REAL)')
-        db.execute('INSERT INTO PasefFrameMsMsInfo VALUES (2, 2, 6, 1, 1111.4, 3.0)')
+        db.executemany('INSERT INTO PasefFrameMsMsInfo VALUES (2, ?, ?, ?, ?, 3.0)', [(2, 6, 1, 1111.4), (7, 9, 2, 1000.0)])
         db.commit()
         db.close()
         outputs.append(process_tdf_stack(str(folder), intensity = True, extract_ms1 = True))
     for df in outputs:
         _, ms1_mzs, ms1_ints, _ = df.attrs['ms1']
-        assert np.allclose(ms1_mzs, [mz(tof(1000.0)), mz(tof(1111.392))], rtol = 1e-7) and np.allclose(ms1_ints, [500, 150])
-        assert len(df) == 1 and abs(df['m/z'][0] - mz(tof(1111.392))) < 1e-4 and df['precursor_charge'][0] == 2 and abs(df['RT'][0] - 10.0) < 1e-9
+        assert np.allclose(ms1_mzs, [mz(tof(1000.0)), mz(tof(1111.392)), mz(tof(1111.392 + 1.00336 / 2)), (mz(tof(1500.0)) + mz(tof(1500.0) + 1)) / 2], rtol = 1e-7)
+        assert np.allclose(ms1_ints, [500, 150, 80, 40])
+        assert len(df) == 2 and abs(df['m/z'][0] - mz(tof(1111.392))) < 1e-4 and df['precursor_charge'].tolist() == [2, 1] and abs(df['RT'][0] - 10.0) < 1e-9
+        # scan 4 of 10 on the acquired range 1.6 (scan 0) to 0.6
+        assert abs(df['ion_mobility'][0] - 1.2) < 1e-12
         peaks = sorted(df['peak_d'][0].items())
         assert np.allclose([m for m, _ in peaks], [mz(tof(500.0)), mz(tof(600.0) + 1), mz(tof(700.0))], rtol = 1e-6) and np.allclose([i for _, i in peaks], [100, 300, 30])
     assert outputs[0]['peak_d'][0] == outputs[1]['peak_d'][0]
     # Details from the PASEF table and frames; this file has no collision energy column and no acquisition range
-    assert outputs[0][['analyzer', 'polarity', 'isolation_width']].values.tolist() == [['tof', '-', 3.0]] and outputs[0][['collision_energy', 'scan_low']].isna().all(axis = None)
+    assert outputs[0][['analyzer', 'polarity', 'isolation_width']].values.tolist() == [['tof', '-', 3.0]] * 2 and outputs[0][['collision_energy', 'scan_low']].isna().all(axis = None)
 
 
 def test_thermo_raw(tmp_path):

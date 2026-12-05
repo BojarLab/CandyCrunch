@@ -73,7 +73,7 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     from glycowork.motif.annotate import quantify_motifs
     from candycrunch.differential import abundance_table, _row_label
     from candycrunch import __version__
-    from candycrunch.utils import format_composition, run_labels
+    from candycrunch.utils import acidic_count, format_composition, rt_drift, run_labels
     # (with spectra = True the batch gives each run as its table and its spectra, the peaks behind each row)
     peak_lists = {r: t[1] for r, t in runs.items() if isinstance(t, tuple)}
     runs = {r: t[0] if isinstance(t, tuple) else t for r, t in runs.items()}
@@ -101,7 +101,7 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
         best = hits.loc[hits['n_files_ms2'].idxmax()] if len(hits) else None
         charge = int(s.get('charge') or (best['charge'] if best is not None else features['charge'].iloc[0]))
         specs.append({'composition': comp, 'charge': charge, 'rt': s.get('rt') or (float(best['RT']) if best is not None else None), 'mz': ion_mz(comp, charge),
-                      'name': s.get('name') or format_composition(comp, 'letters')})
+                      'name': s.get('name') or format_composition(comp, 'letters'), 'feature': best.name if best is not None and not s.get('rt') else None})
         note[[c == comp for c in features['composition']]] = f"Internal standard {specs[-1]['name']}"
     # Per run: the standards' integrated MS1 signal and apex, the run's integrated glycan signal (its (de)protonated rows integrated again at their
     # theoretical m/z and own RT), and the MS1 apex of every candidate glycan of the profile near its RT
@@ -110,6 +110,7 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     candidates = features.index[in_profile & np.array([isinstance(c, dict) and bool(c) for c in features['composition']])]
     cand_mz = [ion_mz(features.loc[i, 'composition'], int(features.loc[i, 'charge'])) for i in candidates]
     measured, genuine = pd.DataFrame(np.nan, index = candidates, columns = run_cols), pd.DataFrame(False, index = candidates, columns = run_cols)
+    labels = [_row_label(s, c) for s, c in zip(features['top1_pred'], features['composition'])]
     if specs and spectra_filepaths:
         from candycrunch.prediction import load_spectra_filepath, extract_xic_areas, in_source_rows
         by_run = dict(zip(run_labels(spectra_filepaths), spectra_filepaths))
@@ -117,6 +118,21 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
             df = load_spectra_filepath(by_run[r], extract_ms1 = True)
             ms1, trap = df.attrs['ms1'][:4], df.attrs.get('detected_ms1_trap') in ('linear', 'amazon')
             analyzers[r] = (df.attrs.get('detected_ms1_trap'), df.attrs.get('detected_trap'))
+            # Each feature's RT in this run: that of the run's row of it where the run reports it (of its structure, or composition, the one nearest to it on
+            # the batch's reference clock), else the feature's RT taken back by the run's drift. The feature table's RTs are the reference file's, and a run
+            # drifting by minutes from it was searched off its peaks
+            model, run_rows = features.attrs.get('rt_drift', {}).get(r), runs[r]
+            shift = lambda rts, comps: rt_drift(model, rts, [acidic_count(c) for c in comps]) if model else np.zeros(len(rts))
+            local = features['RT'].values.astype(float)
+            for _ in range(10):
+                local = features['RT'].values.astype(float) - shift(local, features['composition'])
+            own_rts = run_rows['RT'].values.astype(float)
+            own_labels, aligned = np.array([_row_label(s, c) for s, c in zip(run_rows['top1_pred'], run_rows['composition'])], dtype = object), own_rts + shift(own_rts, run_rows['composition'])
+            for k, (label, rt, value) in enumerate(zip(labels, features['RT'], features[r])):
+                same = own_labels == label
+                if pd.notna(value) and label is not None and same.any():
+                    local[k] = own_rts[same][np.argmin(np.abs(aligned[same] - rt))]
+            local = pd.Series(local, index = features.index)
             tol = 0.5 if trap else 0.02
             t = runs[r].reset_index()
             t = t[np.array([isinstance(c, dict) and bool(c) for c in t['composition']]) & t.get('adduct', pd.Series(None, index = t.index)).isna().values & (t['rel_abundance'] > 0).values
@@ -127,12 +143,12 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
             if len(candidates):
                 # (apex heights, not areas, as integration bounds scatter more; whether the apex is a peak of its own is kept apart, as where a run's RT
                 # shift puts the apex near the window's edge it fails that test but still measures the ion)
-                found = extract_xic_areas(ms1, cand_mz, features.loc[candidates, 'RT'].values.astype(float), charges = features.loc[candidates, 'charge'].values,
+                found = extract_xic_areas(ms1, cand_mz, local[candidates].values, charges = features.loc[candidates, 'charge'].values,
                                           mz_tolerance = tol, search_window = 1.0)
                 measured[r], genuine[r] = found[2], found[3]
             span = (float(df['RT'].min()), float(df['RT'].max()))
             for k, spec in enumerate(specs):
-                center, window = (spec['rt'], 1.0) if spec['rt'] is not None else (sum(span) / 2, (span[1] - span[0]) / 2)
+                center, window = (spec['rt'] if spec['feature'] is None else local[spec['feature']], 1.0) if spec['rt'] is not None else (sum(span) / 2, (span[1] - span[0]) / 2)
                 area, apex, height = extract_xic_areas(ms1, [spec['mz']], [center], charges = [spec['charge']], mz_tolerance = tol, search_window = window,
                                                        glycans = [formula(spec['composition'])])[:3]
                 # (ion-trap precursors read up to a few tenths of an m/z off)
@@ -307,7 +323,8 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     told = {'ion mode': ' and '.join(sorted(modes)), 'mass analyzer': (f'{ms1} (MS1 and MS2)' if ms1 == ms2 else ', '.join(f'{a} ({k})' for a, k in ((ms1, 'MS1'), (ms2, 'MS2')) if a)) if ms1 or ms2 else '',
             'activation': activation}
     shown |= {k: v for k, v in told.items() if v and k not in shown}
-    report['glycans'].attrs = {'title': title, 'settings': shown, 'standards': specs, 'samples': samples, 'empty': empty,
+    reference = features.attrs.get('rt_reference')
+    report['glycans'].attrs = {'title': title, 'settings': shown, 'standards': specs, 'samples': samples, 'empty': empty, 'reference': names.get(reference, reference),
                                'linked': [f"{format_composition(features.loc[i, 'composition'])} at m/z {theoretical[i] if theoretical[i] == theoretical[i] else features.loc[i, 'm/z']:.2f}, {features.loc[i, 'RT']:.1f} min, {f:.0%} of the standard's signal"
                                           + (f" (above it in {n} sample{'s' if n > 1 else ''})" if n else '') for i, (f, n) in linked.items()]}
     if filepath:
@@ -391,6 +408,10 @@ def write_report(report, filepath, drawings = True, spectra = True):
         text.append((f"{listed(info['empty'])} hold{'s' if len(info['empty']) == 1 else ''} no glycan of the profile; {'its column is' if len(info['empty']) == 1 else 'their columns are'} empty.", 0))
     if info['settings']:
         text.append(('Settings: ' + '; '.join(f'{k} {v}' for k, v in info['settings'].items()) + '.', 0))
+    if info.get('reference'):
+        own = [name for name, shown in (('Samples', standards), ('Spectra', len(shown_spectra))) if shown]
+        text.append((f"Retention times of the Glycans and Peaks sheets are on the clock of {info['reference']}: the other samples' retention times were aligned to it by "
+                     "the glycans they share" + (f"; the {' and '.join(own)} sheet{'s give' if len(own) > 1 else ' gives'} each sample's own" if own else '') + '.', 0))
     text += [('', 0), ('Sheets', 12),
              ("Glycans: one row per glycan (a structure's peaks at different retention times, or those of a composition without a structure, summed; their retention times are listed), "
               "by mass and, among isomers, by retention time, per sample in % of that sample's glycan signal, so every sample sums to 100. Mass is the neutral "
@@ -573,6 +594,9 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
     adducts = {'Negative': '[M-nH]n-, and formate, acetate, and HCO3- adducts', 'Positive': '[M+nH]n+, and Na+, K+, and NH4+ adducts'}
     user_adducts = [s['adducts']] if isinstance(s['adducts'], str) else list(s['adducts'] or [])
     multiple = len(runs) > 1
+    # (a batch's feature table names the run its RTs are on, and holds no drift where no run was aligned to it, as runs that share too few glycans)
+    reference = features.attrs.get('rt_reference') if features is not None else None
+    aligned = multiple and not (features is not None and features.attrs.get('rt_drift') == {})
     rows = [
         ('Sample preparation', 'Defined sample', 'Sample name', '; '.join(MIRAGE_SAMPLES[c] for c in classes if c in MIRAGE_SAMPLES)),
         ('Sample preparation', 'Sample Processing – Modification', 'Type of modification', '; '.join(
@@ -583,12 +607,13 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
         ('Peak list generation', 'MS raw data processing software', 'Software version', __version__),
         ('Peak list generation', 'MS raw data processing strategy', 'Strategy', '; '.join(
             ['Peak picking', 'De-isotoping', 'Precursor recalculation', 'm/z calibration', 'Charge state calculation', 'Adduct deconvolution', 'Data filtering'] +
-            (['Retention time alignment'] if multiple else []))),
+            (['Retention time alignment'] if aligned else []))),
         ('Peak list generation', 'MS raw data processing strategy', 'Parameters',
          f"MS2 spectra of one precursor m/z (within {s['ppm_thresh']:g} ppm) and chromatographic peak (within {s['rt_diff']:g} min) pooled into one peak; "
          "precursor m/z refined on the survey scans (monoisotopic peak, charge from the isotope spacing); the ions of one glycan at other charge states and "
-         "with adducts combined" + ("; runs aligned by their retention time drift" if multiple else '') + (
-             f", a glycan's peaks across runs within {s['intra_cat_thresh']:g} min" if multiple and s.get('intra_cat_thresh') is not None else '')),
+         "with adducts combined" + ("; runs aligned by their retention time drift" if aligned else '') + (
+             f"{',' if aligned else ';'} a glycan's peaks across runs within {s['intra_cat_thresh']:g} min" if multiple and s.get('intra_cat_thresh') is not None else '') + (
+             f"; the Quantification sheet's retention times on the clock of {reference}, the run the others are aligned to" if reference else '')),
         ('Peak list generation', 'Processed data file', 'Format', ', '.join(formats)),
         ('Glycomic search', 'Identification software', 'Software name', 'CandyCrunch'),
         ('Glycomic search', 'Identification software', 'Software version', __version__),

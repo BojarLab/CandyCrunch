@@ -157,6 +157,37 @@ def test_glycan_report(tmp_path, monkeypatch):
     assert len(shown) == len(glycans) and len(scales) == 1 and svgs == len(glycans)
 
 
+def test_glycan_report_drifted_run(tmp_path, monkeypatch):
+    # The feature table's RTs are on the batch's reference clock: a run whose RTs lie 3 min later (beyond the 1-min search windows) is searched at its own
+    # RTs, so its standard, its candidates' apexes, and the profile come out as without the drift
+    reports = []
+    for drift in (0.0, 3.0):
+        features, runs = batch()
+        runs['run8']['RT'] += drift
+        features.attrs.update(rt_drift = {'run8': (-drift, 0.0, 0.0, 0.0, 30.0, 0.0, 0.0)}, rt_reference = 'run1')
+
+        def load(path, extract_ms1 = False, drift = drift):
+            run = os.path.basename(path)[:-3]
+            shift = drift if run == 'run8' else 0.0
+            rts, mzs, ints, offsets = survey_scans(run)
+            df = pd.DataFrame({'m/z': [ion(GLYCANS['STD'][1], -2) - 0.3] * 3, 'RT': [17.0 + shift, 17.1 + shift, 17.2 + shift]})
+            df.attrs = {'ms1': (rts + shift, mzs, ints, offsets), 'detected_ms1_trap': 'linear'}
+            return df
+
+        monkeypatch.setattr(candycrunch.prediction, 'load_spectra_filepath', load)
+        reports.append(glycan_report(features, runs, None, spectra_filepaths = [str(tmp_path / f'{r}.cc') for r in AMOUNTS], standards = ['H5N3A2']))
+    pd.testing.assert_frame_equal(reports[0]['glycans'], reports[1]['glycans'])
+    samples, shifted = reports[0]['samples'].set_index('Sample'), reports[1]['samples'].set_index('Sample')
+    assert abs(shifted.loc['run8', 'H5N3A2: RT (min)'] - samples.loc['run8', 'H5N3A2: RT (min)'] - 3) < 0.03
+    pd.testing.assert_frame_equal(samples.drop(columns = 'H5N3A2: RT (min)'), shifted.drop(columns = 'H5N3A2: RT (min)'))
+    # The About names the sample whose clock the feature RTs are on
+    from openpyxl import load_workbook
+    from candycrunch.reporting import write_report
+    write_report(reports[1], str(tmp_path / 'drifted.xlsx'), drawings = False)
+    about = ' '.join(str(c.value) for c in load_workbook(str(tmp_path / 'drifted.xlsx'))['About']['A'])
+    assert 'Retention times of the Glycans and Peaks sheets are on the clock of run1' in about and 'the Samples sheet gives' in about
+
+
 def test_glycan_report_evidence(tmp_path):
     """each glycan's diagnostic ions come from the spectrum of its best confidence, and link to that spectrum, annotated, in the Spectra sheet"""
     features, runs = batch()
@@ -220,6 +251,7 @@ def test_mirage_report(tmp_path):
         t['num_spectra'], t['ppm_error'] = 3, 2.5
     runs['run1']['excluded'] = [k == 0 for k in range(len(runs['run1']))]
     path = str(tmp_path / 'mirage.xlsx')
+    features.attrs['rt_reference'] = 'run1'
     report = mirage_report(runs, path, features = features, settings = {'glycan_class': 'O'}, files = ['C:/runs/a.raw', 'C:/runs/b.mzML'])
     assert pd.ExcelFile(path).sheet_names == ['About', 'GlycoPOST', 'Annotation', 'Quantification']
     # Every glycan peak but the one excluded in curation, with its theoretical m/z, the mass error as measured, and its structure features
@@ -231,6 +263,11 @@ def test_mirage_report(tmp_path):
     # GlycoPOST's preset fields as its form names them, and the quantification across runs
     fields = report['glycopost'].set_index('Field')['Value']
     assert fields['Format'] == 'mzml, raw' and fields['Precursor-ion mass tolerance'].startswith('300 ppm') and fields['Ion mode'] == 'Negative'
+    assert "the Quantification sheet's retention times on the clock of run1" in fields['Parameters'] and 'Retention time alignment' in fields['Strategy']
+    # Runs the batch could not align (no drift) are not said to be aligned
+    features.attrs.update(rt_drift = {}, rt_reference = None)
+    fields = mirage_report(runs, None, features = features, settings = {'glycan_class': 'O'})['glycopost'].set_index('Field')['Value']
+    assert 'aligned' not in fields['Parameters'] and 'clock' not in fields['Parameters'] and 'Retention time alignment' not in fields['Strategy']
     quantification = report['quantification'].set_index('Structure')
     assert quantification.loc[GLYCANS['G4'][0], 'Runs detected'] == 5 and quantification.loc[GLYCANS['GLC'][0], 'Flag'] == 'glucose oligomer'
     assert np.isclose(quantification.loc[GLYCANS['G1'][0], 'CV (%)'], quantification.loc[GLYCANS['G1'][0], list(runs)].std() / quantification.loc[GLYCANS['G1'][0], list(runs)].mean() * 100)

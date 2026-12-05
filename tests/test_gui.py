@@ -365,6 +365,7 @@ def test_gui_quantification(app):
                              'composition': [{'Hex': 1, 'HexNAc': 1}, {'Hex': 1, 'HexNAc': 1, 'dHex': 1}], 'GlyTouCan_ID': ['', ''], 'n_files_ms2': [2, 2],
                              'a': [tables['a'][0]['rel_abundance'].iat[1], tables['a'][0]['rel_abundance'].iat[0]], 'b': [30.0, 70.0],
                              'evidence_a': ['strong', 'strong'], 'evidence_b': ['strong', 'ms1_only']})
+    features.attrs.update(rt_drift = {'b': (0.0, 0.0, 0.0, 10.0, 13.0, 0.0, 0.1)}, rt_reference = 'a')
     view = gui.ResultsView(gui.GlycanImages())
     view.resize(1200, 800)
     view.show()
@@ -402,6 +403,8 @@ def test_gui_quantification(app):
     # A run without records (run b) has none, and the feature table draws the runs that have one
     view.dataset.setCurrentIndex(view.dataset.findData('b'))
     assert view.map_chromatogram is None and len(view.map.canvas.rings) == 1
+    view.dataset.setCurrentIndex(view.dataset.findData(gui.FEATURES))
+    assert "at its own retention times; the map's features on the clock of a" in ' '.join(getattr(ax, 'title_text', None) or '' for ax in view.map.figure.axes)
 
 
 def test_gui_experiments(app):

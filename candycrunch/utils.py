@@ -1278,6 +1278,31 @@ def mz_order(mzs, rts, charges, compositions):
     return ranks
 
 
+ACIDIC_RESIDUES = {'Neu5Ac', 'Neu5Gc', 'Kdn', 'S', 'P', 'HexA'}
+
+
+def acidic_count(composition):
+    # Charged residues of a composition (linkage-split keys of derivatized sialic acids are neutral and do not count)
+    return sum(v for k, v in composition.items() if k in ACIDIC_RESIDUES) if isinstance(composition, dict) else 0
+
+
+def rt_drift(model, rts, acidic = None):
+    """the drift of fit_rt_drift (candycrunch.prediction) at retention times rts and acidic residues (each within the range of the anchors), to add to this run's
+    RTs for the other run's; here, not in prediction.py, so the app and the reports map a batch's feature RTs without importing the pipeline\n
+    | Arguments:
+    | :-
+    | model (tuple): from fit_rt_drift
+    | rts (array-like): retention times in this run
+    | acidic (array-like): charged residues of each; default:None (none)\n
+    | Returns:
+    | :-
+    | Returns an array of drifts in minutes
+    """
+    a, b, c, lo, hi, n_max = model[:6]
+    rts = np.asarray(rts, dtype = float)
+    return a + b * np.clip(rts, lo, hi) + c * np.minimum(np.zeros(len(rts)) if acidic is None else acidic, n_max)
+
+
 def format_composition(composition, style = 'names'):
     """a composition as a table writes it: 'names' by monosaccharide names and counts (Hex5HexNAc4dHex1), 'letters' by the one-letter codes of glycomics
     papers (H5N4F1; A Neu5Ac, G Neu5Gc, S sulfate, P phosphate), 'dict' as the dictionary itself ({'Hex': 5, 'HexNAc': 4, 'dHex': 1}); sialic acids of known

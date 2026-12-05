@@ -47,7 +47,7 @@ except ImportError as error:
         ctypes.windll.user32.MessageBoxW(None, message, 'CandyCrunch', 0x10)
     raise ImportError(message) from error
 from candycrunch import __version__, references
-from candycrunch.utils import PALETTE, format_composition, one_file_per_run, read_glycan_database, read_transition_list, vc
+from candycrunch.utils import PALETTE, acidic_count, format_composition, one_file_per_run, read_glycan_database, read_transition_list, rt_drift, vc
 from viscose.qt import DPI, Canvas, ChartEvent, ChartView, Target, Toolbar
 
 # Defaults and constants are read from prediction.py's source, so the app always offers the library's own defaults without importing torch. Only the
@@ -568,6 +568,37 @@ def _run_folder(path):
     """The Bruker or Agilent .d or Waters .raw folder that path is or lies in (analysis.tdf, AcqData, _FUNC001.DAT), else None"""
     path = os.path.normpath(path)
     return next((p for p in (path, os.path.dirname(path), os.path.dirname(os.path.dirname(path))) if p.lower().endswith(('.d', '.raw')) and os.path.isdir(p)), None)
+
+
+def run_paths(paths, suffixes = SPECTRA_SUFFIXES):
+    """The runs that files and folders dropped or chosen in an app stand for, as absolute paths in their order: a file or folder inside a .d or Waters .raw folder
+    (analysis.tdf, AcqData) is that run, any other folder adds the runs it holds (not the ._ files of metadata macOS writes beside every file it copies to a drive
+    or share), a run given in several files is taken once (its .cc, else its vendor file rather than a copy converted from it), and only files ending in suffixes
+    are kept; MaillardMorsels' app adds its runs with it too"""
+    runs = []
+    for path in one_file_per_run([_run_folder(p) or p for p in map(os.path.normpath, paths)]):
+        found = [os.path.join(path, x) for x in sorted(os.listdir(path)) if x.lower().endswith(SPECTRA_SUFFIXES) and not x.startswith('._')] if os.path.isdir(path) and not path.lower().endswith(('.d', '.raw')) else [path]
+        runs += [os.path.abspath(file) for file in one_file_per_run(found) if file.lower().endswith(suffixes)]
+    return list(dict.fromkeys(runs))
+
+
+def choose_runs(parent, title, folder, name_filter):
+    """A file dialog for runs that also takes .d and Waters .raw runs, which are folders a file dialog opens instead of choosing: opening one (or a folder in it)
+    chooses it and the run folders selected with it. It opens beside a run folder it is given; returns the paths chosen and whether they are run folders the
+    dialog was opened into (of several folders selected, Windows opens the first and tells of no other); MaillardMorsels' app adds its runs with it too"""
+    folder = os.path.dirname(run) if (run := _run_folder(folder)) else folder
+    dialog = QFileDialog(parent, title, folder, name_filter)
+    dialog.setFileMode(QFileDialog.ExistingFiles)
+    runs = []
+
+    def open_run(entered):
+        if not runs and (run := _run_folder(entered)):
+            runs.extend(dict.fromkeys([run] + [r for r in map(_run_folder, dialog.selectedFiles()) if r]))
+            QTimer.singleShot(0, dialog.reject)
+
+    dialog.directoryEntered.connect(open_run)
+    chosen = dialog.exec()
+    return (runs, True) if runs else (dialog.selectedFiles() if chosen else [], False)
 
 
 def _detect_run(path, results):
@@ -2452,22 +2483,16 @@ class SettingsPanel(QScrollArea):
         what its file and name tell about the experiment's settings"""
         existing, target = set(self.paths()), self.current_experiment()
         empty = target is None or not target.childCount()
-        # A file or folder inside a .d or Waters .raw folder (analysis.tdf, AcqData) is that run; a run given in several files is added once: its .cc,
-        # else its vendor file rather than a copy converted from it
-        for path in one_file_per_run([_run_folder(p) or p for p in map(os.path.normpath, paths)]):
-            # A .d or Waters .raw folder is one run; any other folder adds its runs, but not the ._ files of metadata macOS writes beside every file it copies to a drive or share
-            found = [os.path.join(path, x) for x in sorted(os.listdir(path)) if x.lower().endswith(SPECTRA_SUFFIXES) and not x.startswith('._')] if os.path.isdir(path) and not path.lower().endswith(('.d', '.raw')) else [path]
-            # (the same within a folder)
-            found = one_file_per_run(found)
-            for file in found:
-                if file.lower().endswith(SPECTRA_SUFFIXES + ('.xlsx',)) and os.path.abspath(file) not in existing:
-                    existing.add(os.path.abspath(file))
-                    if target is None:
-                        target = self.add_experiment(self.values())
-                    item = QTreeWidgetItem([os.path.basename(file)])
-                    item.setData(0, Qt.UserRole, os.path.abspath(file))
-                    item.setToolTip(0, os.path.abspath(file))
-                    target.addChild(item)
+        # The runs the files and folders stand for (run_paths), of which those not in the list yet are added
+        for file in run_paths(paths, SPECTRA_SUFFIXES + ('.xlsx',)):
+            if file not in existing:
+                existing.add(file)
+                if target is None:
+                    target = self.add_experiment(self.values())
+                item = QTreeWidgetItem([os.path.basename(file)])
+                item.setData(0, Qt.UserRole, file)
+                item.setToolTip(0, file)
+                target.addChild(item)
         if target is not None and target is not self.current_experiment():
             self.files.setCurrentItem(target)
         self.files_changed.emit()
@@ -3128,15 +3153,17 @@ class ResultsView(QWidget):
 
     def matched_rows(self, row):
         """Per run with feature row (MS2 or MS1 signal), its per-run row: the feature table keeps no link to them, so the one with the same structure
-        closest in m/z and RT"""
+        closest in m/z and RT, the run's RTs with its drift added, as the feature's RT is on the clock of the run the batch aligned the others to"""
         df, rows = self.payload['features'], {}
+        drifts = df.attrs.get('rt_drift', {})
         for run, (table, _) in self.payload['tables'].items():
             evidence = df[f'evidence_{run}'].iat[row] if f'evidence_{run}' in df.columns else None
             if not isinstance(evidence, str) or table.empty:
                 continue
             same = (table['_top1'] == df['_top1'].iat[row]) if isinstance(df['_top1'].iat[row], str) else table['_top1'].isna()
-            distance = (table['m/z'] - df['m/z'].iat[row]).abs() * 10 + (table['RT'] - df['RT'].iat[row]).abs()
-            distance = distance[same & ((table['m/z'] - df['m/z'].iat[row]).abs() < 1)]
+            near = table[same & ((table['m/z'] - df['m/z'].iat[row]).abs() < 1)]
+            rts = near['RT'] + (rt_drift(drifts[run], near['RT'].values, [acidic_count(c) for c in near['composition']]) if run in drifts and len(near) else 0)
+            distance = (near['m/z'] - df['m/z'].iat[row]).abs() * 10 + (rts - df['RT'].iat[row]).abs()
             if len(distance):
                 rows[run] = int(distance.idxmin())
         return rows
@@ -3517,7 +3544,10 @@ class ResultsView(QWidget):
         self.map_chromatogram = None
         if traces:
             # Above the map on its time axis. A feature table's runs at their own retention times (before alignment), where their drift shows, each scaled to
-            # its highest point, as runs differ in loading and spray (one run 10x another's left it flat); up to four told apart by shade and named
+            # its highest point, as runs differ in loading and spray (one run 10x another's left it flat); up to four told apart by shade and named. The title
+            # names the run whose clock the features' RTs are on (the batch aligned the others to it), a long name elided in the middle
+            reference = self.payload['features'].attrs.get('rt_reference') if features else None
+            reference = f'{reference[:29]}…{reference[-30:]}' if reference and len(reference) > 60 else reference
             top = figure.add_axes([0.08, 0.7, 0.78, 0.22])
             named = len(traces) <= 4
             for (run, grid, total), shade in zip(traces, ['a1', 'b1', 'a3', 'b3'] if named else ['a2'] * len(traces)):
@@ -3534,7 +3564,8 @@ class ResultsView(QWidget):
             top.set_ylim(0.0, 108.0 if features else max(total.max() for _, _, total in traces) * 1.08 or 1.0)
             top.tick_params('x', labels = False)
             top.set_ylabel('% of run maximum' if features else 'Intensity')
-            top.set_title('Glycan chromatogram of each run, at its own retention times' if features else 'Glycan chromatogram: the integrated peaks of all glycans, summed', size = 8)
+            top.set_title(('Glycan chromatogram of each run, at its own retention times' + (f"; the map's features on the clock of {reference}" if reference else '')) if features else
+                          'Glycan chromatogram: the integrated peaks of all glycans, summed', size = 8)
             if features and named:
                 top.legend('upper right')
             if not features:
@@ -5388,25 +5419,10 @@ class MainWindow(QMainWindow):
                                          'a folder adds its runs but not its .xlsx files, which are added one by one', 10000)
 
     def choose_files(self):
-        folder = self.store.value('folder', os.path.expanduser('~'))
-        folder = os.path.dirname(run) if (run := _run_folder(folder)) else folder
-        dialog = QFileDialog(self, 'Add LC-MS/MS runs', folder, 'Spectra (*.raw *.RAW *.wiff *.mzML *.mzXML *.mzdata *.mzdata.xml *.mgf *.cc *.xlsx *.mzML.gz *.mzXML.gz *.mgf.gz);;All files (*)')
-        dialog.setFileMode(QFileDialog.ExistingFiles)
-        runs = []
-
-        def open_run(entered):
-            # A .d or Waters .raw run is a folder, which a file dialog opens instead of choosing: opening one (or a folder in it) chooses it, and the run
-            # folders selected with it
-            if not runs and (run := _run_folder(entered)):
-                runs.extend(dict.fromkeys([run] + [r for r in map(_run_folder, dialog.selectedFiles()) if r]))
-                QTimer.singleShot(0, dialog.reject)
-
-        dialog.directoryEntered.connect(open_run)
-        chosen = dialog.exec()
-        paths = runs or (dialog.selectedFiles() if chosen else [])
-        if runs:
-            # Of several folders selected, Windows opens the first and tells of no other
-            self.statusBar().showMessage(f'{os.path.basename(runs[0])} added. Add folder… adds every .d or Waters .raw run of a folder at once, as does dropping them here', 10000)
+        paths, opened = choose_runs(self, 'Add LC-MS/MS runs', self.store.value('folder', os.path.expanduser('~')),
+                                    'Spectra (*.raw *.RAW *.wiff *.mzML *.mzXML *.mzdata *.mzdata.xml *.mgf *.cc *.xlsx *.mzML.gz *.mzXML.gz *.mgf.gz);;All files (*)')
+        if opened:
+            self.statusBar().showMessage(f'{os.path.basename(paths[0])} added. Add folder… adds every .d or Waters .raw run of a folder at once, as does dropping them here', 10000)
         if paths:
             self.store.setValue('folder', os.path.dirname(paths[0]))
             self.add_runs(paths)
