@@ -46,6 +46,7 @@ def build_parser():
     parser.add_argument('--taxonomy_filter', help='Taxon at --taxonomy_level to restrict database searches to (e.g., Mammalia for Class, Homo_sapiens for Species); default: Mammalia', type=str, required=False)
     parser.add_argument('--glycan_database', help='Your own glycan database: .txt, .csv, .tsv, or .xlsx files of glycans, one per line or row, and/or glycans themselves, space-separated: structures (IUPAC-condensed, WURCS, GlycoCT, GlyTouCan IDs) and compositions (e.g., H5N4F1 or Hex5HexNAc4dHex1); also finds structures the model does not know, by their fragments; default: none (glycowork\'s database)', type=str, nargs='+', required=False)
     parser.add_argument('--database_mode', help='only: --glycan_database in place of glycowork\'s database, so that only its glycans are reported; add: beside it; default: only', type=str, choices=['only', 'add'], required=False)
+    parser.add_argument('--transitions', help='Transition list of glycans you know are in the samples, each at a retention time: a .csv, .tsv, or .xlsx file (a Skyline transition list works) with a glycan (structure or composition, e.g., H5N4F1) or a precursor m/z with its charge, an RT in minutes, and optionally an RT window (default 1 min); each one a run does not report is quantified from its survey scans, as a row noted "from the transition list"', type=str, required=False)
     parser.add_argument('--intra_cat_thresh', help='Several files only: minutes the RT of a structure can differ from the mean of its group; default: 1.0', type=float, default=1.0)
     parser.add_argument('--top_n_isomers', help='Several files only: number of isomer groups to retain per composition in each file; default: 5', type=int, default=5)
     parser.add_argument('--n_jobs', help='Number of processes: files processed in parallel, and fragment scoring and supporting peaks within a file; default: 1', type=int, default=1)
@@ -53,6 +54,7 @@ def build_parser():
     parser.add_argument('--composition_format', help="How the output tables write compositions: dict ({'Hex': 5, 'HexNAc': 4, 'dHex': 1}), names (Hex5HexNAc4dHex1), or letters (H5N4F1; A Neu5Ac, G Neu5Gc, S sulfate); default: dict", type=str, choices=['dict', 'names', 'letters'], default='dict')
     parser.add_argument('--report', help='Several files only: also write a report of the batch for the people whose samples it measured, an .xlsx workbook with the glycan profile of every sample (with SNFG drawings and the diagnostic ions of each structure), glycowork\'s motifs per sample, sample checks, every peak with what it is, and the annotated MS2 spectrum of each glycan', type=str, required=False)
     parser.add_argument('--internal_standard', help='With --report: internal standards spiked into every sample, space-separated, each a composition, optionally with its charge and RT in minutes (e.g., H5N3A2 or H5N3A2,-2,17.1); the first is the reference of every sample\'s glycan amount, and of an ion that comes with it at a constant ratio only what a sample holds clearly above that background stays in the profile', type=str, nargs='+', required=False)
+    parser.add_argument('--mirage', help="Also write the results as MIRAGE asks glycomics MS data to be reported, an .xlsx workbook for GlycoPOST (project type Glycomics MS 2025) and other MIRAGE repositories: the values of GlycoPOST's MIRAGE presets, every glycan peak with its m/z, charge, theoretical m/z, mass error, structure features, and evidence, and for several files each glycan's abundances across them with their variance and outliers", type=str, required=False)
     parser.add_argument('--output', help='Output file path ending in .csv or .xlsx', type=str, required=True)
     return parser
 
@@ -78,6 +80,10 @@ def main(argv=None):
         parser.error(f'the folder of --report {args.report} does not exist')
     if args.internal_standard and not args.report:
         parser.error('--internal_standard goes with --report')
+    if args.mirage and not args.mirage.endswith('.xlsx'):
+        parser.error('--mirage has to end with .xlsx')
+    if args.mirage and not os.path.isdir(os.path.dirname(os.path.abspath(args.mirage))):
+        parser.error(f'the folder of --mirage {args.mirage} does not exist')
     # Windows shells pass wildcards (data\*.mzML) on as typed; they are expanded here, as other shells do
     args.spectra_filepath = [q for p in args.spectra_filepath for q in (sorted(glob.glob(p)) or [p] if any(c in p for c in '*?[') and not os.path.exists(p) else [p])]
     # A .d or Waters .raw folder is one run (a shell completes it with a trailing separator); any other folder gives its runs, but not the ._ files of
@@ -114,10 +120,17 @@ def main(argv=None):
             args.glycan_database = [g for v in args.glycan_database for g in read_glycan_database(v if os.path.isfile(v) else [v])]
         except ValueError as e:
             parser.error(f'--glycan_database: {e}')
+    # The transition list is read now, so that an entry it cannot read ends the run before it starts
+    if args.transitions:
+        from candycrunch.utils import read_transition_list
+        try:
+            args.transitions = read_transition_list(args.transitions)
+        except ValueError as e:
+            parser.error(f'--transitions: {e}')
     # wrap_inference takes a free reducing end as a custom label without mass, as the app does
     ends = ['custom' if m == 'unreduced' else m for m in ends]
     args.modification = (ends[0] if len(ends) == 1 else ends) if ends else None
-    args_dict = {k:v for k, v in vars(args).items() if v is not None and k not in ('spectra_filepath', 'output', 'mode', 'filter_out', 'plot_glycans', 'composition_format', 'intra_cat_thresh', 'top_n_isomers', 'n_jobs', 'report', 'internal_standard')}
+    args_dict = {k:v for k, v in vars(args).items() if v is not None and k not in ('spectra_filepath', 'output', 'mode', 'filter_out', 'plot_glycans', 'composition_format', 'intra_cat_thresh', 'top_n_isomers', 'n_jobs', 'report', 'internal_standard', 'mirage')}
     # wrap_inference takes the ion mode from the sign of max_charge
     if args.mode or args.max_charge:
         args_dict['max_charge'] = abs(args.max_charge or 3) * (1 if args.mode == 'positive' else -1)
@@ -165,6 +178,12 @@ def main(argv=None):
         settings = {'glycan class': ' and '.join(args.glycan_class), 'reducing end': ' and '.join(ends), 'sample preparation': args.sample_prep or 'underivatized', 'LC': args.lc or 'PGC'}
         glycan_report(combined_batch, inference_dfs, args.report, spectra_filepaths=filepaths, standards=standards, modification=args.modification or 'reduced',
                       sample_prep=args.sample_prep or 'underivatized', settings=settings)
+    if args.mirage:
+        from candycrunch.reporting import mirage_report
+        if len(filepaths) == 1:
+            mirage_report({os.path.splitext(os.path.basename(filepaths[0].rstrip('/\\')))[0]: tables[0][1]}, args.mirage, settings=args_dict, files=filepaths)
+        else:
+            mirage_report(inference_dfs, args.mirage, features=combined_batch, settings=args_dict | {'intra_cat_thresh': args.intra_cat_thresh, 'top_n_isomers': args.top_n_isomers}, files=filepaths)
 
 if __name__ == '__main__':
     main()

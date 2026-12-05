@@ -38,7 +38,7 @@ from glycowork.motif.tokenization import (composition_to_mass, get_ion_mzs,
 from candycrunch.inference import CandyCrunchCNN, load_weights, set_num_threads, transform_mz, transform_rt
 from candycrunch.analysis import CandyCrumbs, PEPTIDE_ION_TYPES, supporting_ions, run_jobs, deisotope_ms2, precursor_metals, is_metal_cut
 from candycrunch.confidence import calibrated_confidence
-from candycrunch.utils import read_mzml, read_mzxml, read_mzdata, read_mgf, read_raw_scan_table, read_raw_packet, read_masshunter, read_wiff, read_baf, read_tsf, read_waters, centroid_ion_trap, centroid_tof, mz_order, read_glycan_database, run_labels, TIMS_MS1_PEAKS, TIMS_MS2_PEAKS
+from candycrunch.utils import read_mzml, read_mzxml, read_mzdata, read_mgf, read_raw_scan_table, read_raw_packet, read_masshunter, read_wiff, read_baf, read_tsf, read_waters, centroid_ion_trap, centroid_tof, mz_order, read_glycan_database, read_transition_list, run_labels, TIMS_MS1_PEAKS, TIMS_MS2_PEAKS
 
 this_dir = os.path.dirname(__file__)
 with open(os.path.join(this_dir, 'glycans.pkl'), 'rb') as f:
@@ -1865,8 +1865,17 @@ def extract_xic_areas(ms1, target_mzs, rt_centers, charges = None, rt_window = 1
                 first -= 1
             while last < len(ints_arr) - 1 and ints_arr[last + 1] > 0:
                 last += 1
-            is_peak[t] = (candidates[0] < apex < candidates[-1] and last - first >= 2 and
-                          ints_arr[apex] >= 3 * np.median(ints_arr[np.abs(rts - rts[apex]) <= rt_window]))
+            background = np.median(ints_arr[np.abs(rts - rts[apex]) <= rt_window])
+            if widths[t] == 0.5 * spacing[t]:
+                # Where the isotope windows touch (ion-trap survey scans), the background is the trace within twice rt_window outside the peak's own extent (down to
+                # half its height, or to the valley towards a neighbouring maximum), as finalise_predictions' orphan test reads it there: a peak wider than
+                # a minute (PGC, slow survey cycles) raised the median it was measured against itself, so the broad peaks of glycans that other files
+                # fragmented stood at 1.5-2.6x and were never filled
+                before = np.flatnonzero((smooth[:apex] < 0.5 * smooth[apex]) | (smooth[:apex] > smooth[1:apex + 1]))
+                after = apex + 1 + np.flatnonzero((smooth[apex + 1:] < 0.5 * smooth[apex]) | (smooth[apex + 1:] > smooth[apex:-1]))
+                outside = (np.abs(rts - rts[apex]) <= 2 * rt_window) & ((np.arange(len(rts)) <= before.max(initial = -1)) | (np.arange(len(rts)) >= after.min(initial = len(rts))))
+                background = np.median(ints_arr[outside]) if outside.sum() >= 3 else background
+            is_peak[t] = candidates[0] < apex < candidates[-1] and last - first >= 2 and ints_arr[apex] >= 3 * background
             apex_rts[t], apex_ints[t] = rts[apex], ints_arr[apex]
         else:
             apex = np.argmin(np.abs(rts - rt_centers[t]))
@@ -4678,39 +4687,6 @@ def combine_adduct_species(df_out, rt_diff = 1.0, mode = 'negative', isomers_apa
     return df_out
 
 
-def Ac_follows_Gc(df_out):
-    """function to inform Neu5Ac isomer deduplication based on Neu5Gc isomers\n
-    | Arguments:
-    | :-
-    | df_out (dataframe): prediction dataframe generated within wrap_inference\n
-    | Returns:
-    | :-
-    | Returns prediction dataframe in which, if possible, Neu5Ac isomers have been deduplicated
-    """
-    # Add a helper column for easier manipulation, if not already present
-    if "Original_Prediction" not in df_out.columns:
-        df_out["Original_Prediction"] = df_out["predictions"].apply(lambda x: x[0][0] if x else None)
-    # Iterate through unique Gc predictions
-    for gc_pred in df_out[df_out["Original_Prediction"].str.contains("Neu5Gc", na = False)][
-        "Original_Prediction"].unique():
-        ac_pred = gc_pred.replace("Neu5Gc", "Neu5Ac")
-        # Filter rows for current Ac and Gc pair
-        gc_rows = df_out[df_out["Original_Prediction"] == gc_pred]
-        ac_rows = df_out[df_out["Original_Prediction"] == ac_pred]
-        # Continue if either Ac or Gc rows are empty
-        if gc_rows.empty or ac_rows.empty:
-            continue
-        # For simplicity, use the first Gc row's RT as reference
-        gc_rt = gc_rows.iloc[0]["RT"]
-        # Determine canonical Ac rows: Ac rows within ±1.0 RT of Gc
-        # Update non-canonical Ac rows (a NaN RT is none of them)
-        for pos in np.flatnonzero((df_out["Original_Prediction"] == ac_pred).values):
-            if not abs(df_out["RT"].iat[pos] - gc_rt) <= 1.0 and len(df_out["predictions"].iat[pos]) > 1:
-                df_out.iat[pos, df_out.columns.get_loc("predictions")] = df_out["predictions"].iat[pos][1:]
-    # Remove the helper column
-    return df_out.drop(columns = ["Original_Prediction"], errors = "ignore")
-
-
 def filter_delayed_rts(df_out, mass_tolerance):
     """drops rows more than 10 min after the first row with the same top1 prediction and m/z, unless they have the group's highest confidence x precursor intensity (x spectra without intensities), or at least 3 spectra and a tenth of it\n
     | Arguments:
@@ -4822,7 +4798,6 @@ def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_cl
         # whose delayed rows stay copies (labelled and reduced ends are not regrouped: PGC tails 10-30 min after their glycan's peak)
         if not (trust_header_charge and modification is None and not mass_tag and fragment_tolerance is not None):
             df_out = filter_delayed_rts(df_out, mass_tolerance)
-        df_out = Ac_follows_Gc(df_out)
     except ValueError:
         pass
     if experimental:
@@ -5339,11 +5314,13 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                     # ... and a row reports the RT of that maximum, its peak's: DDA fragments a peak on its flanks, often only there (dynamic exclusion over
                     # a peak of 1-4 min), and the RT of a cluster's most intense spectrum lay up to 1.5 min down the flank
                     climbed[i] = round(float(t[a]), 2)
-                top1 = {i: df_out['predictions'].iloc[i][0][0] for i in rows}
+                # (by the first of its predictions or by the structure it reports, which augment_predictions can make another of them: two rows reporting one
+                # structure on one maximum stayed two rows)
+                top1 = {i: (df_out['predictions'].iloc[i][0][0], df_out['top1_pred'].iat[i]) for i in rows}
                 for b in rows:
                     tail = {a: t[apex[b]] > t[apex[a]] and sm[apex[a]] >= 2 * sm[apex[b]] for a in rows}
                     heads = [a for a in rows if (sm[apex[a]], df_out.iat[a, ab]) > (sm[apex[b]], df_out.iat[b, ab]) and abs(t[apex[a]] - t[apex[b]]) <= 3 and
-                             (tail[a] or top1[a] == top1[b]) and sm[min(apex[a], apex[b]):max(apex[a], apex[b]) + 1].min() >= (0.6 if tail[a] else 0.7) * sm[apex[b]]]
+                             (tail[a] or top1[a][0] == top1[b][0] or top1[a][1] == top1[b][1]) and sm[min(apex[a], apex[b]):max(apex[a], apex[b]) + 1].min() >= (0.6 if tail[a] else 0.7) * sm[apex[b]]]
                     if heads:
                         into[b] = max(heads, key = lambda a: (sm[apex[a]], df_out.iat[a, ab]))
             for b in into:
@@ -5470,13 +5447,17 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         # The instrument's monoisotopic pick of a large multiply charged glycan is sometimes its 13C peak, which then reads as a composition one or two isotope
         # spacings heavier (HexNAc7Hex8Neu5Ac2 for the M+2 of HexNAc5Hex6dHex1Neu5Ac4, 1.3 mDa apart), while a co-eluting charge state of the glycan shows its
         # true mass: such a row joins the row of that charge state (within 20 ppm of its neutral mass plus the spacings), whose abundance and spectra it adds.
-        # Only if it lies nearer that position than the 1.02 Da isobar's (two dHex for a Neu5Ac, Hex + dHex for a Neu5Gc, 1.0204 Da instead of 1.0034:
+        # Only if it lies nearer that position than the isobar's (two dHex for a Neu5Ac, Hex + dHex for a Neu5Gc, 1.0204 Da instead of 1.0034:
         # 8 ppm at 2.1 kDa, inside the 20 ppm), which is another glycan: a difucosylated N-glycan's [M+2H]2+ on its own PGC peak 0.5 min before its
-        # sialylated isobar's [M+3H]3+ was folded into that row as its 13C peak. Only where the precursors were refined on the survey scans that were read
-        # (read from the MS2 headers alone, an xlsx of standards, the 13C picks of a sialylated glycan scatter across the midpoint of the two positions),
-        # and for underivatized sialic acids, as permethylation or a sialic acid derivatization moves the isobars 13 Da or more apart
+        # sialylated isobar's [M+3H]3+ was folded into that row as its 13C peak. The isobar's offset follows the sample: permethylation moves it 13 Da
+        # away, while ethyl esterification with amidation makes an a2-3 sialic acid an amide 2.0044 Da below two dHex, 1 ppm from two spacings.
+        # Only where the precursors were refined on the survey scans that were read (read from the MS2 headers alone, an xlsx of standards, the 13C
+        # picks of a sialylated glycan scatter across the midpoint of the two positions)
         sign = -1 if mode == 'negative' else 1
-        refined = ms1 is not None and len(ms1[0]) > 0 and sample_prep == 'underivatized' and sialic_derivatization is None
+        refined = ms1 is not None and len(ms1[0]) > 0
+        isobars = {composition_to_mass(rest, sample_prep = sample_prep) - composition_to_mass(c, sample_prep = sample_prep, sialic_derivatization = sialic_derivatization)
+                   for rest, sia in (({'dHex': 2}, {'Neu5Ac': 1}), ({'Hex': 1, 'dHex': 1}, {'Neu5Gc': 1}))
+                   for c in ([sia] if sialic_derivatization is None else sialic_linkage_splits(sia, sialic_derivatization = sialic_derivatization))}
         zs = np.abs(df_out['charge'].values)
         neutral = (df_out.index.values - sign * PROTON_MASS) * zs
         rts = df_out['RT'].values
@@ -5485,7 +5466,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         for i in range(len(df_out)):
             partners = [j for j in range(len(df_out)) if j != i and j not in folded and zs[j] != zs[i] and abs(rts[j] - rts[i]) < rt_diff and any(
                 abs(neutral[i] - n * ISOTOPE_SPACING - neutral[j]) <= 2e-5 * neutral[i] and (not refined or abs(neutral[i] - n * ISOTOPE_SPACING - neutral[j]) <
-                abs(neutral[i] - (n - 1) * ISOTOPE_SPACING - 1.0204 - neutral[j])) for n in (1, 2))]
+                min(abs(neutral[i] - m * ISOTOPE_SPACING - d - neutral[j]) for m in range(n) for d in isobars)) for n in (1, 2))]
             if partners:
                 j = min(partners, key = lambda j: abs(rts[j] - rts[i]))
                 df_out.iat[j, ab] += df_out.iat[i, ab]
@@ -5782,6 +5763,297 @@ def in_source_rows(df_out, accurate_survey):
     return df_out['notes'].fillna('').astype(str).str.contains(FLAG_NOTES['in-source fragment'], regex = False).values
 
 
+def lighter_ion_isotope(ms1, center, charge, apex_rt, width):
+    """whether a survey peak at m/z center (as the survey scans read it) is the isotope peak of a lighter ion: signal one isotope spacing below it at least as
+    high as at it, in windows of width over the five survey scans around apex_rt. A monoisotopic peak has nothing there, while the 13C peak of an ion stands
+    at most as high as its M up to ~2 kDa (doubly charged gap rows on ion-trap survey scans: median 0.50 of their own signal one spacing below where the map
+    does not list them, 0.06 where it does)"""
+    spacing = ISOTOPE_SPACING / charge
+    scan = int(np.argmin(np.abs(ms1[0] - apex_rt)))
+    peaks_mz, peaks_int = ms1[1][ms1[3][max(scan - 2, 0)]:ms1[3][min(scan + 3, len(ms1[0]))]], ms1[2][ms1[3][max(scan - 2, 0)]:ms1[3][min(scan + 3, len(ms1[0]))]]
+    return peaks_int[np.abs(peaks_mz - center + spacing) <= width].sum() >= peaks_int[np.abs(peaks_mz - center) <= width].sum() > 0
+
+
+def tof_scan_shifts(ms1):
+    """each survey scan's shift of the mass axis (ppm) on a TOF: the median deviation of its 100 most intense centroids from the same ions (within 30 ppm) in
+    the 8 scans on either side, twice (the second pass against the corrected neighbors); 0 for a scan with fewer than 10 such ions (wrap_inference)"""
+    rts1, mzs1, ints1, offsets1 = ms1
+    shift = np.zeros(len(rts1))
+    for _ in range(2):
+        new = shift.copy()
+        for sc in range(len(rts1)):
+            mz_s, int_s = mzs1[offsets1[sc]:offsets1[sc + 1]], ints1[offsets1[sc]:offsets1[sc + 1]]
+            # the most intense first, ties by m/z, so that the 100 do not depend on the platform's sort
+            top = mz_s[np.lexsort((mz_s, -int_s))[:100]] * (1 - shift[sc] * 1e-6)
+            if len(top) < 10:
+                continue
+            found = []
+            for t in range(max(sc - 8, 0), min(sc + 9, len(rts1))):
+                other = mzs1[offsets1[t]:offsets1[t + 1]]
+                if t == sc or len(other) < 2:
+                    continue
+                k = np.clip(np.searchsorted(other, top), 1, len(other) - 1)
+                near = np.where(np.abs(other[k] - top) < np.abs(other[k - 1] - top), other[k], other[k - 1]) * (1 - shift[t] * 1e-6)
+                found.append(np.where(np.abs(top - near) <= 3e-5 * near, (top - near) / near * 1e6, np.nan))
+            found = np.array(found).reshape(-1, len(top))
+            seen = np.isfinite(found).sum(axis = 0) >= 3
+            if seen.sum() >= 10:
+                new[sc] = shift[sc] + float(np.median(np.nanmedian(found[:, seen], axis = 0)))
+        shift = new
+    return shift
+
+
+# The note of a row that a run's survey scans gave for an entry of the user's transition list, which wrap_inference_batch keeps as a feature without MS2
+TRANSITION_NOTE = 'MS1 signal only; from the transition list'
+
+
+def quantify_transitions(df_out, transitions, ms1, mode, modification = 'reduced', mass_tag = None, sample_prep = 'underivatized', mass_tolerance = 0.5,
+                         mz_calibration = None, accurate_ms1 = False, sialic_derivatization = None, max_charge = 4, run_anion = None, xic = False):
+    """quantifies the glycans of a transition list (read_transition_list) that a run does not report, from its survey scans: each entry's ions (its m/z, or every
+    charge state its glycan's mass allows, protonated or with the run's charge carrier) are searched for a genuine peak within its RT window, with accurate
+    survey scans also for the glycan's isotope envelope at the apex (envelope_dotp >= 0.9, as gap filling), on ion-trap ones for isotope traces that follow
+    it, and on both for no lighter ion's isotope peak beneath it; the most intense ion's peak is integrated as the
+    run's rows are (with the other charge states its mass allows and the run's anion adducts), so its abundance shares their scale\n
+    | Arguments:
+    | :-
+    | df_out (dataframe): the run's rows (index m/z; composition, charge, RT); an entry with a row of its glycan within its window is reported by that row
+    | transitions (list): entries of read_transition_list
+    | ms1 (tuple): flat MS1 data from process_mzML_stack, (rts sorted ascending, mzs, intensities, scan offsets)
+    | mode (string): ion mode, 'negative' or 'positive'
+    | modification (string): the run's reducing end, as in wrap_inference; default:'reduced'
+    | mass_tag (float): mass of a custom reducing-end label; default:None
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+    | mass_tolerance (float): m/z half-width of the search on survey scans that are not accurate; default:0.5
+    | mz_calibration (tuple): the run's (m/z offset, half-width) from ms1_mz_calibration (df_out.attrs['ms1_calibration']); default:None
+    | accurate_ms1 (bool): whether the survey scans are accurate (orbitrap, TOF); default:False
+    | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization, as in wrap_inference; default:None
+    | max_charge (int): highest charge searched for a glycan whose entry gives none; default:4
+    | run_anion (string): the run's anion, whose adduct ions count for the abundance in negative mode; default:None
+    | xic (bool): whether the rows carry extract_xic_areas' record of their integration in a column xic; default:False\n
+    | Returns:
+    | :-
+    | Returns a tuple of (dataframe of the rows found, as wrap_inference's: num_spectra 0, notes naming the entry; names of the entries the run reports
+    | already; names of the entries without a peak)
+    """
+    multiplier = -1 if mode == 'negative' else 1
+    unit = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep
+    adducts = [a for a in RUN_ADDUCTS.get() if a.endswith('+') == (mode == 'positive')]
+    shift = mz_calibration[0] if mz_calibration is not None else 0.0
+    window = mz_calibration[1] if accurate_ms1 and mz_calibration is not None else mass_tolerance
+    own = [(plain_composition(c) if isinstance(c, dict) else None, abs(int(z)) if pd.notna(z) else 0, mz, rt) for c, z, mz, rt in zip(
+        df_out['composition'], df_out['charge'], df_out.index.values, df_out['RT'])] if len(df_out) else []
+    # Each entry's ions as (entry, m/z, charge, composition): an m/z as given, at its charge or at the charges where its glycan has an ion there
+    ions = []
+    for t, entry in enumerate(transitions):
+        glycan = entry['glycan']
+        comp = glycan_to_composition(glycan) if isinstance(glycan, str) else dict(glycan) if glycan else None
+        variants = sialic_linkage_splits(comp, sialic_derivatization) if comp is not None and sialic_derivatization is not None else [comp]
+        found = []
+        for variant in variants:
+            if variant is None:
+                continue
+            mass = composition_to_mass(variant, sample_prep = sample_prep, modification = modification, sialic_derivatization = sialic_derivatization) + (mass_tag or 0)
+            # (a charge the entry gives is searched whatever the glycan's mass)
+            charged = get_ion_mzs(mass, max_charge = multiplier * max(entry['charge'] or abs(int(max_charge)), 1), adducts = adducts,
+                                  min_mass = None if entry['charge'] else {2: 900, 3: 1500, 4: 3500})
+            for name, mz in charged.items():
+                z = int(name.rsplit(']', 1)[1][:-1] or 1)
+                if np.isfinite(mz) and (not entry['charge'] or z == entry['charge']) and (entry['mz'] is None or abs(mz - entry['mz']) <= mass_tolerance):
+                    found.append((t, entry['mz'] if entry['mz'] is not None else mz, z, variant))
+        if entry['mz'] is not None and not found and entry['charge']:
+            found = [(t, entry['mz'], entry['charge'], comp if comp is not None and sialic_derivatization is None else None)]
+        ions.extend(found)
+    if not ions:
+        return pd.DataFrame(), [], [e['name'] for e in transitions]
+    entry_of, mzs, zs, comps = (list(x) for x in zip(*ions))
+    mzs, zs = np.array(mzs, dtype = float), np.array(zs, dtype = int)
+    centers = np.array([transitions[t]['rt'] for t in entry_of], dtype = float)
+    halves = np.array([transitions[t]['rt_window'] / 2 for t in entry_of], dtype = float)
+    apex_rts, apex_ints, is_peak = np.full(len(mzs), np.nan), np.zeros(len(mzs)), np.zeros(len(mzs), dtype = bool)
+    # The highest genuine peak within each entry's window (extract_xic_areas takes one window a call), at the ion's own m/z within the calibration window
+    for half in np.unique(halves):
+        m = halves == half
+        _, apex_rts[m], apex_ints[m], is_peak[m] = extract_xic_areas(ms1, mzs[m], centers[m], zs[m], mz_tolerance = mass_tolerance, search_window = half, isotopes = 0,
+                                                                     mz_calibration = (shift, window))
+    ok = is_peak & np.isfinite(apex_rts) & (np.abs(apex_rts - centers) <= halves + 1e-6)
+    # With accurate survey scans the apex has to show the glycan's isotope envelope: the narrow window alone takes any centroid there
+    if accurate_ms1:
+        for i in np.where(ok)[0]:
+            if comps[i] is not None:
+                distribution = isotope_distribution(get_formula(plain_composition(comps[i]), sample_prep = unit), 4)
+                ok[i] = envelope_dotp(ms1, mzs[i], zs[i], apex_rts[i], distribution, mz_calibration = (shift, window), ppm = max(10.0, window / mzs[i] * 1e6)) >= 0.9
+    # ... and no other, lighter ion's isotope peak (lighter_ion_isotope). On ion-trap survey scans, whose windows take every ion within half a spacing, the
+    # peak has at most 0.3 of its M signal one spacing below over the five scans around its apex (a lighter ion's 13C peak otherwise), and the glycan's M+1
+    # trace, or its M+2 trace against M and M+1 together (ion traps merge M and M+1 of a multiply charged ion into one centroid in some scans), follows the
+    # M trace over the scans within 0.5 min (r >= 0.3): m/z-shifted decoys at the entries' RTs passed the peak test alone at 7-32% of entries on four
+    # ion-trap runs and 1.0-5.2% with this, while 81-90% of the glycans their maps list were found on three of them (gap filling's M+1 test, tuned for
+    # its own precision, kept 4-71%)
+    for i in np.where(ok)[0]:
+        spacing, center = ISOTOPE_SPACING / zs[i], mzs[i] + shift
+        if accurate_ms1:
+            ok[i] = not lighter_ion_isotope(ms1, center, zs[i], apex_rts[i], max(window, 5e-6 * center) if window < 0.2 * spacing else 0.5 * spacing)
+            continue
+        s0, s1 = int(np.searchsorted(ms1[0], apex_rts[i] - 0.5)), int(np.searchsorted(ms1[0], apex_rts[i] + 0.5, side = 'right'))
+        traces = np.zeros((4, max(s1 - s0, 0)))
+        for j, scan in enumerate(range(s0, s1)):
+            cum = np.concatenate([[0.0], np.cumsum(ms1[2][ms1[3][scan]:ms1[3][scan + 1]], dtype = np.float64)])
+            bounds = np.searchsorted(ms1[1][ms1[3][scan]:ms1[3][scan + 1]], center + spacing * np.array([-1.5, -0.5, 0.5, 1.5, 2.5]))
+            traces[:, j] = cum[bounds[1:]] - cum[bounds[:-1]]
+        apex = int(np.argmin(np.abs(ms1[0][s0:s1] - apex_rts[i]))) if s1 > s0 else 0
+        below, at = traces[0, max(apex - 2, 0):apex + 3].sum(), traces[1, max(apex - 2, 0):apex + 3].sum()
+        follows = [np.corrcoef(a, b)[0, 1] for a, b in ((traces[1], traces[2]), (traces[1] + traces[2], traces[3])) if a.std() > 0 and b.std() > 0]
+        ok[i] = at > 0 and below <= 0.3 * at and max(follows, default = -1) >= 0.3
+    # Per entry its most intense ion; an entry whose glycan (or ion) the run reports within its window keeps that row
+    best, reported = {}, []
+    for i in np.argsort(-apex_ints, kind = 'stable'):
+        t = entry_of[i]
+        if t in best or t in reported:
+            continue
+        entry, comp = transitions[t], plain_composition(comps[i]) if comps[i] is not None else None
+        rt = apex_rts[i] if ok[i] else entry['rt']
+        if any((comp is not None and c == comp or comp is None and z == zs[i] and abs(mz - mzs[i]) <= mass_tolerance) and abs(r - rt) <= max(halves[i], 0.1)
+               for c, z, mz, r in own):
+            reported.append(t)
+        elif ok[i]:
+            best[t] = i
+    # Two entries of one glycan (isomers listed at their own RTs) on one peak: the nearer one takes it
+    taken = {}
+    for t, i in sorted(best.items(), key = lambda x: abs(apex_rts[x[1]] - centers[x[1]])):
+        key = (stringify_dict(plain_composition(comps[i])) if comps[i] is not None else round(mzs[i], 2), round(apex_rts[i], 2))
+        if key not in taken:
+            taken[key] = t
+    best = {t: best[t] for t in taken.values()}
+    missed = [e['name'] for t, e in enumerate(transitions) if t not in best and t not in reported]
+    if not best:
+        return pd.DataFrame(), [transitions[t]['name'] for t in reported], missed
+    order = sorted(best)
+    rows = [best[t] for t in order]
+    z_max = int(max(max(zs[rows]), max((z for _, z, _, _ in own), default = 1)))
+    # the other charge states of each glycan that its neutral mass allows, as finalise_predictions adds them to the run's rows
+    other_charges = [[z for z in range(1, z_max + 1) if z != zs[i] and (mzs[i] - multiplier * PROTON_MASS) * zs[i] >= {1: 0, 2: 900, 3: 1500}.get(z, 3500)] if comps[i] is not None else []
+                     for i in rows]
+    named = [transitions[t]['glycan'] if isinstance(transitions[t]['glycan'], str) else stringify_dict(plain_composition(comps[i])) if comps[i] is not None else None
+             for t, i in zip(order, rows)]
+    details = [] if xic else None
+    areas = extract_xic_areas(ms1, mzs[rows], apex_rts[rows], charges = zs[rows], mz_tolerance = mass_tolerance, mz_calibration = mz_calibration, sample_prep = sample_prep,
+                              glycans = named, other_charges = other_charges, mode = mode, details = details,
+                              adduct_ions = [anion_adduct_ions([zs[i]] + c, run_anion) for i, c in zip(rows, other_charges)] if run_anion and mode == 'negative' else None,
+                              adduct_peak = True)
+    out = pd.DataFrame({
+        'm/z': mzs[rows],
+        'top1_pred': [transitions[t]['glycan'] if isinstance(transitions[t]['glycan'], str) else np.nan for t in order],
+        'confidence': np.nan,
+        'predictions': [[] for _ in rows],
+        'composition': [comps[i] if comps[i] is not None else np.nan for i in rows],
+        'num_spectra': 0,
+        'charge': multiplier * zs[rows],
+        'RT': np.round(apex_rts[rows], 2),
+        'rel_abundance': areas,
+        'GlyTouCan_ID': [glytoucan_mapping.get(transitions[t]['glycan'], '') if isinstance(transitions[t]['glycan'], str) else '' for t in order],
+        'ppm_error': np.nan,
+        'notes': [f"{TRANSITION_NOTE} ({transitions[t]['name']})" for t in order]}).set_index('m/z')
+    if xic:
+        out['xic'] = [[record] for record in details]
+    return out, [transitions[t]['name'] for t in reported], missed
+
+
+def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_thresh = 1.0, max_charge = -3, modification = 'reduced', mass_tag = None,
+                     sample_prep = 'underivatized', ppm_thresh = 300, sialic_derivatization = None, adducts = None, **settings):
+    """quantifies, once a run or a batch has been processed, the glycans of a transition list (read_transition_list) that its results do not report, from the
+    survey scans of its files, as wrap_inference's and wrap_inference_batch's transitions do during the run (quantify_transitions): each such glycan becomes an
+    MS1-only row of the run, the run's abundances are rescaled so that its glycans still sum to 100%, and in a feature table it fills the empty cell of the
+    feature of its composition nearest in RT (within intra_cat_thresh), else becomes a feature of its own, one per entry across the runs\n
+    | Arguments:
+    | :-
+    | tables (dict): result tables of wrap_inference(spectra = True) or wrap_inference_batch(spectra = True) by run (a table, or a tuple of table and spectra;
+    |                m/z as index or column), whose MS1 integrations (column xic) put the new rows on the scale of their abundances
+    | transitions (string or list): a transition list, as read_transition_list reads it
+    | filepaths (list): the runs' spectra files, as given to wrap_inference or wrap_inference_batch
+    | features (dataframe): the feature table of wrap_inference_batch; default:None
+    | intra_cat_thresh (float): minutes a new row's RT may differ from the feature whose empty cell it fills; default:1.0
+    | max_charge, modification, mass_tag, sample_prep, ppm_thresh, sialic_derivatization, adducts: the settings the runs were processed with, as in
+    |                wrap_inference (other settings, such as the rest of a settings dictionary, are not needed)\n
+    | Returns:
+    | :-
+    | Returns a tuple of (the tables in the form given, with the new rows (their spectra None) and the run's abundances rescaled; the feature table with them,
+    | or None; a line per run on what was quantified, what the run reports already, and what has no peak)
+    """
+    transitions = read_transition_list(transitions)
+    modification = modification[0] if isinstance(modification, (list, tuple)) else modification
+    if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated') and max_charge > 0:
+        adducts = ['Na+']
+    context = contextvars.copy_context()
+    context.run(RUN_ADDUCTS.set, tuple([adducts] if isinstance(adducts, str) else adducts or ()))
+    paths = dict(zip(run_labels(filepaths) if len(filepaths) > 1 else list(tables)[:1], filepaths))
+    features = features.copy() if features is not None else None
+    filled, messages, new_features = {}, [], {}
+    for run, table in tables.items():
+        df, spectra = table if isinstance(table, tuple) else (table, None)
+        df = df.set_index('m/z') if 'm/z' in df.columns else df.copy()
+        # A run's abundances are its rows' MS1 integrations over their sum, one factor for every row
+        raw = [sum((d['area'] + sum(o['area'] for o in d['others'])) * d['scale'] for d in x) if isinstance(x, list) and x else np.nan for x in df['xic']] if 'xic' in df.columns else []
+        ratios = [r / a for r, a in zip(raw, df['rel_abundance']) if np.isfinite(r) and a > 0]
+        loaded = load_spectra_filepath(paths[run], extract_ms1 = True) if ratios and run in paths else None
+        ms1 = loaded.attrs.get('ms1') if loaded is not None else None
+        charges = df['charge'].dropna()
+        mode = ('negative' if (charges < 0).mean() >= 0.5 else 'positive') if len(charges) else 'negative' if max_charge < 0 else 'positive'
+        # A file that switches polarity is two runs: the survey scans of this one are those that triggered its mode's spectra
+        if ms1 is not None and len(ms1[0]) and 'polarity' in loaded.columns and {'+', '-'} <= set(loaded['polarity']):
+            triggered = np.searchsorted(ms1[0], loaded.loc[loaded['polarity'] == ('-' if mode == 'negative' else '+'), 'RT'].to_numpy(float), side = 'right') - 1
+            keep = np.zeros(len(ms1[0]), dtype = bool)
+            keep[triggered[triggered >= 0]] = True
+            peaks = np.repeat(keep, np.diff(ms1[3]).astype(np.intp))
+            ms1 = (ms1[0][keep], ms1[1][peaks], ms1[2][peaks], np.concatenate([[0], np.cumsum(np.diff(ms1[3])[keep])]))
+        if ms1 is None or not len(ms1[0]):
+            messages.append(f"{run}: " + ("its file is not among the files given" if ratios and run not in paths else "its results hold no MS1 integrations (a run without survey "
+                                          "scans, or results made without spectra = True)" if not ratios else "its file holds no survey scans") + ", so nothing was added.")
+            filled[run] = table
+            continue
+        if loaded.attrs.get('detected_ms1_trap') == 'tof' and len(ms1[0]) > 2 and not loaded.attrs.get('survey_recalibrated'):
+            shift = tof_scan_shifts(ms1)
+            ms1 = (ms1[0], (ms1[1] * (1 - np.repeat(shift, np.diff(ms1[3]).astype(np.intp)) * 1e-6)).astype(ms1[1].dtype), ms1[2], ms1[3])
+        accurate_ms1 = MS1_PPM_FLOORS.get(loaded.attrs.get('detected_ms1_trap'), 0.0) > 0
+        rows, reported, missed = context.run(quantify_transitions, df, transitions, ms1, mode, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
+                                             mass_tolerance = ppm_thresh * MZ_REF / 1e6, mz_calibration = df.attrs.get('ms1_calibration'), accurate_ms1 = accurate_ms1,
+                                             sialic_derivatization = sialic_derivatization, max_charge = abs(max_charge), run_anion = df.attrs.get('run_anion'),
+                                             xic = 'xic' in df.columns)
+        messages.append(f"{run}: {len(rows)} quantified from the survey scans, {len(reported)} reported already" + (
+            f"; no peak within its window: {', '.join(missed[:10])}{', ...' if len(missed) > 10 else ''}" if missed else '') + '.')
+        if len(rows):
+            # (the glycans keep summing to 100%, in-source fragments on that scale beside them, as finalise_predictions puts them)
+            rows['rel_abundance'] = rows['rel_abundance'] / float(np.median(ratios))
+            glycans = ~in_source_rows(df, accurate_ms1)
+            total = df['rel_abundance'][glycans if glycans.any() else ~glycans].sum()
+            factor = total / (total + rows['rel_abundance'].sum())
+            attrs = df.attrs
+            df = pd.concat([df, rows[[c for c in rows.columns if c in df.columns]]])
+            df['rel_abundance'] = df['rel_abundance'] * factor
+            df.attrs = attrs
+            spectra = list(spectra) + [None] * len(rows) if spectra is not None else None
+            if features is not None and run in features.columns:
+                features[run] = features[run] * factor
+                for mz, row in df.iloc[-len(rows):].iterrows():
+                    comp = plain_composition(row['composition']) if isinstance(row['composition'], dict) else None
+                    open_cells = [(abs(rt - row['RT']), k) for k, (c, rt, v) in enumerate(zip(features['composition'], features['RT'], features[run]))
+                                  if comp is not None and isinstance(c, dict) and plain_composition(c) == comp and abs(rt - row['RT']) <= intra_cat_thresh and not v > 0]
+                    if open_cells:
+                        k = features.index[min(open_cells)[1]]
+                        features.loc[k, run] = row['rel_abundance']
+                        if f'evidence_{run}' in features.columns:
+                            features.loc[k, f'evidence_{run}'] = 'ms1_only'
+                    else:
+                        entry = new_features.setdefault(row['notes'], {'top1_pred': row['top1_pred'], 'm/z': mz, 'RT': [], 'charge': row['charge'], 'composition': row['composition'],
+                                                                       'GlyTouCan_ID': row['GlyTouCan_ID'], 'n_files_ms2': 0, 'flag': ''})
+                        entry['RT'].append(row['RT'])
+                        entry[run], entry[f'evidence_{run}'] = row['rel_abundance'], 'ms1_only'
+        filled[run] = (df.reset_index() if 'm/z' in (table[0] if isinstance(table, tuple) else table).columns else df, spectra) if isinstance(table, tuple) else (
+            df.reset_index() if 'm/z' in table.columns else df)
+    if features is not None and new_features:
+        added = pd.DataFrame([{**entry, 'RT': round(float(np.mean(entry['RT'])), 2)} for entry in new_features.values()])
+        features = pd.concat([features, added[[c for c in added.columns if c in features.columns]]], ignore_index = True)
+    return filled, features, messages
+
+
 def flag_coeluting_substructures(df_out, glycan_class, sample_prep = 'underivatized', unreduced = False, ms1 = None, mz_tolerance = 0.5,
                                  rt_tolerance = 0.1, min_ratio = 3.0, fragment_ratio = 3.0):
     """Notes on rows to check before trusting them: possible in-source fragments and O-glycan peeling products, structures reported at more than one
@@ -6010,7 +6282,8 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                    filter_out = {'HexA'}, supplement = True,
                    experimental = True, mass_dic = None, sample_prep = 'underivatized',
                    taxonomy_level = 'Class', taxonomy_filter = 'Mammalia', df_use = None, glycan_database = None, database_mode = 'only', plot_glycans = False,
-                   sialic_derivatization = None, reducing_end_variants = None, adducts = None, run_anion = None, n_jobs = 1, return_inputs = False, _return_intermediate = False, _loaded = None,
+                   sialic_derivatization = None, reducing_end_variants = None, adducts = None, run_anion = None, transitions = None, n_jobs = 1, return_inputs = False,
+                   _return_intermediate = False, _loaded = None,
                    _top_clusters = None,
                    _condensed = None, _pair = None):
     """wrapper function to get & curate CandyCrunch predictions\n
@@ -6098,6 +6371,10 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
    |                           default:None (['Na+'] for permethylated glycans in positive mode, which [] turns off)
    | run_anion (string): the anion of the mobile phase in negative mode ('HCO3-', 'Formate', or 'Acetate'): read before the other anion adducts, and with MS1 its
    |                     adduct ions count for each peak's abundance; default:None (all three are considered, and with MS1 the anion the run's major neutral glycans show, if any, counts)
+   | transitions (string or list): a transition list of glycans known to be in the run, each at a retention time (a .csv, .tsv, or .xlsx file, also as Skyline
+   |                               writes them, or a list of dicts; see read_transition_list): each one the run does not report is quantified from its survey
+   |                               scans where they show its peak within its RT window (quantify_transitions), as a row without spectra noted 'from the transition
+   |                               list'; default:None
    | n_jobs (int): number of processes for fragment scoring (CandyCrumbs) and supporting peaks, which are pure Python; the model already uses every core.
    |               The processes stay up for later runs; a script using n_jobs > 1 needs if __name__ == '__main__' on Windows and macOS; default:1
    | return_inputs (bool): whether to return the model's inputs instead of predictions, as a callable model receives them (e.g., to build training data from
@@ -6115,6 +6392,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     if database_mode not in ('only', 'add'):
         raise ValueError(f"database_mode {database_mode!r} is neither 'only' (glycan_database in place of glycowork's database) nor 'add' (beside it).")
     glycan_database = read_glycan_database(glycan_database) if glycan_database is not None else None
+    transitions = read_transition_list(transitions) if transitions is not None and not _return_intermediate else None
     # For processing the file as another glycan class, if its predictions say that it holds that class rather than glycan_class
     run_args = {k: v for k, v in locals().items() if k not in ('spectra_filepath', 'glycan_class', '_return_intermediate', '_loaded', '_top_clusters', '_condensed', '_pair')}
     only = glycan_database is not None and database_mode == 'only'
@@ -6206,28 +6484,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # mass axis over the run, which the neighbors share, stays (finalise_predictions' window is centered on the run's calibration)
     if ms1 is not None and len(ms1[0]) > 2 and loaded_file.attrs.get('detected_ms1_trap') == 'tof' and not loaded_file.attrs.get('survey_recalibrated'):
         rts1, mzs1, ints1, offsets1 = ms1
-        shift = np.zeros(len(rts1))
-        for _ in range(2):
-            new = shift.copy()
-            for sc in range(len(rts1)):
-                mz_s, int_s = mzs1[offsets1[sc]:offsets1[sc + 1]], ints1[offsets1[sc]:offsets1[sc + 1]]
-                # the most intense first, ties by m/z, so that the 100 do not depend on the platform's sort
-                top = mz_s[np.lexsort((mz_s, -int_s))[:100]] * (1 - shift[sc] * 1e-6)
-                if len(top) < 10:
-                    continue
-                found = []
-                for t in range(max(sc - 8, 0), min(sc + 9, len(rts1))):
-                    other = mzs1[offsets1[t]:offsets1[t + 1]]
-                    if t == sc or len(other) < 2:
-                        continue
-                    k = np.clip(np.searchsorted(other, top), 1, len(other) - 1)
-                    near = np.where(np.abs(other[k] - top) < np.abs(other[k - 1] - top), other[k], other[k - 1]) * (1 - shift[t] * 1e-6)
-                    found.append(np.where(np.abs(top - near) <= 3e-5 * near, (top - near) / near * 1e6, np.nan))
-                found = np.array(found).reshape(-1, len(top))
-                seen = np.isfinite(found).sum(axis = 0) >= 3
-                if seen.sum() >= 10:
-                    new[sc] = shift[sc] + float(np.median(np.nanmedian(found[:, seen], axis = 0)))
-            shift = new
+        shift = tof_scan_shifts(ms1)
         ms1 = (rts1, (mzs1 * (1 - np.repeat(shift, np.diff(offsets1).astype(np.intp)) * 1e-6)).astype(mzs1.dtype), ints1, offsets1)
         # ... and, as the scans now agree, a precursor's m/z is the intensity-weighted mean of its centroid (within 10 ppm) in the 7 survey scans around its
         # trigger, not the 3 its refinement averaged: a weak ion's centroid scatters by several ppm from scan to scan by counting statistics alone
@@ -6369,8 +6626,9 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     common_structure_map, df_use, topo_struct_map = create_struct_maps(df_use, classes, filter_out = filter_out,
                                                                        phylo_level = taxonomy_level,
                                                                        phylo_filter = taxonomy_filter, maps = maps)
-    # The run's calibration from the instrument's own monoisotopic picks (all precursors, model aside), which the database fallback below holds its window to
-    precursor_calibration = None
+    # The run's calibration from the instrument's own monoisotopic picks (all precursors, model aside), which the database fallback below holds its window to,
+    # and the densest pile of those picks, which the 13C move and the rescue take
+    precursor_calibration = pile_calibration = None
     if (loaded_file.attrs.get('detected_ms1_trap') == 'orbitrap' or targeted) and 'precursor_charge' in loaded_file.columns and loaded_file['precursor_charge'].notna().any():
         # With a header charge, the precursor m/z is the instrument's own monoisotopic pick in the orbitrap survey scan, which for large multiply charged
         # glycans sometimes lands on the 13C isotope. Such a precursor sits one or two isotope spacings / z above a
@@ -6402,6 +6660,10 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         if targeted or len(exact) >= 5:
             cal = 0 if targeted else np.median(exact)
             tol = 10 if targeted else max(3 * 1.4826 * np.median(np.abs(exact - cal)), 2)
+            # accurate_ms1_window and the database fallback keep the median and 3 robust SD of every fit: the window is placed on the rows' own densest ppm
+            # and the calibration only bounds where it is looked for, and its spread is what tells a pass for the run's own reducing end from one for
+            # another, whose fits match by chance (3 robust SD of 20-55 ppm; a pass for another end can still hold a narrow pile of near-isobars)
+            precursor_calibration = None if targeted else (cal, tol)
             if not targeted:
                 # With a large database (N-glycans with Neu5Gc, sulfate, phosphate) most exact fits are chance hits spread over the 20 ppm, and near-isobaric
                 # compositions pile up beside the real ones at a fixed mass offset (permethylated: three Neu5Ac for three HexNAc and two dHex, 36 mDa, -8 to
@@ -6423,7 +6685,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                     width = max(4 * np.sqrt(max((hwhm / 1.1774) ** 2 - window ** 2 / 12, 0.01)), 2)
                     if width < tol:
                         cal, tol = np.median(piled[np.abs(piled - ppm_grid[peak]) <= max(hwhm, 0.5)]), width
-            precursor_calibration = None if targeted else (cal, tol)
+            pile_calibration = None if targeted else (cal, tol)
             fits = []
             for k in range(3):
                 rows, errors = isotope_ppm(k, abs(cal) + tol)
@@ -6720,7 +6982,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # matched, without one): within the mass tolerance alone, the model's [M+H+NH4]2+ reading of a composition with a Neu5Gc for two Hex (its ion
         # 11 mDa heavier, 6 ppm at m/z 900) took spectra of plain high-mannose and hybrid [M+2H]2+ ions, and as finalise_predictions cuts such a row by ppm and the
         # spectrum then counted as named, the database structure of the composition its precursor fits was never tried either
-        _cal = None if not accurate_ms1 else (precursor_calibration[0], max(precursor_calibration[1], ms1_ppm_floor)) if precursor_calibration is not None else (0.0, 20.0)
+        _cal = None if not accurate_ms1 else (pile_calibration[0], max(pile_calibration[1], ms1_ppm_floor)) if pile_calibration is not None else (0.0, 20.0)
         for i in _no_pred_indices:
             for g_name, g_conf in _raw_predictions[i]:
                 if g_conf <= pred_thresh:
@@ -7527,6 +7789,21 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                     df_out.attrs = attrs
     if pairs:
         condensed.clear()
+    # Glycans of the user's transition list that the run does not report, from its survey scans, on the scale of its rows
+    if transitions:
+        if ms1 is None or not len(ms1[0]) or 'rel_abundance' not in df_out.columns:
+            print(f"WARNING: {os.path.basename(spectra_filepath)} has no survey scans, so its transition list cannot be quantified.")
+        else:
+            df_transitions, reported, missed = quantify_transitions(df_out, transitions, ms1, mode, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
+                                                                    mass_tolerance = mass_tolerance, mz_calibration = df_out.attrs.get('ms1_calibration'), accurate_ms1 = accurate_ms1,
+                                                                    sialic_derivatization = sialic_derivatization, max_charge = abs(max_charge),
+                                                                    run_anion = df_out.attrs.get('run_anion') or run_anion, xic = spectra)
+            print(f"{os.path.basename(spectra_filepath)}: of {len(transitions)} transitions, {len(df_transitions)} quantified from the survey scans, {len(reported)} reported by "
+                  f"spectra" + (f"; no peak within its window: {', '.join(missed[:10])}{', ...' if len(missed) > 10 else ''}" if missed else '') + '.')
+            if len(df_transitions):
+                attrs = df_out.attrs
+                df_out, spectra_out = pd.concat([df_out, df_transitions[[c for c in df_transitions.columns if c in df_out.columns]]]), spectra_out + [None] * len(df_transitions)
+                df_out.attrs = attrs
     if 'rel_abundance' in df_out.columns:
         glycans = ~in_source_rows(df_out, accurate_ms1 and ms1 is not None and len(ms1[0]) > 0)
         df_out['rel_abundance'] = df_out['rel_abundance'] / df_out['rel_abundance'][glycans if glycans.any() else ~glycans].sum() * 100
@@ -7534,8 +7811,9 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         from glycowork.motif.draw import plot_glycans_excel
         plot_glycans_excel(df_out.drop(columns = ['ms3'], errors = 'ignore').reset_index(),
                            os.path.splitext(spectra_filepath)[0] + '_output.xlsx', glycan_col_num = 'top1_pred')
-    # the run's fragmentation (its most frequent activation, None where the file names none), with which the app annotates its spectra
-    df_out.attrs['activation'] = activation
+    # the run's fragmentation (its most frequent activation, None where the file names none) and fragment tolerance (Da, and ppm where relative), with
+    # which the app annotates its spectra and reports name them
+    df_out.attrs['activation'], df_out.attrs['fragment_tolerance'] = activation, (fragment_tolerance or mass_tolerance, fragment_ppm)
     # MS3 spectra are output like the MS2 spectra, only with spectra=True
     return (df_out, spectra_out) if spectra else df_out.drop(columns = ['ms3'], errors = 'ignore')
 
@@ -7565,7 +7843,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                          filter_out = {'HexA'}, supplement = True,
                          experimental = True, mass_dic = None, sample_prep = 'underivatized',
                          taxonomy_level = 'Class', taxonomy_filter = 'Mammalia', df_use = None, glycan_database = None, database_mode = 'only', plot_glycans = False,
-                         n_jobs = 1, sialic_derivatization = None, library_thresh = 0.9, reducing_end_variants = None, adducts = None, run_anion = None):
+                         n_jobs = 1, sialic_derivatization = None, library_thresh = 0.9, reducing_end_variants = None, adducts = None, run_anion = None, transitions = None):
     """wrapper function to get & curate CandyCrunch predictions, then harmonize them across multiple files\n
    | Arguments:
    | :-
@@ -7619,7 +7897,10 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
    | library_thresh (float): MS2 cosine at which a peak without a structure takes the structure of a matching peak of another file (see below); None turns this off; default:0.9
    | reducing_end_variants (dict): other reducing ends that glycans of the samples may carry, as in wrap_inference; default:None
    | adducts (string or list): ions that carry the charge of the samples' precursors in place of protons, as in wrap_inference; default:None
-   | run_anion (string): the anion of the samples' mobile phase in negative mode, as in wrap_inference; default:None\n
+   | run_anion (string): the anion of the samples' mobile phase in negative mode, as in wrap_inference; default:None
+   | transitions (string or list): a transition list of glycans known to be in the runs, as in wrap_inference: each file is searched for the ones it does not
+   |                               report (after gap filling), and a glycan found joins the feature of its composition within intra_cat_thresh, else is a
+   |                               feature of its own; default:None\n
    | Returns:
    | :-
    | Returns a tuple of (feature table with one row per composition of an isomer group (by its structure, or by its composition where no file names one and MS2 shows it in some file; a glycan that files report at different charge states is one row): top1_pred, consensus m/z, RT, charge, composition, GlyTouCan_ID, number of files with MS2 evidence, flag (what most of its files with MS2 evidence note it as: in-source fragment, peeling product, other class, glucose oligomer, joined by '; '; empty for most; group comparisons leave flagged features out), then per file its rel_abundance (num_spectra if no file has intensities) and evidence_<file> ('ms2', or 'ms1_only' where the file has only MS1 signal of it); dict of per-file dataframes with the confidence of each structure (none for MS1-only rows) and the evidence of each row ('ms2' or 'ms1_only'), or of (dataframe, spectra) tuples if spectra=True, with the columns xic and confidence_terms, and ms3 for files with MS3 spectra, as in wrap_inference)
@@ -7640,6 +7921,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         raise ValueError(f"database_mode {database_mode!r} is neither 'only' (glycan_database in place of glycowork's database) nor 'add' (beside it).")
     # A glycan database of the user's is read once and goes to every file's run as read
     glycan_database = read_glycan_database(glycan_database) if glycan_database is not None else None
+    transitions = read_transition_list(transitions) if transitions is not None else None
     only = glycan_database is not None and database_mode == 'only'
     allowed = listed_glycans(glycan_database)[2] if only else None
     print(f"Your chosen settings are: {'+'.join(classes)} glycans, {mode} ion mode, {'+'.join(e if e and e != 'custom' else ('unreduced' if not mass_tag else f'custom {mass_tag}') for e in ends or [modification])} glycans, {lc} LC, and {trap} mass analyzer. If any of that seems off to you, please restart with correct parameters.")
@@ -8002,6 +8284,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         # a quarter to a third of cases, those of the other groups in about half)
         missing = master[master['present_in'].apply(lambda s: file_label not in s and any(file_modes[f] == file_mode for f in s) and len(s) >= (2 if len(file_labels) >= 10 else 1)) &
                          ~(master['repr_confidence'] < 0.5)]
+        ms1 = None
         if ms1_paths[file_label] and not missing.empty:
             with np.load(ms1_paths[file_label]) as ms1_file:
                 ms1 = (ms1_file['rts'], ms1_file['mzs'], ms1_file['ints'], ms1_file['offsets'])
@@ -8064,15 +8347,10 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                         mz_calibration = calibration, ppm = max(10.0, calibration[1] / theo_mzs[i] * 1e6)) < 0.9:
                     continue
                 z = abs(int(row['repr_charge'])) or 1
-                # ... and no isotope peak of a lighter ion that got no MS2 here (the rule below catches those that did): survey signal one spacing below the gap's
-                # m/z at least as high as at it, in windows as wide as the search's over the scans around the apex. A monoisotopic peak has nothing there, while
-                # the 13C peak of an ion stands at most as high as its M up to ~2 kDa (doubly charged gap rows on ion-trap survey scans: median 0.50 of their own
-                # signal one spacing below where the map does not list them, 0.06 where it does)
+                # ... and no isotope peak of a lighter ion that got no MS2 here (the rule below catches those that did), in windows as wide as the search's
                 center, spacing = (theo_mzs[i] + calibration[0]) if calibration else row['repr_mz'], ISOTOPE_SPACING / z
                 width = max(calibration[1], 5e-6 * center) if calibration and calibration[1] < 0.2 * spacing else 0.5 * spacing
-                scan = int(np.argmin(np.abs(ms1[0] - apex_rt)))
-                peaks_mz, peaks_int = ms1[1][ms1[3][max(scan - 2, 0)]:ms1[3][min(scan + 3, len(ms1[0]))]], ms1[2][ms1[3][max(scan - 2, 0)]:ms1[3][min(scan + 3, len(ms1[0]))]]
-                if peaks_int[np.abs(peaks_mz - center + spacing) <= width].sum() >= peaks_int[np.abs(peaks_mz - center) <= width].sum() > 0:
+                if lighter_ion_isotope(ms1, center, z, apex_rt, width):
                     continue
                 # On ion-trap survey scans, whose window holds every ion within half a spacing of the glycan's m/z, the glycan's M+1 trace has to follow its M trace
                 # over the survey scans within 0.5 min of the apex (Pearson r >= 0.95, windows of half a spacing around its calibrated m/z): the peak found there was
@@ -8136,6 +8414,29 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                 gap_df = pd.DataFrame(gaps).set_index('m/z')
                 df_out = pd.concat([df_out, gap_df]) if not df_out.empty else gap_df
                 spectra_out = spectra_out + [None] * len(gaps)
+        # Glycans of the user's transition list that the file reports neither by spectra nor by gap filling, from its survey scans; each joins the isomer
+        # group of its composition nearest in RT (within intra_cat_thresh), else is a group of its own (category -1 - its entry), one across the files
+        if transitions and ms1_paths[file_label]:
+            if ms1 is None:
+                with np.load(ms1_paths[file_label]) as ms1_file:
+                    ms1 = (ms1_file['rts'], ms1_file['mzs'], ms1_file['ints'], ms1_file['offsets'])
+            df_transitions, reported, missed = quantify_transitions(df_out, transitions, ms1, file_mode, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
+                                                                    mass_tolerance = mass_tolerance, mz_calibration = df_out.attrs.get('ms1_calibration'),
+                                                                    accurate_ms1 = accurate_ms1s[file_label], sialic_derivatization = sialic_derivatization,
+                                                                    max_charge = abs(max_charge), run_anion = batch_anion, xic = spectra)
+            print(f"{file_label}: of {len(transitions)} transitions, {len(df_transitions)} quantified from the survey scans, {len(reported)} reported by spectra or gap filling" + (
+                f"; no peak within its window: {', '.join(missed[:10])}{', ...' if len(missed) > 10 else ''}" if missed else '') + '.')
+            if len(df_transitions):
+                entries = {f"{TRANSITION_NOTE} ({e['name']})": t for t, e in enumerate(transitions)}
+                labels = []
+                for mz, comp, rt, note in zip(df_transitions.index, df_transitions['composition'], df_transitions['RT'], df_transitions['notes']):
+                    near = master[[isinstance(c, dict) and isinstance(comp, dict) and plain_composition(c) == plain_composition(comp) for c in master['repr_composition']]] if len(master) else master
+                    gap = np.abs(file_rt(near['repr_rt'].values, file_label, near['repr_composition'].values) - rt) if len(near) else np.zeros(0)
+                    labels.append((near['mass_label'].iloc[int(np.argmin(gap))], near['category_label'].iloc[int(np.argmin(gap))]) if len(gap) and gap.min() <= intra_cat_thresh else (
+                        round(float(mz), 4), -1 - entries[note]))
+                df_transitions = df_transitions.assign(condition_label = file_label, mass_label = [m for m, _ in labels], category_label = [c for _, c in labels])
+                df_out = pd.concat([df_out, df_transitions]) if not df_out.empty else df_transitions
+                spectra_out = spectra_out + [None] * len(df_transitions)
         # MS2 of the row in this file, or only MS1 signal (a gap filled above)
         df_out['evidence'] = np.where(df_out['num_spectra'].values.astype(float) > 0, 'ms2', 'ms1_only')
         glycans = ~in_source_rows(df_out, accurate_ms1s[file_label] and bool(ms1_paths[file_label]))
@@ -8171,10 +8472,12 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             FLAG_NOTES['in-source fragment'], regex = False).values
         all_outputs['comp_key'] = [k + ' in-source' if s else k for k, s in zip(all_outputs['comp_key'], insource)]
     # An isomer group without a structure in any file is a feature by its composition, as the per-file tables report it, where MS2 shows it in some file
-    # (sulfated and sialylated O-glycans the model cannot name were dropped from the feature table, up to 12% of a run); a group with neither goes
+    # (sulfated and sialylated O-glycans the model cannot name were dropped from the feature table, up to 12% of a run) or the user's transition list names
+    # it; a group with neither goes
     if not all_outputs.empty:
         named = all_outputs.groupby(group_keys)['top1_pred'].transform('count') > 0
-        seen = (all_outputs['evidence'] != 'ms1_only').groupby([all_outputs[k] for k in group_keys]).transform('any')
+        seen = ((all_outputs['evidence'] != 'ms1_only') | all_outputs['notes'].fillna('').astype(str).str.startswith(TRANSITION_NOTE)).groupby(
+            [all_outputs[k] for k in group_keys]).transform('any')
         all_outputs = all_outputs[named | ((all_outputs['comp_key'] != '') & seen)]
     if all_outputs.empty:
         return pd.DataFrame(), inference_dfs

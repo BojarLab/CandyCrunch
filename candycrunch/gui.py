@@ -47,7 +47,7 @@ except ImportError as error:
         ctypes.windll.user32.MessageBoxW(None, message, 'CandyCrunch', 0x10)
     raise ImportError(message) from error
 from candycrunch import __version__, references
-from candycrunch.utils import PALETTE, format_composition, one_file_per_run, read_glycan_database, vc
+from candycrunch.utils import PALETTE, format_composition, one_file_per_run, read_glycan_database, read_transition_list, vc
 from viscose.qt import DPI, Canvas, ChartEvent, ChartView, Target, Toolbar
 
 # Defaults and constants are read from prediction.py's source, so the app always offers the library's own defaults without importing torch. Only the
@@ -179,6 +179,9 @@ QLabel#stage {{ font-size: 12pt; color: {ink}; }}
 QPushButton#run {{ background: {run}; color: white; border: none; border-radius: 4px; padding: 8px 18px; font-weight: 600; }}
 QPushButton#run:hover {{ background: {run_hover}; }}
 QPushButton#run:disabled {{ background: {run_disabled}; }}
+QPushButton#update {{ background: {run}; color: white; border: none; border-radius: 4px; padding: 3px 12px; margin: 1px 4px; font-weight: 600; }}
+QPushButton#update:hover {{ background: {run_hover}; }}
+QPushButton#update:disabled {{ background: {run_disabled}; color: {ink}; }}
 QHeaderView::section {{ background: {wash}; border: none; border-bottom: 1px solid {line}; border-right: 1px solid {line_soft}; padding: 4px 6px; font-weight: 600; }}
 QTableView {{ gridline-color: {grid}; selection-background-color: {lilac_light}; selection-color: {ink}; }}
 QListWidget {{ selection-background-color: {lilac_light}; selection-color: {ink}; }}
@@ -2713,6 +2716,8 @@ class ResultsView(QWidget):
     curation_changed = Signal()
     # (path, error or '') of an export drawn in the background (_draw_in_background)
     exported = Signal(str, str)
+    # (experiment, what fill_transitions returned, error or '') of Add glycans…
+    glycans_added = Signal(object, object, str)
 
     def __init__(self, images):
         super().__init__()
@@ -2733,6 +2738,13 @@ class ResultsView(QWidget):
         self.search.setPlaceholderText('Filter by structure, composition, m/z, GlyTouCan ID, or notes')
         self.search.setClearButtonEnabled(True)
         self.counter = _label('', 'hint')
+        # Glycans the user knows are in the samples but the results lack (in some runs of a batch, or all), quantified from the runs' survey scans
+        self.add_glycans = QPushButton('Add glycans…')
+        self.add_glycans.setToolTip("Quantify glycans you know are in the samples but the results lack, from the runs' survey scans: a transition list (.csv, .tsv, "
+                                    'or .xlsx; a Skyline transition list works) with a glycan (structure or composition, e.g., H5N4F1) or a precursor m/z with '
+                                    'its charge, a retention time in minutes, and optionally an RT window (default 1 min)')
+        self.add_glycans.clicked.connect(self.fill_glycans)
+        self.glycans_added.connect(self.add_filled)
         self.export = QPushButton('Export')
         self.export_menu = QMenu(self)
         self.export.setMenu(self.export_menu)
@@ -2742,6 +2754,7 @@ class ResultsView(QWidget):
         top.addWidget(self.dataset)
         top.addWidget(self.search, 1)
         top.addWidget(self.counter)
+        top.addWidget(self.add_glycans)
         top.addWidget(self.export)
         self.model, self.proxy = TableModel(images), TableProxy()
         self.proxy.setSourceModel(self.model)
@@ -2966,6 +2979,7 @@ class ResultsView(QWidget):
         if payload['features'] is not None:
             self.export_menu.addAction('Save all tables…', self.export_all)
             self.export_menu.addAction('Save batch report…', self.export_report)
+        self.export_menu.addAction('Save MIRAGE report…', self.export_mirage)
         self.export_menu.addSeparator()
         self.export_menu.addAction('Save fragment table…', self.spectrum.export_fragments)
         self.show_dataset()
@@ -3819,6 +3833,92 @@ class ResultsView(QWidget):
 
         self.status.emit(f'Writing the report of {len(tables)} runs, with an annotated spectrum per glycan…')
         _draw_in_background(self, write, path)
+
+    def export_mirage(self):
+        """mirage_report of the experiment: its settings and glycan peaks (and, for a batch, its quantification across runs) as MIRAGE asks glycomics MS data
+        to be reported, for GlycoPOST and other MIRAGE repositories; copies, as curation may go on while it is written"""
+        path, _ = _save_as(self, 'Save MIRAGE report', 'mirage', [EXCEL])
+        if not path:
+            return
+        payload = self.payload
+        tables = {run: table.copy() for run, (table, _) in payload['tables'].items()}
+        features = None if payload['features'] is None else payload['features'].copy()
+
+        def write():
+            with IMPORT_LOCK:
+                from candycrunch.reporting import mirage_report
+                import candycrunch.prediction
+            mirage_report(tables, path, features = features, settings = payload['settings'], files = payload['files'], title = payload['name'])
+
+        self.status.emit('Writing the MIRAGE report…')
+        _draw_in_background(self, write, path)
+
+    def fill_glycans(self):
+        """Add glycans…: the glycans of a transition list that the experiment's results lack, quantified from its runs' survey scans (fill_transitions) in a
+        thread, as MS1-only rows of each run and cells of the feature table"""
+        path, _ = QFileDialog.getOpenFileName(self, 'Add glycans from a transition list', QSettings().value('folder', os.path.expanduser('~')),
+                                              'Transition lists (*.csv *.tsv *.txt *.xlsx);;All files (*)')
+        if not path:
+            return
+        payload = self.payload
+        try:
+            with IMPORT_LOCK:
+                entries = read_transition_list(path)
+        except Exception as error:
+            QMessageBox.warning(self, 'Add glycans', f'This list cannot be used: {error}')
+            return
+        # (the results do not keep the survey scans)
+        missing = [f for f in payload['files'] if not os.path.exists(f)]
+        if missing:
+            QMessageBox.warning(self, 'Add glycans', f"The glycans are quantified from the runs' files, and {len(missing)} of them are not where they were, e.g. {missing[0]}")
+            return
+        tables = {run: (table.copy(), spectra) for run, (table, spectra) in payload['tables'].items()}
+        features = None if payload['features'] is None else payload['features'].copy()
+        self.add_glycans.setEnabled(False)
+        self.status.emit(f'Quantifying {len(entries)} glycans in {len(tables)} run{"s" * (len(tables) != 1)} from the survey scans…')
+
+        def work():
+            try:
+                with IMPORT_LOCK:
+                    from candycrunch.prediction import fill_transitions
+                result, error = fill_transitions(tables, entries, payload['files'], features = features, **payload['settings']), ''
+            except Exception as e:
+                result, error = None, str(e) or type(e).__name__
+            with contextlib.suppress(RuntimeError):
+                self.glycans_added.emit(payload, result, error)
+
+        threading.Thread(target = work, daemon = True).start()
+
+    def add_filled(self, payload, result, error):
+        """Takes what Add glycans… quantified into the experiment: the tables as they are now (curated meanwhile, perhaps) with the abundances rescaled and the
+        new rows after them, curation columns and all"""
+        self.add_glycans.setEnabled(True)
+        if error:
+            QMessageBox.critical(self, 'Add glycans', f'The glycans could not be quantified:\n{error}')
+            return
+        tables, features, messages = result
+        added = 0
+        for run, (df, spectra) in tables.items():
+            live, live_spectra = payload['tables'][run]
+            new = df.iloc[len(live):].assign(curation = '', excluded = False, _top1 = lambda x: x['top1_pred'])
+            live = live.assign(rel_abundance = df['rel_abundance'].values[:len(live)])
+            payload['tables'][run] = (pd.concat([live, new[live.columns]], ignore_index = True), list(live_spectra) + [None] * len(new))
+            added += len(new)
+        if features is not None:
+            live = payload['features']
+            # (only each run's abundances and evidence: the rest may have been curated meanwhile)
+            changed = [c for c in features.columns if c in live.columns and (c in tables or c.removeprefix('evidence_') in tables)]
+            live = live.assign(**{c: features[c].values[:len(live)] for c in changed})
+            new = features.iloc[len(live):].assign(curation = '', excluded = False, _top1 = lambda x: x['top1_pred'])
+            payload['features'] = pd.concat([live, new.reindex(columns = live.columns)], ignore_index = True)
+        if added:
+            self.dirty = True
+            if payload is self.payload:
+                label = self.dataset.currentData()
+                self.show_experiment()
+                self.dataset.setCurrentIndex(max(self.dataset.findData(label), 0))
+        self.status.emit(f'Added {added} glycan peak{"s" * (added != 1)} from the transition list')
+        QMessageBox.information(self, 'Add glycans', '\n'.join(messages))
 
 
 class CrumbsTab(QWidget):
@@ -4817,11 +4917,16 @@ class MainWindow(QMainWindow):
         self.statusBar().addWidget(self.status_text, 1)
         self.statusBar().addPermanentWidget(self.elapsed)
         self.statusBar().addPermanentWidget(self.progress)
+        # A newer version is offered by a filled button at the right end of the menu bar, where the eye goes for menus (as a flat link at the right end of
+        # the status bar it went unseen); a native menu bar (macOS) shows no widgets, so there it stays in the status bar
         self.update_button, self.update_url, self.update_path, self.update_notes = QPushButton(), None, None, None
-        self.update_button.setFlat(True)
-        self.update_button.setStyleSheet(f'color: {CANDY}; font-weight: 600;')
+        self.update_button.setObjectName('update')
+        self.update_button.setCursor(Qt.PointingHandCursor)
         self.update_button.hide()
-        self.statusBar().addPermanentWidget(self.update_button)
+        if self.menuBar().isNativeMenuBar():
+            self.statusBar().addPermanentWidget(self.update_button)
+        else:
+            self.menuBar().setCornerWidget(self.update_button, Qt.TopRightCorner)
         self.clock = QTimer(self)
         self.clock.setInterval(1000)
         self.clock.timeout.connect(self.tick)
@@ -4990,7 +5095,6 @@ class MainWindow(QMainWindow):
     def retheme(self):
         """Draws again in the theme what was drawn in the other: charts and spectra in their palette's dark or light version, glycan drawings (stickers on
         the dark page), and the HTML of tables, details, and fragment tables"""
-        self.update_button.setStyleSheet(f'color: {CANDY}; font-weight: 600;')
         for view in self.findChildren(ChartView):
             view.palette = _themed(view.palette)
             view.new_figure()

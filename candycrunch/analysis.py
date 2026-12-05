@@ -117,13 +117,16 @@ AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items
 # Guanidinyl Lys, Met sulfoxide, the variable modification of nearly every glycoproteomics search, deamidated Asn and Gln, which PNGase F leaves at
 # released N-glycosites, carbamidomethylated Met, the sulfonium iodoacetamide makes beside every Cys, the Lys of stable-isotope dimethyl labeling, light,
 # 2H(4), 2H(4)13C(2), and 2H(6)13C(2), and of diethyl labeling, light (Unimod 518) and 13C(4) (no Unimod entry; named after its pattern), whose letters are no amino
-# acid's), so that peptide_to_glycowork can write them as glycowork does
+# acid's, and the N-terminal cyclizations of a Gln to pyro-Glu and of a carbamidomethyl Cys to pyro-carbamidomethyl Cys, each less NH3, which leave the b and c ions with
+# the loss and the y, z, and Y ions as the plain peptide's), so that peptide_to_glycowork can write them as glycowork does
 TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j': ('K', 'Guanidinyl'), 'm': ('M', 'Oxidation'), 'n': ('N', 'Deamidated'),
                        'q': ('Q', 'Deamidated'), 'x': ('M', 'Carbamidomethyl'), 'b': ('K', 'Dimethyl'), 'o': ('K', 'Dimethyl:2H(4)'), 'u': ('K', 'Dimethyl:2H(4)13C(2)'),
-                       'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)')}
-# The isotope-coded dimethyl labels and the diethyl labels by their masses, for a glycowork that does not name them in PEPTIDE_MODIFICATIONS yet (1.12.1)
+                       'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)'), 'p': ('Q', 'Gln->pyro-Glu'),
+                       'a': ('C', 'Pyro-carbamidomethyl')}
+# The isotope-coded dimethyl labels, the diethyl labels, and pyro-carbamidomethyl Cys by their masses, for a glycowork that does not name them in PEPTIDE_MODIFICATIONS
+# yet (1.12.1)
 LABEL_MASSES = {'Dimethyl:2H(4)': '+32.056407', 'Dimethyl:2H(4)13C(2)': '+34.063117', 'Dimethyl:2H(6)13C(2)': '+36.07567', 'Diethyl': '+56.0626',
-                'Diethyl:13C(4)': '+60.076021'}
+                'Diethyl:13C(4)': '+60.076021', 'Pyro-carbamidomethyl': '+39.994915'}
 
 
 def peptide_modification_mass(modification):
@@ -149,6 +152,8 @@ MODIFICATION_TOKENS = {
     'Diethyl:13C(4)': {'K': 'h'},
     'Oxidation': {'M': 'm'},
     'Deamidated': {'N': 'n', 'Q': 'q'},
+    'Gln->pyro-Glu': {'Q': 'p'},
+    'Pyro-carbamidomethyl': {'C': 'a'},
 }
 # Relative abundance of the backbone ion types within a fragmentation method; the method already gates
 # which types can occur, so these only rank the allowed types against each other
@@ -2567,7 +2572,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
 
 
 def peptide_to_glycowork(peptide):
-    """Writes a peptide in CandyCrunch's one-letter code (b, c, j, k, m, n, o, q, u, x, z for modified residues) in glycowork's notation, for glycowork's glycopeptide masses
+    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, h, j, k, m, n, o, p, q, u, x, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
     and formulas; a label the installed glycowork does not name (LABEL_MASSES) is written as its signed mass, which glycowork reads too\n
     | Arguments:
     | :-
@@ -3943,6 +3948,47 @@ def core_fucose_ratio(fragment_masses, peptide_mass, charge, mass_threshold_ppm 
     if y1 + y1f < min_share * ints.max():
         return None
     return float(y1f / (y1 + y1f))
+
+
+# Bisecting GlcNAc by its Y ion: a glycopeptide's ratio above BISECTING_RATIO calls a bisecting GlcNAc, on precursors of up to BISECTING_MAX_CHARGE. Only a GlcNAc on the
+# beta-Man makes peptide + HexNAc3Hex1, as an antenna's GlcNAc sits on an alpha-Man, so a Y ion that holds it holds two Hex. On IgG Fc, whose glycans are biantennary, so that
+# HexNAc5 carries a bisecting GlcNAc and HexNAc4 none (pGlycoQuant IgG and serum runs, stepped HCD 30%, and Orbitrap Eclipse IgG runs, HCD 30%, of MSV000089484 and
+# PXD039787; serum runs of PXD077279, HCD 28%), a glycopeptide's median over its spectra of up to 3+ that can tell, per run: bisected 94.6% of 148, not bisected 2.2% of 363,
+# and the tri- and tetra-antennary glycans of liver-made plasma glycoproteins (transferrin, haptoglobin, alpha1-acid glycoprotein, and others), which carry no bisecting
+# GlcNAc, 0 of 147. Per spectrum: 87.9% of 637, 1.4% of 2,968, and 0.7% of 414. A spectrum can tell where the four Y ions hold 2% of the base peak (bisected 61% of spectra
+# of up to 3+, not bisected 78%, branched 31%)
+BISECTING_RATIO = 0.2
+BISECTING_MAX_CHARGE = 3
+
+
+def bisecting_ratio(fragment_masses, peptide_mass, charge, mass_threshold_ppm = 20, min_share = 0.02):
+    """The share of a glycopeptide's core Y ions that carry a bisecting GlcNAc, Y(HexNAc3Hex1) / (Y(HexNAc2Hex1) + Y(HexNAc3Hex1)), each with and without a core fucose, in a
+    collisional MS2 spectrum\n
+    | Arguments:
+    | :-
+    | fragment_masses (dict): a peak dictionary of m/z : intensity such as the peak_d of load_spectra_filepath
+    | peptide_mass (float): neutral mass of the peptide as its Y ions carry it (with its modifications, without labile side chains)
+    | charge (int): precursor charge; the Y ions are summed over fragment charges 1+ to (charge - 1)+
+    | mass_threshold_ppm (float): m/z tolerance in ppm; default:20
+    | min_share (float): the four Y ions as a share of the base peak below which the spectrum cannot tell; default:0.02\n
+    | Returns:
+    | :-
+    | Returns the ratio, from 0 to 1 (above BISECTING_RATIO for a bisecting GlcNAc, on precursors of up to BISECTING_MAX_CHARGE), or None where the Y ions stay below min_share
+    """
+    mzs, ints = np.array(list(fragment_masses), dtype = float), np.array(list(fragment_masses.values()), dtype = float)
+    if not len(ints) or ints.max() <= 0:
+        return None
+    charges = np.arange(1, max(int(charge), 2))
+    water = composition_to_mass({})
+    hexnac, hexose, fucose = (composition_to_mass({name: 1}) - water for name in ('HexNAc', 'Hex', 'dHex'))
+    def at(neutral):
+        targets = (neutral + charges * PROTON_MASS) / charges
+        return sum(ints[np.abs(mzs - t) <= t * mass_threshold_ppm * 1e-6].sum() for t in targets)
+    core = sum(at(peptide_mass + 2 * hexnac + hexose + f) for f in (0.0, fucose))
+    bisected = sum(at(peptide_mass + 3 * hexnac + hexose + f) for f in (0.0, fucose))
+    if core + bisected < min_share * ints.max():
+        return None
+    return float(bisected / (core + bisected))
 
 
 # Antennal fucose by its B ion: a glycopeptide's ratio at or above ANTENNA_FUCOSE_RATIO calls antennal fucose, on a glycan with an antenna (three or more HexNAc) that holds

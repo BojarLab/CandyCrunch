@@ -213,6 +213,35 @@ def test_glycan_report_without_standard():
     assert len(report['glycans']) == 8 and 'Glycan signal / standard' not in report['samples'].columns
 
 
+def test_mirage_report(tmp_path):
+    from candycrunch.reporting import mirage_report
+    features, runs = batch()
+    for t in runs.values():
+        t['num_spectra'], t['ppm_error'] = 3, 2.5
+    runs['run1']['excluded'] = [k == 0 for k in range(len(runs['run1']))]
+    path = str(tmp_path / 'mirage.xlsx')
+    report = mirage_report(runs, path, features = features, settings = {'glycan_class': 'O'}, files = ['C:/runs/a.raw', 'C:/runs/b.mzML'])
+    assert pd.ExcelFile(path).sheet_names == ['About', 'GlycoPOST', 'Annotation', 'Quantification']
+    # Every glycan peak but the one excluded in curation, with its theoretical m/z, the mass error as measured, and its structure features
+    annotation = report['annotation']
+    assert len(annotation) == sum(len(t) for t in runs.values()) - 1 and (annotation['MS level'] == 'MS2').all() and (annotation['Mass error (ppm)'] == 2.5).all()
+    assert np.allclose(annotation['Theoretical m/z'], annotation['m/z']) and set(annotation['Ion mode']) == {'Negative'}
+    features_of = annotation.drop_duplicates('Composition').set_index('Composition')['Structure features']
+    assert features_of['Hex2HexNAc3Neu5Ac1S1dHex2'] == 'Composition' and features_of['Hex1HexNAc2'] == 'Fully defined structure'
+    # GlycoPOST's preset fields as its form names them, and the quantification across runs
+    fields = report['glycopost'].set_index('Field')['Value']
+    assert fields['Format'] == 'mzml, raw' and fields['Precursor-ion mass tolerance'].startswith('300 ppm') and fields['Ion mode'] == 'Negative'
+    quantification = report['quantification'].set_index('Structure')
+    assert quantification.loc[GLYCANS['G4'][0], 'Runs detected'] == 5 and quantification.loc[GLYCANS['GLC'][0], 'Flag'] == 'glucose oligomer'
+    assert np.isclose(quantification.loc[GLYCANS['G1'][0], 'CV (%)'], quantification.loc[GLYCANS['G1'][0], list(runs)].std() / quantification.loc[GLYCANS['G1'][0], list(runs)].mean() * 100)
+    # A glycan added from a transition list (in the run, or to its results afterward) is named among the search's parameters
+    from candycrunch.prediction import TRANSITION_NOTE
+    others = lambda report: ' '.join(report['glycopost'].query("Field == 'Any other relevant parameters'")['Value'])
+    assert 'transition list' not in others(report)
+    runs['run2'] = runs['run2'].assign(notes = [TRANSITION_NOTE] + [''] * (len(runs['run2']) - 1))
+    assert 'transition list' in others(mirage_report(runs, str(tmp_path / 'listed.xlsx'), settings = {'glycan_class': 'O'}))
+
+
 def test_read_standard():
     from candycrunch.reporting import read_standard
     assert read_standard('H5N3A2') == {'composition': {'Hex': 5, 'HexNAc': 3, 'Neu5Ac': 2}, 'charge': None, 'rt': None}
@@ -229,6 +258,7 @@ def test_cli_report_options(tmp_path, capsys):
     # the options are checked before any run: a report needs a batch and an .xlsx, a standard needs a report and a composition
     for files, argv, message in (([a], ['--report', str(tmp_path / 'r.xlsx')], 'needs several files'), ([a, b], ['--report', str(tmp_path / 'r.csv')], 'has to end with .xlsx'),
                                  ([a, b], ['--internal_standard', 'H5N3A2'], 'goes with --report'),
+                                 ([a], ['--mirage', str(tmp_path / 'm.csv')], '--mirage has to end with .xlsx'), ([a], ['--mirage', str(tmp_path / 'no' / 'm.xlsx')], 'the folder of --mirage'),
                                  ([a, b], ['--report', str(tmp_path / 'r.xlsx'), '--internal_standard', 'H5N3A2,two'], 'expected a composition')):
         with pytest.raises(SystemExit):
             cli.main(['--spectra_filepath', *files, '--glycan_class', 'O', '--output', str(tmp_path / 'out.csv')] + argv)

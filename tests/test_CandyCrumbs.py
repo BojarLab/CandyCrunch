@@ -819,6 +819,23 @@ def test_dimethyl_labels():
     assert list(with_label['glycosites'].iloc[0]) == [6] and with_label.attrs['localization'] == 'localized' and without['site_ions'].max() == 0
 
 
+def test_n_terminal_cyclization():
+    # an N-terminal Gln cyclized to pyro-Glu and an N-terminal carbamidomethyl Cys to pyro-carbamidomethyl Cys, each less NH3: their tokens' masses, their glycowork names,
+    # and a spectrum's b ions read with the loss while its y ions stay the plain peptide's
+    from candycrunch.analysis import AA_masses, CandyCrumbs, MODIFICATION_TOKENS, WATER_MASS, peptide_to_glycowork
+    from glycowork.motif.tokenization import PROTON_MASS, PEPTIDE_MODIFICATIONS, calculate_adduct_mass
+    assert MODIFICATION_TOKENS['Gln->pyro-Glu']['Q'] == 'p' and MODIFICATION_TOKENS['Pyro-carbamidomethyl']['C'] == 'a'
+    assert abs(AA_masses['Q'] - AA_masses['p'] - calculate_adduct_mass('NH3')) < 1e-9 and abs(AA_masses['c'] - AA_masses['a'] - calculate_adduct_mass('NH3')) < 1e-9
+    assert peptide_to_glycowork('pQQHLFGSNVTDcSGNFcLFR').startswith('Q[Gln->pyro-Glu]QQ')
+    assert peptide_to_glycowork('aGLVPVLAENYNK') == ('C[Pyro-carbamidomethyl]' if 'Pyro-carbamidomethyl' in PEPTIDE_MODIFICATIONS else 'C[+39.994915]') + 'GLVPVLAENYNK'
+    seq = 'aGLVPVLAENYNK'
+    b3 = sum(AA_masses[r] for r in seq[:3]) + PROTON_MASS
+    y2 = sum(AA_masses[r] for r in seq[-2:]) + WATER_MASS + PROTON_MASS
+    out = CandyCrumbs('aGLVPVLAEN*N1*YNK', [b3, y2, b3 + calculate_adduct_mass('NH3')], None, charge = 2, mass_threshold_ppm = 10, fragmentation_method = 'HCD')
+    assert out[b3]['Domon-Costello nomenclatures'][0][0] == ['b_3'] and out[y2]['Domon-Costello nomenclatures'][0][0] == ['y_2']
+    assert not out[b3 + calculate_adduct_mass('NH3')]
+
+
 def test_monosaccharide_names_stay_glycans():
     # The residue tokens spell some monosaccharides (Fuc: Phe, a dimethyl Lys, a carbamidomethyl Cys), which stay glycans; peptides of those tokens stay peptides
     for name in ['Fuc', 'Ko', 'Suc', 'FucNAc', 'Man']:

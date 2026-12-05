@@ -95,6 +95,61 @@ def test_gui_glycan_database(app, tmp_path, monkeypatch):
     assert 'notaglycan' in warned[0] and panel.values()['glycan_database'] is None and panel.database.currentData() is None
 
 
+def test_gui_add_glycans(app, tmp_path, monkeypatch):
+    """Add glycans… quantifies a transition list into the results shown (fill_transitions, in a thread): rescaled abundances and new rows with their
+    curation columns, curation done meanwhile kept, the feature table's new cells and features, and what each run gave"""
+    import numpy as np
+    from PySide6.QtCore import QEventLoop
+    import candycrunch.prediction
+    from candycrunch import gui
+    files = [str(tmp_path / f'{r}.mzML') for r in ('a', 'b')]
+    for f in files:
+        open(f, 'w').close()
+    tables = {r: (pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc'], 'predictions': [[('Gal(b1-3)GalNAc', 0.9)]], 'composition': [{'Hex': 1, 'HexNAc': 1}], 'num_spectra': [3],
+                                'charge': [-1], 'RT': [11.0], 'rel_abundance': [100.0], 'evidence': ['strong'], 'notes': [''], 'ppm_error': [10.0], 'GlyTouCan_ID': ['']},
+                               index = pd.Index([384.15], name = 'm/z')), [{204.09: 50.0}]) for r in ('a', 'b')}
+    features = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc'], 'm/z': [384.15], 'RT': [11.0], 'charge': [-1], 'composition': [{'Hex': 1, 'HexNAc': 1}], 'GlyTouCan_ID': [''],
+                             'n_files_ms2': [2], 'a': [100.0], 'b': [100.0], 'evidence_a': ['ms2'], 'evidence_b': ['ms2']})
+    view = gui.ResultsView(gui.GlycanImages())
+    view.set_results({'files': files, 'settings': {**gui.DEFAULTS, 'glycan_class': 'O'}, 'tables': tables, 'features': features})
+    seen = []
+
+    def fill(tables, entries, filepaths, features = None, **settings):
+        # run a gains sialyl-T at a quarter of its signal, which fills a new feature
+        seen.append((entries, filepaths, settings['glycan_class']))
+        table, spectra = tables['a']
+        table = pd.concat([table.assign(rel_abundance = 80.0), pd.DataFrame({'m/z': [675.25], 'top1_pred': [np.nan], 'composition': [{'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1}],
+                                                                            'num_spectra': [0], 'charge': [-1], 'RT': [12.0], 'rel_abundance': [20.0],
+                                                                            'notes': [f'{candycrunch.prediction.TRANSITION_NOTE} (sialyl-T)']})], ignore_index = True)
+        features = pd.concat([features.assign(a = 80.0), pd.DataFrame({'m/z': [675.25], 'RT': [12.0], 'charge': [-1], 'composition': [{'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1}],
+                                                                       'n_files_ms2': [0], 'a': [20.0], 'evidence_a': ['ms1_only'], 'flag': ['']})], ignore_index = True)
+        return {'a': (table, spectra + [None]), 'b': tables['b']}, features, ['a: 1 quantified from the survey scans, 0 reported already.', 'b: 0 quantified']
+
+    path = tmp_path / 'known.csv'
+    path.write_text('Molecule Name,Explicit Retention Time\nH1N1A1,12.0\n')
+    monkeypatch.setattr(gui.QFileDialog, 'getOpenFileName', lambda *args, **kwargs: (str(path), ''))
+    monkeypatch.setattr(candycrunch.prediction, 'fill_transitions', fill)
+    shown = []
+    monkeypatch.setattr(gui.QMessageBox, 'information', lambda parent, title, text: shown.append(text))
+    monkeypatch.setattr(gui.QMessageBox, 'critical', lambda parent, title, text: shown.append(text))
+    view.fill_glycans()
+    assert not view.add_glycans.isEnabled()
+    # (curation while the runs are read)
+    view.payload['tables']['a'][0].loc[0, 'curation'] = 'checked'
+    while not shown:
+        app.processEvents(QEventLoop.AllEvents, 50)
+    table, spectra = view.payload['tables']['a']
+    assert seen[0][0][0]['glycan'] == {'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1} and seen[0][1:] == (files, 'O') and view.add_glycans.isEnabled() and view.dirty
+    assert list(table['rel_abundance']) == [80.0, 20.0] and list(table['curation']) == ['checked', ''] and list(table['excluded']) == [False, False] and spectra == [{204.09: 50.0}, None]
+    feats = view.payload['features']
+    assert list(feats['a']) == [80.0, 20.0] and list(feats['curation']) == ['', ''] and feats['evidence_a'].iloc[1] == 'ms1_only' and shown[0].startswith('a: 1 quantified')
+    # a list that cannot be read is named, and nothing runs
+    warned = []
+    monkeypatch.setattr(gui.QMessageBox, 'warning', lambda parent, title, text: warned.append(text))
+    path.write_text('Molecule Name,Explicit Retention Time\nnotaglycan,5.0\n')
+    view.fill_glycans()
+    assert 'notaglycan' in warned[0] and len(seen) == 1
+
 def test_gui_sorts_by_mass_and_compare_names(app):
     from candycrunch import gui
     from PySide6.QtCore import Qt
@@ -1252,7 +1307,7 @@ def test_gui_report(app, tmp_path, monkeypatch):
     view = gui.ResultsView(gui.GlycanImages())
     view.set_results({'files': [str(tmp_path / f'{r}.mzML') for r in runs], 'settings': {**gui.DEFAULTS, 'glycan_class': 'O'}, 'tables': tables, 'features': features})
     # one entry per thing saved, its format chosen in the save dialog
-    assert [a.text() for a in view.export_menu.actions() if a.text()] == ['Save this table…', 'Save all tables…', 'Save batch report…', 'Save fragment table…']
+    assert [a.text() for a in view.export_menu.actions() if a.text()] == ['Save this table…', 'Save all tables…', 'Save batch report…', 'Save MIRAGE report…', 'Save fragment table…']
     # a standard that is no composition, then one whose runs' files are gone, then none
     typed, warned, done = ['H5N3A2,two', 'H5N3A2', ''], [], []
 
@@ -1279,11 +1334,19 @@ def test_gui_report(app, tmp_path, monkeypatch):
         assert not typed and 'expected a composition' in warned[0] and 'not where they were' in warned[1] and QSettings().value('report_title') == 'Test report'
         while not done:
             app.processEvents(QEventLoop.AllEvents, 50)
+        # Export > Save MIRAGE report… writes mirage_report of the batch in a thread too
+        monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *a, **k: (str(tmp_path / 'mirage.xlsx'), ''))
+        view.export_mirage()
+        while len(done) < 2:
+            app.processEvents(QEventLoop.AllEvents, 50)
     finally:
         app.setOrganizationName(names[0])
         app.setApplicationName(names[1])
         QSettings.setDefaultFormat(QSettings.NativeFormat)
-    assert done == [(str(tmp_path / 'report.xlsx'), '')]
+    assert done == [(str(tmp_path / 'report.xlsx'), ''), (str(tmp_path / 'mirage.xlsx'), '')]
+    mirage = pd.read_excel(tmp_path / 'mirage.xlsx', sheet_name = None)
+    assert list(mirage) == ['About', 'GlycoPOST', 'Annotation', 'Quantification'] and len(mirage['Annotation']) == sum(len(t) for t, _ in tables.values())
+    assert (mirage['Annotation']['m/z'] > 300).all() and len(mirage['Quantification']) == len(features)
     wb = openpyxl.load_workbook(tmp_path / 'report.xlsx')
     about = ' '.join(str(c.value) for c in wb['About']['A'])
     assert 'Spectra' in wb.sheetnames and about.startswith('Test report')

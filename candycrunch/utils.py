@@ -1376,3 +1376,114 @@ def read_glycan_database(source):
         raise ValueError(f"The glycan database{' ' + os.path.basename(path) if path else ''} holds no glycans.")
     _GLYCAN_DATABASES[key] = glycans
     return glycans
+
+
+# Column names of a transition list, as people and Skyline's small-molecule transition lists write them, with case, spaces, and punctuation dropped
+TRANSITION_COLUMNS = {'name': ('name', 'precursorname', 'moleculename', 'molecule', 'glycanname', 'id', 'label'),
+                      'glycan': ('glycan', 'structure', 'composition', 'iupac', 'glytoucanid', 'glytoucan'),
+                      'mz': ('mz', 'precursormz', 'mzvalue', 'targetmz'),
+                      'charge': ('charge', 'z', 'precursorcharge'),
+                      'adduct': ('adduct', 'precursoradduct', 'ion'),
+                      'rt': ('rt', 'retentiontime', 'explicitretentiontime', 'rtmin', 'retentiontimemin', 'apexrt', 'time'),
+                      'rt_window': ('rtwindow', 'explicitretentiontimewindow', 'window', 'rtwindowmin', 'retentiontimewindow'),
+                      'rt_tolerance': ('rttolerance', 'rtdeviation', 'retentiontimetolerance')}
+
+
+def read_transition_list(source):
+    """a transition list of the user's: glycans known to be in the runs, each at a retention time, which wrap_inference and wrap_inference_batch quantify from
+    the survey scans wherever a run does not report them (transitions). Every entry needs a retention time and a glycan or an m/z: a glycan alone is searched
+    at its ions (each charge state its mass allows, protonated or with the run's charge carrier), an m/z at that ion with its charge (given, or told by the
+    glycan or an adduct); a glycan with an m/z is quantified at that m/z as that glycan\n
+   | Arguments:
+   | :-
+   | source (string or list): path of a .csv, .tsv, or .xlsx file with a header row, or a list of dicts with the same keys. Columns are found by name (case,
+   |                          spaces, and punctuation do not count; Skyline's small-molecule transition lists read as they are): name (Precursor Name,
+   |                          Molecule Name), glycan (a structure in any notation glycowork's canonicalize_iupac reads, or a composition such as H5N4F1 or
+   |                          Hex5HexNAc4dHex1; also Composition, Structure), m/z (Precursor m/z), charge (Precursor Charge, unsigned or signed), adduct
+   |                          (Precursor Adduct, e.g., [M-2H]), RT (Explicit Retention Time, in minutes), RT window (Explicit Retention Time Window, its full
+   |                          width in minutes; or RT tolerance, half of it; default 1 min). An entry with neither a glycan nor an m/z takes its name as its
+   |                          glycan, an entry without a name its glycan as its name\n
+   | Returns:
+   | :-
+   | Returns the entries as dicts of name, glycan (IUPAC-condensed string, composition dictionary, or None), mz (or None), charge (unsigned int or None), rt,
+   | and rt_window (full width); a ValueError names every entry that cannot be read
+   """
+    from glycowork.motif.processing import canonicalize_composition, canonicalize_iupac, is_composition
+    from glycowork.motif.tokenization import composition_to_mass, glycan_to_composition
+    import ast
+    import pandas as pd
+    if isinstance(source, (str, os.PathLike)):
+        path = os.fspath(source)
+        if not os.path.isfile(path):
+            raise ValueError(f'The transition list {path} does not exist.')
+        if path.lower().endswith(('.xlsx', '.xls')):
+            table = pd.read_excel(path, dtype = str)
+        else:
+            # Skyline writes comma- or tab-separated text whatever the file is called
+            with open(path, encoding = 'utf-8-sig') as file:
+                head = file.readline()
+            table = pd.read_csv(path, dtype = str, sep = '\t' if path.lower().endswith('.tsv') or head.count('\t') > head.count(',') else ',', encoding = 'utf-8-sig')
+        name = os.path.basename(path)
+    else:
+        table, name = pd.DataFrame(list(source), dtype = object), None
+    # each field's columns in the order of its names (a list of dicts may name a field in several ways)
+    keys = [(re.sub(r'[^a-z0-9]', '', str(c).lower()), c) for c in table.columns]
+    columns = {field: [c for a in aliases for k, c in keys if k == a] for field, aliases in TRANSITION_COLUMNS.items()}
+    if not columns['rt'] or not (columns['glycan'] or columns['mz'] or columns['name']):
+        raise ValueError(f"The transition list{' ' + name if name else ''} needs a column of retention times (e.g., RT or Explicit Retention Time) and one of "
+                         f"glycans (glycan, composition, or structure) or of m/z (m/z or Precursor m/z); its columns are: {', '.join(map(str, table.columns))}.")
+
+    def value(row, field):
+        # the field's first value in the row
+        return next((x for x in (row[c] for c in columns[field]) if not (x is None or (isinstance(x, float) and np.isnan(x)) or (isinstance(x, str) and not x.strip()))), None)
+
+    def glycan_of(text):
+        # a structure as IUPAC-condensed, a composition as a dictionary; None if it is neither
+        try:
+            if isinstance(text, dict) or text.startswith('{') and ':' in text:
+                glycan = canonicalize_composition({str(k): int(v) for k, v in (text if isinstance(text, dict) else ast.literal_eval(text)).items() if int(v)})
+                composition_to_mass(glycan)
+            elif is_composition(text):
+                glycan = canonicalize_composition(text)
+                composition_to_mass(glycan)
+            else:
+                glycan = canonicalize_iupac(text)
+                composition_to_mass(glycan_to_composition(glycan))
+            return glycan or None
+        except Exception:
+            return None
+
+    entries, unreadable = [], []
+    for n, (_, row) in enumerate(table.iterrows()):
+        given, label = value(row, 'glycan'), value(row, 'name')
+        glycan = glycan_of(given if isinstance(given, dict) else str(given).strip()) if given is not None else None
+        try:
+            mz = float(value(row, 'mz')) if value(row, 'mz') is not None else None
+            rt = float(value(row, 'rt'))
+            charge = abs(int(float(value(row, 'charge')))) if value(row, 'charge') is not None else None
+            window = float(value(row, 'rt_window')) if value(row, 'rt_window') is not None else 2 * float(value(row, 'rt_tolerance')) if value(row, 'rt_tolerance') is not None else 1.0
+        except (TypeError, ValueError):
+            unreadable.append(str(label or given or f'row {n + 1}'))
+            continue
+        # Without an m/z, a name is read as the glycan (Skyline names molecules by their compositions, as H5N4F1); with one it stays a name, as names such as
+        # A2G2S2 read as compositions of other monosaccharides
+        if given is None and label is not None and mz is None:
+            glycan = glycan_of(str(label).strip())
+        adduct = value(row, 'adduct')
+        if charge is None and adduct is not None:
+            # [M-2H]2-, [M+H+Na]2+, or Skyline's [M-2H]: the charge written after it, else its charge carriers counted
+            ion = re.fullmatch(r'\s*\[M([^\]]*)\](\d*)([+-]?)\s*', str(adduct))
+            if ion:
+                carriers = re.findall(r'[+-](\d*)(?:H|Na|K|Li|NH4|Cl|HCOO|CH3COO|HCO3|Formate|Acetate)(?![a-z])', ion.group(1))
+                charge = int(ion.group(2)) if ion.group(2) else sum(int(k or 1) for k in carriers) or None
+        if (given is not None and glycan is None) or (glycan is None and (mz is None or charge is None)) or charge == 0 or window <= 0 or not np.isfinite(rt):
+            unreadable.append(str(label or given or f'row {n + 1}'))
+            continue
+        entries.append({'name': str(label) if label is not None else format_composition(glycan) if isinstance(glycan, dict) else glycan or f'm/z {mz:.4f}',
+                        'glycan': glycan, 'mz': mz, 'charge': charge, 'rt': rt, 'rt_window': window})
+    if unreadable:
+        raise ValueError(f"The transition list{' ' + name if name else ''} has entries without a retention time, without a glycan (structure or composition) or an "
+                         f"m/z with its charge, or whose glycan cannot be read: " + ', '.join(unreadable[:5]) + (', ...' if len(unreadable) > 5 else ''))
+    if not entries:
+        raise ValueError(f"The transition list{' ' + name if name else ''} holds no entries.")
+    return entries

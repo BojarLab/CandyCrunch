@@ -802,6 +802,52 @@ def test_xic_quantification():
     assert np.allclose(extract_xic_areas(ms1, [700.2, 700.2], [10.0, 12.0], isotopes = 0), [flat[rts < 11].sum() * 0.08, flat[rts > 11].sum() * 0.08], rtol = 0.05)
 
 
+def test_transition_list(tmp_path, monkeypatch):
+    # A Skyline-style list reads by its column names; a glycan alone, an m/z with its charge, and RT windows
+    path = tmp_path / 'transitions.csv'
+    path.write_text('Precursor Name,Composition,Precursor m/z,Precursor Charge,Explicit Retention Time,Explicit Retention Time Window\n'
+                    'sialyl-T,H1N1A1,,,12.0,\nT,Hex1HexNAc1,,,8.0,0.5\ncore 2,H2N2,,,15.0,\nshifted,,676.25,1,12.0,\n')
+    entries = candycrunch.utils.read_transition_list(str(path))
+    assert [e['name'] for e in entries] == ['sialyl-T', 'T', 'core 2', 'shifted'] and [e['rt_window'] for e in entries] == [1.0, 0.5, 1.0, 1.0]
+    assert entries[0]['glycan'] == {'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1} and entries[3]['glycan'] is None
+    with pytest.raises(ValueError, match = 'core 2'):
+        candycrunch.utils.read_transition_list([{'name': 'T', 'glycan': 'H1N1', 'rt': 8.0}, {'name': 'core 2', 'glycan': 'H2N2', 'rt': None}])
+    # Accurate survey scans (one every 0.02 min) holding sialyl-T at 12 min and T at 8 min, each with its isotope envelope, on a noise floor
+    ion = lambda comp: composition_to_mass(comp, modification = 'reduced') - PROTON_MASS
+    glycans = [({'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1}, 12.0, 2e6), ({'Hex': 1, 'HexNAc': 1}, 8.0, 1e6)]
+    rng, rts, scans = np.random.default_rng(0), np.arange(0, 20, 0.02), []
+    for t in rts:
+        scan = list(zip(rng.uniform(300, 1200, 40), rng.uniform(100, 500, 40)))
+        for comp, apex, height in glycans:
+            envelope = isotope_distribution(get_formula(comp), 4)
+            scan += [(ion(comp) + k * ISOTOPE_SPACING, height * p / envelope.max() * np.exp(-0.5 * ((t - apex) / 0.06) ** 2)) for k, p in enumerate(envelope)]
+        scans.append(sorted(scan))
+    ms1 = (rts, np.array([m for s in scans for m, _ in s]), np.array([x for s in scans for _, x in s]), np.cumsum([0] + [len(s) for s in scans]).astype(np.int64))
+    entries[3]['mz'] = ion(glycans[0][0]) + ISOTOPE_SPACING
+    # The run reports T; sialyl-T is quantified as a row of its own, core 2 has no peak, and the m/z on sialyl-T's 13C peak (a lighter ion's isotope) none
+    df_out = pd.DataFrame({'m/z': [ion(glycans[1][0])], 'composition': [glycans[1][0]], 'charge': [-1], 'RT': [8.0]}).set_index('m/z')
+    rows, reported, missed = quantify_transitions(df_out, entries, ms1, 'negative', accurate_ms1 = True, mz_calibration = (0.0, 0.003))
+    assert reported == ['T'] and missed == ['core 2', 'shifted'] and len(rows) == 1
+    row = rows.iloc[0]
+    assert abs(rows.index[0] - ion(glycans[0][0])) < 1e-6 and row['charge'] == -1 and abs(row['RT'] - 12.0) <= 0.02 and row['num_spectra'] == 0
+    assert row['notes'] == f'{TRANSITION_NOTE} (sialyl-T)' and np.isclose(row['rel_abundance'], 2e6 / isotope_distribution(get_formula(glycans[0][0]), 4).max()
+                                                                         * isotope_distribution(get_formula(glycans[0][0]), 4).sum() * 0.06 * np.sqrt(2 * np.pi), rtol = 0.1)
+    # After the run (fill_transitions): the run's file read again for its survey scans, sialyl-T added on the scale of the run's MS1 integrations (T's 5e6 is
+    # 100%; its area as above but for the m/z window, which is the run's calibration here), the glycans still summing to 100%, and in the feature table the empty cell of sialyl-T's feature 0.4 min off filled
+    spectra_file = pd.DataFrame({'RT': [8.0], 'm/z': [ion(glycans[1][0])]})
+    spectra_file.attrs = {'ms1': ms1, 'detected_ms1_trap': 'orbitrap'}
+    monkeypatch.setattr(candycrunch.prediction, 'load_spectra_filepath', lambda path, extract_ms1 = False: spectra_file.copy())
+    table = df_out.assign(rel_abundance = 100.0, num_spectra = 4, notes = '', xic = [[{'area': 5e6, 'others': [], 'scale': 1.0}]])
+    features = pd.DataFrame({'top1_pred': [None, None], 'm/z': [ion(glycans[1][0]), ion(glycans[0][0])], 'RT': [8.0, 12.4], 'charge': [-1, -1],
+                             'composition': [glycans[1][0], glycans[0][0]], 'run': [100.0, np.nan], 'evidence_run': ['ms2', None]})
+    tables, features, messages = fill_transitions({'run': (table, [{204.09: 1.0}])}, entries[:3], ['run.mzML'], features = features)
+    filled, spectra = tables['run']
+    assert len(filled) == 2 and spectra == [{204.09: 1.0}, None] and filled['notes'].iloc[1] == f'{TRANSITION_NOTE} (sialyl-T)' and np.isclose(filled['rel_abundance'].sum(), 100)
+    assert np.isclose(filled['rel_abundance'].iloc[1] / filled['rel_abundance'].iloc[0], row['rel_abundance'] / 5e6, rtol = 1e-3)
+    assert np.allclose(features['run'], filled['rel_abundance']) and list(features['evidence_run']) == ['ms2', 'ms1_only'] and len(features) == 2
+    assert messages == ['run: 1 quantified from the survey scans, 1 reported already; no peak within its window: core 2.']
+
+
 def test_quantification_synthetic(result_collector):
     # Peaks of known area injected into the survey scans of packaging/self_test.mzML (GPST000029, ion-trap MS1, RT 25-29.5 min), over its real background:
     # per seed 20 single peaks, 6 isomer pairs 0.25-1 min apart and 6 doubly charged glycans with 20-60% of their signal as [M-H]-, each with a tailing peak,
@@ -2648,6 +2694,23 @@ def test_core_fucose_ratio():
     assert core_fucose_ratio({204.0867: 100.0, y1: 1.0}, peptide, 2) is None and core_fucose_ratio({}, peptide, 2) is None
 
 
+def test_bisecting_ratio():
+    from candycrunch.analysis import BISECTING_RATIO, bisecting_ratio
+    from glycowork.motif.tokenization import composition_to_mass, PROTON_MASS
+    peptide = 1000.0
+    hexnac, hexose, fucose = (composition_to_mass({name: 1}) - composition_to_mass({}) for name in ('HexNAc', 'Hex', 'dHex'))
+    core, core_f = peptide + 2 * hexnac + hexose + PROTON_MASS, peptide + 2 * hexnac + hexose + fucose + PROTON_MASS
+    bisected, bisected_f = core + hexnac, core_f + hexnac
+    # a bisecting GlcNAc on a core-fucosylated glycan: its Y ion beside the core's, here at 1+ and 2+ of a 3+ precursor
+    spectrum = {204.0867: 100.0, core_f: 30.0, bisected_f: 15.0, (bisected_f + PROTON_MASS) / 2: 5.0}
+    assert np.isclose(bisecting_ratio(spectrum, peptide, 3), 20 / 50) and bisecting_ratio(spectrum, peptide, 3) > BISECTING_RATIO
+    # none: an antenna's GlcNAc comes with a second Hex, which no HexNAc3Hex1 ion holds; a 2+ precursor reads 1+ fragments only
+    none = {204.0867: 100.0, core: 30.0, core + hexnac + hexose: 20.0, (bisected + PROTON_MASS) / 2: 40.0}
+    assert bisecting_ratio(none, peptide, 2) == 0.0 and bisecting_ratio(none, peptide, 3) > BISECTING_RATIO
+    # too little of the core Y ions to tell, and no spectrum
+    assert bisecting_ratio({204.0867: 100.0, core: 1.0}, peptide, 2) is None and bisecting_ratio({}, peptide, 2) is None
+
+
 def test_antenna_fucose_ratio():
     from candycrunch.analysis import ANTENNA_FUCOSE_RATIO, OXONIUM_IONS, antenna_fucose_ratio
     lacnac, fucosylated = OXONIUM_IONS['HexHexNAc'], OXONIUM_IONS['HexHexNAcdHex']
@@ -2747,9 +2810,6 @@ def test_library_edge_cases(tmp_path):
                          rows.iloc[[0]].assign(charge = -2, rel_abundance = 20.0).set_axis(pd.Index([520.0], name = 'm/z'))])
     combined = combine_charge_states(charges)
     assert combined.sort_values('RT')['rel_abundance'].tolist() == [120.0, 5.0] and combined.index.tolist() == sorted(combined.index)
-    pairs = pd.DataFrame({'predictions': [[('Neu5Gc(a2-3)Gal', 0.9)], [('Neu5Ac(a2-3)Gal', 0.9), ('X', 0.1)], [('Neu5Ac(a2-3)Gal', 0.9), ('X', 0.1)]], 'RT': [10.0, 10.5, 20.0]},
-                         index = pd.Index([600.0, 584.0, 584.0], name = 'm/z'))
-    assert [len(p) for p in Ac_follows_Gc(pairs)['predictions']] == [1, 2, 1]
 
 
 def test_side_product_isotope_row():

@@ -504,3 +504,290 @@ def write_report(report, filepath, drawings = True, spectra = True):
             ws.column_dimensions[column].width = width / 7
     wb.save(filepath)
     add_svg_twins(filepath, svgs)
+
+
+# CandyCrunch's settings in the terms of GlycoPOST's MIRAGE 2025 submission form (project type Glycomics MS 2025), its dropdown entries where it has them
+MIRAGE_SAMPLES = {'N': 'N-linked oligosaccharides', 'O': 'O-linked oligosaccharides', 'free': 'Oligosaccharides', 'lipid': 'Glycolipids'}
+MIRAGE_ENDS = {'reduced': 'Reduction to alditols', 'reduced_D': 'Reduction to alditols with borodeuteride', '2AA': '2-AA label', '2AB': '2-AB label',
+               'procainamide': 'Procainamide label', 'PA': '2-PA label (pyridylamination)', 'APTS': 'APTS label', 'aminoxyTMT': 'aminoxyTMT label',
+               'GirardP': "Girard's reagent P label", 'benzyl': 'Benzyl glycosides', 'glycolate': 'Oxidative release (glycolic acid of Ser)',
+               'lactate': 'Oxidative release (lactic acid of Thr)', 'custom': 'Free reducing end'}
+MIRAGE_PREPS = {'permethylated': 'Permethylation', 'deuteropermethylated': 'Permethylation (deuterated)', 'peracetylated': 'Peracetylation'}
+MIRAGE_LC = {'PGC': 'Porous graphitized carbon (PGC)', 'C18': 'Reversed phase (C18)', 'infusion': 'Direct infusion (no LC)'}
+SIALIC_NAMES = {'EE': 'ethyl esterification', 'EEA': 'ethyl esterification and amidation', 'ME': 'methyl esterification', 'DMA': 'dimethylamidation',
+                'SALSA': 'linkage-specific alkylamidation (SALSA)', 'GQ': 'glycoqueuing (aniline)', 'GQ-d5': 'glycoqueuing (d5-aniline on a2-6, d0 on a2-3)'}
+MIRAGE_TAXA = ['Arabidopsis thaliana (Mouse-ear cress)', 'Caenorhabditis elegans', 'Drosophila melanogaster (Fruit fly)', 'Escherichia coli', 'Homo sapiens (Human)',
+               'Mus musculus (Mouse)', 'Rattus rattus (Black rat)', "Saccharomyces cerevisiae (Baker's yeast)", 'Schizosaccharomyces pombe (Fission yeast)']
+
+
+def mirage_report(runs, filepath = None, features = None, settings = None, files = None, title = 'Glycomics results'):
+    """CandyCrunch's results as MIRAGE 2025 asks glycomics MS data to be reported (Lisacek et al. 2025, Mol Cell Proteomics), for GlycoPOST (project type
+    Glycomics MS 2025) and other MIRAGE repositories: the values of GlycoPOST's MIRAGE presets that the settings and the runs give (peak list
+    generation, glycomic search, glycomic annotation, quantification, and what they tell of the samples and the chromatography), every glycan peak with its
+    retention time, precursor m/z and charge, theoretical m/z and mass error, MS level, structure or composition with its structure features, evidence, and
+    abundance (glycomic annotation), and for several runs each glycan's abundances across them with their variance and outliers (quantification)\n
+   | Arguments:
+   | :-
+   | runs (dict): result tables of wrap_inference by run (a table, or a tuple of table and spectra; m/z as index or column); rows excluded in curation (column
+   |              excluded) are left out
+   | filepath (string): .xlsx file to write the report to; default:None (only the tables are returned)
+   | features (dataframe): the feature table of wrap_inference_batch, for the quantification across runs; default:None
+   | settings (dict): the keyword arguments the runs were made with (wrap_inference's or wrap_inference_batch's); default:None (wrap_inference's defaults)
+   | files (list): the runs' spectra files, whose formats the report names; default:None
+   | title (string): title of the report; default:'Glycomics results'\n
+   | Returns:
+   | :-
+   | Returns a dict of dataframes: 'glycopost' (preset, section, field, value), 'annotation' (one row per glycan peak), and 'quantification' (one row per
+   | feature; empty without features)
+   """
+    import contextvars
+    import inspect
+    import os
+    from glycowork.motif.processing import get_class
+    from glycowork.motif.tokenization import composition_to_mass
+    from candycrunch import __version__
+    from candycrunch.prediction import wrap_inference, wrap_inference_batch, mass_check, RUN_ADDUCTS, MZ_REF, TRANSITION_NOTE, glycans as vocabulary
+    from candycrunch.utils import format_composition
+    defaults = {k: p.default for f in (wrap_inference, wrap_inference_batch) for k, p in inspect.signature(f).parameters.items() if p.default is not inspect.Parameter.empty}
+    s = defaults | {k: v for k, v in (settings or {}).items() if v is not None}
+    runs = {r: (t[0] if isinstance(t, tuple) else t) for r, t in runs.items()}
+    # (the app keeps each run's m/z as a column)
+    runs = {r: t.set_index('m/z') if 'm/z' in t.columns else t for r, t in runs.items()}
+    runs = {r: t[~t['excluded'].astype(bool)] if 'excluded' in t.columns else t for r, t in runs.items()}
+    # (glycans of a transition list, quantified in the run or added to its results afterward)
+    listed = any(t['notes'].fillna('').astype(str).str.startswith(TRANSITION_NOTE).any() for t in runs.values() if 'notes' in t.columns)
+    classes = [s['glycan_class']] if isinstance(s['glycan_class'], str) else list(s['glycan_class'])
+    ends = list(s['modification']) if isinstance(s['modification'], (list, tuple)) else [s['modification']]
+    prep, tolerance, sialic = s['sample_prep'], s['ppm_thresh'] * MZ_REF / 1e6, s['sialic_derivatization']
+    # What the runs tell: ion modes by their charges, activation, MS1-only and MS3 evidence, curation, fragment tolerances, precursor calibrations
+    modes = sorted({'Negative' if z < 0 else 'Positive' for t in runs.values() for z in t['charge'].dropna()}) or ['Positive' if s['max_charge'] > 0 else 'Negative']
+    activations = sorted({str(t.attrs['activation']) for t in runs.values() if t.attrs.get('activation')})
+    ms1_only = any((t['num_spectra'].fillna(0) == 0).any() for t in runs.values() if 'num_spectra' in t.columns)
+    ms3 = any(t['ms3'].apply(lambda x: isinstance(x, list) and len(x) > 0).any() for t in runs.values() if 'ms3' in t.columns)
+    curated = sum(int(t['curation'].fillna('').astype(bool).sum()) for t in runs.values() if 'curation' in t.columns)
+    calibrations = [t.attrs['precursor_calibration'] for t in runs.values() if t.attrs.get('precursor_calibration')]
+    fragment_tolerances = sorted({f'{ppm:g} ppm' if ppm else f'{da:.2f} Da' for da, ppm in (t.attrs['fragment_tolerance'] for t in runs.values() if t.attrs.get('fragment_tolerance'))
+                                  if da or ppm})
+    formats = sorted({os.path.basename(f.rstrip('/\\')).split('.', 1)[-1].lower() for f in files or [] if '.' in os.path.basename(f.rstrip('/\\'))})
+    taxon = str(s['taxonomy_filter']).replace('_', ' ')
+    adducts = {'Negative': '[M-nH]n-, and formate, acetate, and HCO3- adducts', 'Positive': '[M+nH]n+, and Na+, K+, and NH4+ adducts'}
+    user_adducts = [s['adducts']] if isinstance(s['adducts'], str) else list(s['adducts'] or [])
+    multiple = len(runs) > 1
+    rows = [
+        ('Sample preparation', 'Defined sample', 'Sample name', '; '.join(MIRAGE_SAMPLES[c] for c in classes if c in MIRAGE_SAMPLES)),
+        ('Sample preparation', 'Sample Processing – Modification', 'Type of modification', '; '.join(
+            [MIRAGE_ENDS.get(e, str(e)) for e in ends if e] + ([MIRAGE_PREPS[prep]] if prep in MIRAGE_PREPS else []) + (
+                [f'Sialic acid {SIALIC_NAMES.get(sialic, str(sialic))}'] if sialic else []))),
+        ('Liquid chromatography', 'Column details & characteristics', 'Separation Mode', MIRAGE_LC.get(s['lc'], '')),
+        ('Peak list generation', 'MS raw data processing software', 'Software name', 'CandyCrunch'),
+        ('Peak list generation', 'MS raw data processing software', 'Software version', __version__),
+        ('Peak list generation', 'MS raw data processing strategy', 'Strategy', '; '.join(
+            ['Peak picking', 'De-isotoping', 'Precursor recalculation', 'm/z calibration', 'Charge state calculation', 'Adduct deconvolution', 'Data filtering'] +
+            (['Retention time alignment'] if multiple else []))),
+        ('Peak list generation', 'MS raw data processing strategy', 'Parameters',
+         f"MS2 spectra of one precursor m/z (within {s['ppm_thresh']:g} ppm) and chromatographic peak (within {s['rt_diff']:g} min) pooled into one peak; "
+         "precursor m/z refined on the survey scans (monoisotopic peak, charge from the isotope spacing); the ions of one glycan at other charge states and "
+         "with adducts combined" + ("; runs aligned by their retention time drift" if multiple else '') + (
+             f", a glycan's peaks across runs within {s['intra_cat_thresh']:g} min" if multiple and s.get('intra_cat_thresh') is not None else '')),
+        ('Peak list generation', 'Processed data file', 'Format', ', '.join(formats)),
+        ('Glycomic search', 'Identification software', 'Software name', 'CandyCrunch'),
+        ('Glycomic search', 'Identification software', 'Software version', __version__),
+        ('Glycomic search', 'Identification software', 'Identification strategy',
+         f"Structures predicted from each peak's MS2 spectra by CandyCrunch's deep learning model ({len(vocabulary):,} glycan structures) among the compositions "
+         "that fit the precursor, checked by the annotation of their fragments (CandyCrumbs, Domon-Costello nomenclature) and by the biosynthetic context of "
+         "the run's other glycans" + (f"; spectra the model does not name searched against glycowork's glycan database ({s['taxonomy_level']} {taxon})"
+                                       if s['experimental'] else '') + (
+             f"; the user's glycan database {'in place of' if s['database_mode'] == 'only' else 'beside'} glycowork's" if s['glycan_database'] is not None else '')),
+        ('Glycomic search', 'Scoring algorithm', 'Scoring method/Score name',
+         'Calibrated confidence (probability that the reported structure is right); model probability of each candidate structure; annotation score (fragments explained)'),
+        ('Glycomic search', 'Scoring algorithm', 'Software name', 'CandyCrunch'),
+        ('Glycomic search', 'Scoring algorithm', 'Software version', __version__),
+        ('Glycomic search', 'Glycomic Search', 'Taxonomy', next((t for t in MIRAGE_TAXA if t.lower().startswith(taxon.lower())), '') if s['taxonomy_level'] == 'Species' else ''),
+        ('Glycomic search', 'Glycomic Search', 'Glycan modifications', '; '.join(
+            (['Reduction'] if any(e in ('reduced', 'reduced_D') for e in ends) else []) + (['Permethylation'] if prep in ('permethylated', 'deuteropermethylated') else []) +
+            (['Acetylation'] if prep == 'peracetylated' else []))),
+        ('Glycomic search', 'Glycomic Search', 'Allowed adducts', '; '.join(adducts[m] for m in modes) + (f"; {', '.join(user_adducts)}" if user_adducts else '') +
+         f"; up to charge {abs(s['max_charge'])}"),
+        ('Glycomic search', 'Glycomic Search', 'Loss of small molecules', 'H2O'),
+        ('Glycomic search', 'Glycomic Search', 'Glycan fragmentation', 'A; B; C; X; Y; Z'),
+        ('Glycomic search', 'Precursor-ion and fragment-ion mass tolerance for tandem MS', 'Precursor-ion mass tolerance',
+         f"{s['ppm_thresh']:g} ppm of m/z {MZ_REF:g} ({tolerance:.2f} Da)" + (
+             f"; with Orbitrap or TOF survey scans each run's own calibrated window, {min(c[1] for c in calibrations):.1f}-{max(c[1] for c in calibrations):.1f} ppm"
+             if calibrations else '')),
+        ('Glycomic search', 'Precursor-ion and fragment-ion mass tolerance for tandem MS', 'Fragment-ion mass tolerance',
+         ', '.join(fragment_tolerances) or {'orbitrap': '0.02 Da', 'other': '0.05 Da'}.get(s['trap'], f'{tolerance:.2f} Da')),
+        ('Glycomic search', 'Glycomic Search', 'Thresholding and filtering',
+         f"Model probability of at least {s['pred_thresh']:g} among the isomers of a composition; annotation score above {s['crumbs_thresh']:g} (2 lower with "
+         f"Orbitrap or TOF survey scans); structures of another glycan class from a model probability of {s['extra_thresh']:g}; with survey scans, a peak of its "
+         "own in MS1 and, with Orbitrap or TOF survey scans, the isotope envelope of its composition" + (
+             f"; compositions with {', '.join(sorted(s['filter_out']))} ignored" if s['filter_out'] else '')),
+        ('Glycomic search', 'Glycomic Search', 'Any other relevant parameters', '; '.join(
+            (["biosynthetic intermediates of the run's glycans imputed"] if s['supplement'] else []) +
+            (['MS1-only peaks of glycans that other runs show by MS2 (gap filling)'] if multiple else []) +
+            (['glycans of a transition list quantified from the survey scans'] if listed else []))),
+        ('Glycomic annotation', 'Peak List & Identification Annotation', 'MS level', '; '.join((['MS1'] if ms1_only else []) + ['MS2'] + (['MS3'] if ms3 else []))),
+        ('Glycomic annotation', 'Peak List & Identification Annotation', 'Fragmentation type', '; '.join(activations) or ('CID' if s['trap'] in ('linear', 'amazon') else '')),
+        ('Glycomic annotation', 'Peak List & Identification Annotation', 'Ion mode', '; '.join(modes)),
+        ('Glycomic annotation', 'Validation', 'Manual curation and validation',
+         f"{curated} peak{'s' if curated != 1 else ''} curated in CandyCrunch (structure reassigned or entered, area edited), as the Curation column of the Annotation "
+         "sheet names" if curated else 'Every peak as CandyCrunch reports it, with its calibrated confidence'),
+        ('Glycomic annotation', 'Validation', 'Structural ambiguity',
+         "Structures in IUPAC-condensed notation; linkages the spectra do not resolve are written with their alternatives (b1-3/4) or ?, a residue at an open "
+         "position in braces {}, and a glycan without a structure by its composition; the Structure features column of the Annotation sheet names each peak's level"),
+        ('Quantification', 'Quantification method', 'Method', 'MS1 precursor intensity'),
+        ('Quantification', 'Quantification method', 'Customizations',
+         "Each glycan's MS1 isotope envelope integrated above baseline over its chromatographic peak, at every charge state and adduct ion of it, summed "
+         "(the precursor intensities of its MS2 spectra where there are no survey scans)"),
+        ('Quantification', 'Quantification software', 'Software name', 'CandyCrunch'),
+        ('Quantification', 'Quantification software', 'Software version', __version__),
+        ('Quantification', 'Reference points', 'Standards', 'No standard used'),
+        ('Quantification', 'Data normalization', 'Normalization method', 'TIC proportionate normalization'),
+        ('Quantification', 'Data normalization', 'Description', "Each glycan in % of its run's summed glycan signal (in-source fragments kept apart)")]
+    if features is not None:
+        rows.append(('Quantification', 'Quantification Processing', 'Evaluation method',
+                     'Per glycan across the runs that show it: mean, standard deviation, and coefficient of variation, and the runs whose log abundance lies more than '
+                     '3.5 robust standard deviations from the median (Quantification sheet)'))
+    glycopost = pd.DataFrame([r for r in rows if r[3]], columns = ['Preset', 'Section', 'Field', 'Value'])
+    # Every glycan peak: its ion as measured and as computed from its glycan (with the run's charge carriers), and its evidence
+    carriers = contextvars.copy_context()
+    carriers.run(RUN_ADDUCTS.set, tuple(user_adducts))
+
+    def theoretical(mz, z, structure, composition, end):
+        glycan = structure if structure else composition_to_mass(composition, sample_prep = prep) if isinstance(composition, dict) and composition else None
+        if glycan is None or not z:
+            return np.nan
+        ions = carriers.run(mass_check, mz, glycan, mode = 'negative' if z < 0 else 'positive', modification = end, sample_prep = prep, mass_tag = s.get('mass_tag'),
+                            double_thresh = 0, triple_thresh = 0, quadruple_thresh = 0, mass_tolerance = 1.0, permitted_charges = [abs(z)], sialic_derivatization = sialic)
+        return min(ions, key = lambda m: abs(m - mz)) if ions else np.nan
+
+    def level(structure):
+        if not structure:
+            return 'Composition'
+        if '{' in structure:
+            return 'Topology with residues at open positions'
+        return 'Topology, linkages partly defined' if '?' in structure or '/' in structure else 'Fully defined structure'
+
+    annotation = []
+    for r, t in runs.items():
+        for mz, row in t.iterrows():
+            structure, composition, z = row.get('top1_pred'), row.get('composition'), row.get('charge')
+            structure, z = structure if isinstance(structure, str) else '', int(z) if pd.notna(z) else 0
+            own = row.get('reducing_end')
+            end = own if isinstance(own, str) and own in ends else ends[0]
+            theory = theoretical(float(mz), z, structure, composition, None if end == 'custom' else end)
+            spectra = int(row['num_spectra']) if pd.notna(row.get('num_spectra')) else 0
+            support = row.get('supported_by')
+            # (the m/z of the row's (de)protonated ion, which CandyCrunch reports at the monoisotopic m/z where survey scans merge the isotopes of a multiply charged
+            # ion; its ppm_error is that of the precursor as measured)
+            annotation.append({'Run': r, 'RT (min)': row.get('RT'), 'm/z': float(mz), 'Charge': z or np.nan, 'Adduct': row['adduct'] if isinstance(row.get('adduct'), str) else '',
+                               'Theoretical m/z': theory, 'Mass error (ppm)': row.get('ppm_error', np.nan),
+                               'MS level': 'MS2' if spectra else 'MS1', 'Fragmentation type': (t.attrs.get('activation') or '') if spectra else '',
+                               'Ion mode': 'Negative' if z < 0 else 'Positive', 'MS2 spectra': spectra, 'Structure': structure,
+                               'Composition': format_composition(composition, 'names') if isinstance(composition, dict) else '',
+                               'Glycan class': CLASS_NAMES.get(get_class(structure), '') if structure else '',
+                               'GlyTouCan ID': row['GlyTouCan_ID'] if isinstance(row.get('GlyTouCan_ID'), str) else '', 'Structure features': level(structure),
+                               'Confidence': row.get('confidence', np.nan),
+                               'Diagnostic ions': re.sub(r'^\d+/\d+ residues supported(: |; |$)', '', support) if isinstance(support, str) else '',
+                               'Relative abundance (%)': row.get('rel_abundance', np.nan), 'Notes': row['notes'] if isinstance(row.get('notes'), str) else '',
+                               'Curation': row['curation'] if isinstance(row.get('curation'), str) else ''})
+    annotation = pd.DataFrame(annotation)
+    if len(annotation) and not annotation['Curation'].astype(bool).any():
+        annotation = annotation.drop(columns = 'Curation')
+    # Per feature of the batch its abundance in every run, and over the runs that show it its variance and outliers
+    quantification = pd.DataFrame()
+    if features is not None and len(features):
+        run_cols = [r for r in runs if r in features.columns]
+        shown = features[run_cols].astype(float).reset_index(drop = True)
+        shown = shown.where(shown > 0)
+        logs = np.log10(shown)
+        center, spread = logs.median(axis = 1), 1.4826 * logs.sub(logs.median(axis = 1), axis = 0).abs().median(axis = 1)
+        outliers = [', '.join(c for c in run_cols if n >= 5 and d > 0 and np.isfinite(x[c]) and abs(x[c] - m) > 3.5 * d)
+                    for (_, x), n, m, d in zip(logs.iterrows(), shown.count(axis = 1), center, spread)]
+        quantification = pd.concat([pd.DataFrame({
+            'Structure': features['top1_pred'].fillna('').values, 'Composition': [format_composition(c, 'names') if isinstance(c, dict) else '' for c in features['composition']],
+            'm/z': features['m/z'].values, 'Charge': features['charge'].values, 'RT (min)': features['RT'].values,
+            'Flag': features['flag'].fillna('').values if 'flag' in features.columns else '', 'Runs detected': shown.count(axis = 1).values,
+            'Mean (%)': shown.mean(axis = 1).values, 'SD (%)': shown.std(axis = 1).values, 'CV (%)': (shown.std(axis = 1) / shown.mean(axis = 1) * 100).values,
+            'Outlier runs': outliers}), shown], axis = 1)
+    report = {'glycopost': glycopost, 'annotation': annotation, 'quantification': quantification}
+    if filepath:
+        write_mirage(report, filepath, title = title, runs = len(runs), software = f'CandyCrunch {__version__}')
+    return report
+
+
+def write_mirage(report, filepath, title = 'Glycomics results', runs = 1, software = 'CandyCrunch'):
+    """writes the report of mirage_report as an .xlsx workbook: About, GlycoPOST (the values of its MIRAGE presets), Annotation, and Quantification\n
+   | Arguments:
+   | :-
+   | report (dict): what mirage_report returns
+   | filepath (string): .xlsx file to write
+   | title (string): title of the report; default:'Glycomics results'
+   | runs (int): number of runs; default:1
+   | software (string): the software and version that made the results; default:'CandyCrunch'
+   """
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    head, line = PatternFill('solid', fgColor = 'DCE6F0'), Border(bottom = Side(style = 'thin', color = '8EA9C8'))
+    formats = {'RT (min)': '0.00', 'Theoretical m/z': '0.0000', 'Mass error (ppm)': '0.0', 'Confidence': '0.00',
+               'Relative abundance (%)': '0.00', 'm/z': '0.0000', 'Mean (%)': '0.00', 'SD (%)': '0.00', 'CV (%)': '0.0'}
+    # Widths in characters: these columns as wide as their longest entry up to the width given, the rest as wide as their header
+    fitted = {'Value': 90, 'Field': 34, 'Section': 40, 'Preset': 22, 'Structure': 60, 'Composition': 30, 'Diagnostic ions': 50, 'Notes': 40, 'Run': 30,
+              'Structure features': 24, 'Glycan class': 24, 'Outlier runs': 40, 'Curation': 30, 'Flag': 20}
+    wrapped = ('Value', 'Structure', 'Diagnostic ions', 'Notes', 'Outlier runs')
+    quantified = len(report['quantification']) > 0
+    wb = Workbook()
+    ws = wb.active
+    ws.title = 'About'
+    text = [(title, 14), ('', 0),
+            (f'{len(report["annotation"])} glycan peaks of {runs} run{"s" if runs != 1 else ""} by {software}, reported as MIRAGE 2025 asks glycomics mass '
+             'spectrometry data to be reported (Lisacek et al. 2025, Mol Cell Proteomics, doi:10.1016/j.mcpro.2025.101473).', 0), ('', 0), ('GlycoPOST', 12),
+            ('In a GlycoPOST project of type Glycomics MS 2025, this workbook is the identification results file: its Annotation sheet holds the glycomic '
+             'annotation (retention time, precursor m/z and charge, mass data, glycans, and their structure features)' + (
+                 ', its Quantification sheet the data variance and outliers' if quantified else '') +
+             ". The GlycoPOST sheet holds the values of the submission form's MIRAGE presets (Sample preparation, Liquid chromatography, Peak list generation, "
+             'Glycomic search, Glycomic annotation, Quantification) that the runs and their settings give, each under the preset, section, and field GlycoPOST '
+             "names it by; the samples' origin, their preparation before release, and the LC column and gradient come from the lab's protocol.", 0),
+            ('', 0), ('Sheets', 12),
+            ('GlycoPOST: preset, section, field, and value for the submission form; several entries of one dropdown field are separated by semicolons.', 0),
+            ('Annotation: one row per glycan peak of every run, with its retention time, the m/z of its (de)protonated ion and its charge (the monoisotopic m/z '
+             'where the survey scans merge the isotopes of a multiply charged ion), the adduct observed where the ion was another, the theoretical m/z, the mass '
+             'error of the precursor as measured (ppm), the MS level of its evidence (MS1 for a peak known from its survey scans alone), fragmentation type, ion mode, number of MS2 spectra, '
+             'structure (IUPAC-condensed) or composition, glycan class, GlyTouCan ID, structure features (composition, topology with residues at open positions, '
+             'topology with linkages partly defined, or fully defined structure), calibrated confidence, diagnostic ions (the fragments that place each residue '
+             "that could sit elsewhere), relative abundance in % of the run's glycan signal, and notes.", 0)]
+    if quantified:
+        text.append(('Quantification: one row per glycan feature of the batch (a structure, or a composition without one, at one retention time across the runs), '
+                     "its abundance in every run in % of the run's glycan signal, the number of runs that show it, and over those runs its mean, standard deviation, "
+                     'coefficient of variation, and outlier runs (log abundance more than 3.5 robust standard deviations from the median, with at least 5 runs).', 0))
+    for i, (t, size) in enumerate(text, 1):
+        cell = ws.cell(row = i, column = 1, value = t)
+        cell.alignment = Alignment(wrap_text = True, vertical = 'top')
+        if size:
+            cell.font = Font(bold = True, size = size)
+        ws.row_dimensions[i].height = 1.5 * size if size else 15 * max(1, -(-len(t) // 160))
+    ws.column_dimensions['A'].width = 150
+    for name, key, first in (('GlycoPOST', 'glycopost', 0), ('Annotation', 'annotation', 3), ('Quantification', 'quantification', 2)):
+        df = report[key]
+        if key == 'quantification' and not quantified:
+            continue
+        ws = wb.create_sheet(name)
+        width = {c: min(fitted[c], max([len(str(c)), *(len(str(v)) for v in df[c] if isinstance(v, str))]) + 2) if c in fitted else max(9, min(len(str(c)) + 2, 16))
+                 for c in df.columns}
+        for j, c in enumerate(df.columns, 1):
+            cell = ws.cell(row = 1, column = j, value = c)
+            cell.font, cell.fill, cell.border, cell.alignment = Font(bold = True), head, line, Alignment(wrap_text = True, vertical = 'bottom')
+            ws.column_dimensions[get_column_letter(j)].width = width[c]
+        for i, row in enumerate(df.itertuples(index = False), 2):
+            for j, (c, v) in enumerate(zip(df.columns, row), 1):
+                cell = ws.cell(row = i, column = j, value = None if isinstance(v, float) and np.isnan(v) else v.item() if isinstance(v, np.generic) else v)
+                cell.number_format = formats.get(c, '0.00' if isinstance(v, float) else 'General')
+                cell.alignment = Alignment(wrap_text = c in wrapped, vertical = 'center')
+            # (rows as high as their wrapped text, as Excel sizes a row to its text only when it edits it)
+            lines = max([-(-len(v) // max(width[c] - 2, 1)) for c, v in zip(df.columns, row) if c in wrapped and isinstance(v, str)] or [1])
+            if lines > 1:
+                ws.row_dimensions[i].height = 15 * lines
+        ws.freeze_panes = ws.cell(row = 2, column = first + 1)
+        if len(df):
+            ws.auto_filter.ref = f'A1:{get_column_letter(len(df.columns))}{len(df) + 1}'
+    wb.save(filepath)
