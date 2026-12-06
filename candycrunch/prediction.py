@@ -19,10 +19,11 @@ import traceback
 import zipfile
 import zlib
 from collections import Counter, defaultdict
-from itertools import combinations_with_replacement, groupby, islice
+from itertools import chain, combinations_with_replacement, groupby, islice
 from concurrent.futures import ProcessPoolExecutor
 import json
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 import pandas as pd
 # df_glycan is read where it is used, as importing it loads it (1.2 s and 430 MB), which a process that only reads spectra or runs CandyCrumbs never needs
 import glycowork.glycan_data.loader as glycan_loader
@@ -2322,10 +2323,10 @@ def median3(x):
 
 
 def ms2_vector(peak_ds, max_mz):
-    # Square-root intensities of pooled MS2 spectra in 1 Da bins, scaled to unit length; np.add.at adds the peaks in their order, as a loop over them does
-    v = np.zeros(int(max_mz) + 1)
-    mzs = np.array([m for spec in peak_ds for m in spec], dtype = float)
-    np.add.at(v, np.rint(np.clip(mzs, 0, max_mz)).astype(int), np.array([i for spec in peak_ds for i in spec.values()], dtype = float))
+    # Square-root intensities of pooled MS2 spectra in 1 Da bins, scaled to unit length; np.bincount adds the peaks in their order, as a loop over them does
+    # (as np.add.at did, much slower)
+    mzs = np.fromiter(chain.from_iterable(peak_ds), float)
+    v = np.bincount(np.rint(np.clip(mzs, 0, max_mz)).astype(np.intp), np.fromiter(chain.from_iterable(spec.values() for spec in peak_ds), float, len(mzs)), int(max_mz) + 1)
     return np.sqrt(v) / (np.linalg.norm(np.sqrt(v)) + 1e-12)
 
 
@@ -2469,11 +2470,20 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
         # (each cluster's candidates from a window of them sorted by m/z, in by_apex order)
         tail_of, mz_order = {}, np.argsort(by_mz, kind = 'stable')
         mz_sorted = by_mz[mz_order]
-        for w in by_apex[::-1]:
+        # (only clusters whose window holds a cluster before the first one less than ten times as intense are looked at, found for all at once: each
+        # window's first cluster in by_apex order, the windows taken in m/z order, along which they only move up)
+        n_all = np.searchsorted(neg_tenth, -np.array([c['apex_int'] for c in by_apex]), side = 'right')
+        lo_all, hi_all, lowest = (np.empty(len(by_apex), dtype = np.intp) for _ in range(3))
+        lo_all[mz_order] = np.searchsorted(mz_sorted, mz_sorted - mz_diff_use - 1e-6)
+        hi_all[mz_order] = np.searchsorted(mz_sorted, mz_sorted + mz_diff_use + 1e-6, side = 'right')
+        if len(by_apex):
+            lowest[mz_order] = np.minimum.reduceat(np.append(mz_order, len(by_apex)), np.column_stack([lo_all[mz_order], hi_all[mz_order]]).ravel())[::2]
+        for i in np.flatnonzero(lowest < n_all)[::-1]:
+            w = by_apex[i]
             if w['apex_int'] <= 0:
                 continue
-            n = int(np.searchsorted(neg_tenth, -w['apex_int'], side = 'right'))
-            near = np.sort(mz_order[np.searchsorted(mz_sorted, w['apex_mz'] - mz_diff_use - 1e-6):np.searchsorted(mz_sorted, w['apex_mz'] + mz_diff_use + 1e-6, side = 'right')])
+            n = int(n_all[i])
+            near = np.sort(mz_order[lo_all[i]:hi_all[i]])
             for k in near[(near < n) & (np.abs(by_mz[near] - w['apex_mz']) <= mz_diff_use)]:
                 c = by_apex[k]
                 if np.min(np.abs(np.subtract.outer(c['RT'], w['RT']))) <= 0.25 or 0 < min(w['RT']) - max(c['RT']) <= rt_diff:
@@ -2670,6 +2680,16 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
                 groups[-1].append(c)
             else:
                 groups.append([c])
+        # The positions in key order of the peaks of each whole m/z (one stable sort of 16-bit integers), and where each scan's peaks begin: a group's
+        # trace then reads only the peaks of its m/z's whole number in its window's scans. Built where bisecting all keys for every scan of every group's
+        # window (log2 of the peak count steps each) takes more steps than there are peaks to sort: in large runs those bisections were the largest part
+        # of regrouping, while a run with few groups among many survey peaks bisects faster than it sorts
+        spans = np.array([(min(min(c['RT']) for c in group), max(max(c['RT']) for c in group)) for group in groups]).reshape(-1, 2)
+        by_whole = None
+        if (np.searchsorted(rts1, spans[:, 1] + 2, side = 'right') - np.searchsorted(rts1, spans[:, 0] - 2)).sum() * np.log2(len(keys1)) > len(keys1):
+            whole = np.floor(mzs1[order1]).astype(np.uint16)
+            by_whole, whole_start = np.argsort(whole, kind = 'stable'), np.concatenate([[0], np.cumsum(np.bincount(whole, minlength = 65536))])
+            scan_start = np.append(np.searchsorted(keys1, base1), len(keys1))
         for group in groups:
             # (where DDA re-fragments faster, the precursor intensities sample each peak densely enough for the valley split above: permethylated glycans on
             # C18 tail for minutes, and their tails split along the MS1 trace became rows of their own)
@@ -2680,8 +2700,22 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
             rts_g = np.concatenate([c['RT'] for c in group])
             lo, hi = np.searchsorted(rts1, rts_g.min() - 2), np.searchsorted(rts1, rts_g.max() + 2, side = 'right')
             mz0 = float(max(group, key = lambda c: c['apex_int'])['apex_mz'])
-            b = base1[lo:hi]
-            trace = cum1[np.searchsorted(keys1, b + mz0 * (1 + 1e-5), side = 'right')] - cum1[np.searchsorted(keys1, b + mz0 * (1 - 1e-5))]
+            if by_whole is None:
+                b = base1[lo:hi]
+                trace = cum1[np.searchsorted(keys1, b + mz0 * (1 + 1e-5), side = 'right')] - cum1[np.searchsorted(keys1, b + mz0 * (1 - 1e-5))]
+            else:
+                # (the peaks searchsorted over all keys counts: of the whole m/z within 1e-4 of the trace's window, in its scans, between their scan's two keys;
+                # a scan holding none reads 0, as its two counts are then equal)
+                low, high = mz0 * (1 - 1e-5), mz0 * (1 + 1e-5)
+                near = by_whole[whole_start[int(low - 1e-4)]:whole_start[int(high + 1e-4) + 1]]
+                near = np.sort(near) if int(high + 1e-4) > int(low - 1e-4) else near
+                near = near[np.searchsorted(near, scan_start[lo]):np.searchsorted(near, scan_start[hi])]
+                scan = np.searchsorted(scan_start, near, side = 'right') - 1
+                inside = (keys1[near] >= base1[scan] + low) & (keys1[near] <= base1[scan] + high)
+                near, scan = near[inside], scan[inside]
+                first = np.flatnonzero(np.diff(scan, prepend = -1))
+                trace = np.zeros(hi - lo)
+                trace[scan[first] - lo] = cum1[np.append(near[first[1:] - 1], near[-1:]) + 1] - cum1[near[first]]
             if hi - lo < 5 or trace.max() <= 0:
                 placed += group
                 continue
@@ -2695,18 +2729,23 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
             steps = np.diff(t)
             sigma = max(0.05, 0.7 * float(np.median(steps[steps > 0]))) if (steps > 0).any() else 0.05
             half = int(min(200, np.max(np.searchsorted(t, t + 3 * sigma, side = 'right') - np.arange(len(t)))))
-            idx = np.arange(len(t))[:, None] + np.arange(-half, half + 1)[None, :]
+            # (each scan's neighbours as windows onto the trace and times padded with their edge values, no index matrix made; the weights of neighbours
+            # outside the window are 0)
+            padded = np.clip(np.arange(-half, len(t) + half), 0, len(t) - 1)
             if sigma == 0.05:
                 if floor_kernel is None:
                     all_idx = np.arange(len(rts1))[:, None] + np.arange(-200, 201)[None, :]
                     floor_kernel = np.exp(-0.5 * ((rts1[np.clip(all_idx, 0, len(rts1) - 1)] - rts1[:, None]) / sigma) ** 2)
-                w = np.where((idx >= 0) & (idx < len(t)), floor_kernel[lo:hi, 200 - half:201 + half], 0)
+                w = floor_kernel[lo:hi, 200 - half:201 + half].copy()
             else:
-                w = np.where((idx >= 0) & (idx < len(t)), np.exp(-0.5 * ((t[np.clip(idx, 0, len(t) - 1)] - t[:, None]) / sigma) ** 2), 0)
-            smooth = (trace[np.clip(idx, 0, len(t) - 1)] * w).sum(1) / w.sum(1)
+                w = np.exp(-0.5 * ((sliding_window_view(t[padded], 2 * half + 1) - t[:, None]) / sigma) ** 2)
+            edge = min(half, len(t))
+            w[:edge][np.arange(2 * half + 1) < half - np.arange(edge)[:, None]] = 0
+            w[len(t) - edge:][np.arange(2 * half + 1) > half + np.arange(edge)[::-1, None]] = 0
+            smooth = (sliding_window_view(trace[padded], 2 * half + 1) * w).sum(1) / w.sum(1)
             sm = trace if single_spectrum_peaks and (steps > 0).any() and np.median(steps[steps > 0]) > 4 / 60 else smooth
             # Maxima inside the window (one at its edge is the flank of a peak outside it)
-            tops = [k for k in range(1, len(sm) - 1) if sm[k] > 0 and sm[k] > sm[k - 1] and sm[k] >= sm[k + 1]] or [int(np.argmax(sm))]
+            tops = (np.flatnonzero((sm[1:-1] > 0) & (sm[1:-1] > sm[:-2]) & (sm[1:-1] >= sm[2:])) + 1).tolist() or [int(np.argmax(sm))]
             # The first pair of neighboring maxima without such a valley merges, again and again; a merge only changes the pair before it, so the search goes
             # on from there instead of from the first pair (the same merges, in the same order; restarting made noisy traces of long windows quadratic)
             k = 0
@@ -2813,23 +2852,149 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
     for first in range(0, len(todo), 2048):
         chunk = todo[first:first + 2048]
         sizes = [len(s) for s in chunk]
-        mzs = np.fromiter((m for s in chunk for m in s), np.float64, sum(sizes)).astype(np.float32)
-        ints = np.fromiter((i for s in chunk for i in s.values()), np.float64, sum(sizes))
+        mzs = np.fromiter(chain.from_iterable(chunk), np.float64, sum(sizes)).astype(np.float32)
+        ints = np.fromiter(chain.from_iterable(s.values() for s in chunk), np.float64, sum(sizes))
         owner = np.repeat(np.arange(len(chunk)), sizes)
         in_range = (mzs > frames[0]) & (mzs <= frames[-1])
         mzs, ints, owner = mzs[in_range], ints[in_range], owner[in_range]
-        binned_all, remainder_all = np.zeros((len(chunk), bin_num)), np.zeros((len(chunk), bin_num))
+        owners, nz, binned, remainder = np.zeros(0, dtype = np.intp), np.zeros(0, dtype = np.intp), np.zeros(0), np.zeros(0)
         if len(mzs):
             bins = np.digitize(mzs, frames, right = True)
             keys = owner * (bin_num + 1) + bins
             order = np.argsort(keys, kind = 'stable')
-            unique_keys, starts = np.unique(keys[order], return_index = True)
-            remainders = (mzs - frames[bins - 1]) * (ints == np.maximum.reduceat(ints[order], starts)[np.searchsorted(unique_keys, keys)])
-            binned_all[unique_keys // (bin_num + 1), unique_keys % (bin_num + 1) - 1] = np.add.reduceat(ints[order], starts)
-            remainder_all[unique_keys // (bin_num + 1), unique_keys % (bin_num + 1) - 1] = np.maximum.reduceat(remainders[order], starts)
-        for k, s in enumerate(chunk):
-            nz = np.flatnonzero((binned_all[k] != 0) | (remainder_all[k] != 0)).astype(np.int16)
-            merged[('bin', id(s), min_mz, max_mz, bin_num)] = (s, nz, binned_all[k][nz], remainder_all[k][nz])
+            # (the runs of equal sorted keys, which np.unique found by sorting them again, and each peak's run, which searchsorted found by bisection)
+            sorted_keys = keys[order]
+            run = np.concatenate([[True], sorted_keys[1:] != sorted_keys[:-1]])
+            starts = np.flatnonzero(run)
+            unique_keys, of_run = sorted_keys[starts], np.empty(len(keys), dtype = np.intp)
+            of_run[order] = np.cumsum(run) - 1
+            remainders = (mzs - frames[bins - 1]) * (ints == np.maximum.reduceat(ints[order], starts)[of_run])
+            binned, remainder = np.add.reduceat(ints[order], starts), np.maximum.reduceat(remainders[order], starts)
+            # (the bins come by spectrum, then bin, the order flatnonzero gave them on each spectrum's dense arrays, which are no longer made; a bin whose
+            # intensity and remainder are both zero is not kept)
+            occupied = (binned != 0) | (remainder != 0)
+            owners, nz, binned, remainder = unique_keys[occupied] // (bin_num + 1), unique_keys[occupied] % (bin_num + 1) - 1, binned[occupied], remainder[occupied]
+        cuts = np.searchsorted(owners, np.arange(1, len(chunk)))
+        for s, nz_s, b, r in zip(chunk, np.split(nz.astype(np.int16), cuts), np.split(binned, cuts), np.split(remainder, cuts)):
+            merged[('bin', id(s), min_mz, max_mz, bin_num)] = (s, nz_s, b, r)
+    # The fragment peaks of every cluster still to pool whose peaks are Python floats (as every loader gives them) are grouped across its spectra by
+    # mass proximity in numpy, for many clusters at once, bitwise identical to the loop below: a stable argsort is sorted's order, a group starts at the
+    # first peak further than peak_tol from the group's first one, a group below 8 peaks adds up its weighted masses left to right and its intensities
+    # as sum does (compensated from Python 3.12), a larger one as np.average does. (One cluster at a time, the ~120 numpy calls each took were most of
+    # the pooling of a large run; in batches of about a million peaks, which bounds the arrays)
+    to_pool = [c for c in clusters if (tuple(map(id, c['peak_d'])), peak_tol, min_mz, max_mz, bin_num) not in merged
+               and all(set(map(type, spec)).union(map(type, spec.values())) <= {float} for spec in c['peak_d'])]
+    pooled, batches, size = {}, [[]], 0
+    for c in to_pool:
+        if size >= 2 ** 20:
+            batches.append([])
+            size = 0
+        batches[-1].append(c)
+        size += sum(map(len, c['peak_d']))
+    for batch in batches:
+        counts = np.array([sum(map(len, c['peak_d'])) for c in batch], dtype = np.intp)
+        ms = np.fromiter(chain.from_iterable(spec for c in batch for spec in c['peak_d']), float, int(counts.sum()))
+        ints = np.fromiter(chain.from_iterable(spec.values() for c in batch for spec in c['peak_d']), float, len(ms))
+        owner = np.repeat(np.arange(len(batch)), counts)
+        # (a cluster with a NaN m/z goes through the loop below, which sorts as sorted does)
+        if np.isnan(ms).any():
+            fine = np.bincount(owner[np.isnan(ms)], minlength = len(batch)) == 0
+            batch, counts, ms, ints = [c for c, f in zip(batch, fine) if f], counts[fine], ms[fine[owner]], ints[fine[owner]]
+            owner = np.repeat(np.arange(len(batch)), counts)
+        ends = np.cumsum(counts)
+        # Each cluster's peaks sorted by m/z, and for every peak the first one of its cluster further than peak_tol (found by searchsorted, then corrected
+        # to the loop's own subtraction)
+        order, nxt = np.empty(len(ms), dtype = np.intp), np.empty(len(ms), dtype = np.intp)
+        for a, b in zip((ends - counts).tolist(), ends.tolist()):
+            o = np.argsort(ms[a:b], kind = 'stable')
+            m = ms[a:b][o]
+            order[a:b], nxt[a:b] = o + a, np.searchsorted(m, m + peak_tol, side = 'right') + a
+        ms, ints, cluster_end = ms[order], ints[order], ends[owner]
+        while (fix := (nxt < cluster_end) & (ms[np.minimum(nxt, len(ms) - 1)] - ms <= peak_tol)).any():
+            nxt[fix] += 1
+        while (fix := ~(ms[nxt - 1] - ms <= peak_tol)).any():
+            nxt[fix] -= 1
+        # A group starts at every cluster's first peak and at every peak further than peak_tol from the one before it, which no group can span; the
+        # chain from a group's first peak needs following only within the stretches between such peaks that are wider than peak_tol, all of them at once
+        opens = np.zeros(len(ms), dtype = bool)
+        opens[(ends - counts)[counts > 0]] = True
+        stretch = np.flatnonzero(opens | ~(np.diff(ms, prepend = -np.inf) <= peak_tol))
+        stretch_end = np.append(stretch[1:], len(ms))[:len(stretch)]
+        wide = ~(ms[stretch_end - 1] - ms[stretch] <= peak_tol)
+        starts, k, end = [stretch], stretch[wide], stretch_end[wide]
+        while len(k):
+            k = nxt[k]
+            inside = k < end
+            k, end = k[inside], end[inside]
+            starts.append(k)
+        bounds = np.append(np.sort(np.concatenate(starts)), len(ms))
+        sizes = np.diff(bounds)
+        small = sizes < 8
+        idx = np.minimum(bounds[:-1][small, None] + np.arange(7), len(ms) - 1)
+        valid = np.arange(7) < sizes[small, None]
+        prods, weights = np.where(valid, ms[idx] * ints[idx], 0.0), np.where(valid, ints[idx], 0.0)
+        num, den, total, comp = (np.zeros(len(idx)) for _ in range(4))
+        for c in range(7):
+            num = num + prods[:, c]
+            den = den + weights[:, c]
+            if COMPENSATED_SUM:
+                t = total + weights[:, c]
+                comp += np.where(np.abs(total) >= np.abs(weights[:, c]), (total - t) + weights[:, c], (weights[:, c] - t) + total)
+                total = t
+        # A group of zero-intensity peaks is no peak (np.average raised for it)
+        keep = np.ones(len(sizes), dtype = bool)
+        keep[np.flatnonzero(small)[den == 0]] = False
+        keys, values = np.empty(len(sizes)), np.empty(len(sizes))
+        keys[small] = num / np.where(den == 0, 1.0, den)
+        values[small] = np.where((comp != 0) & np.isfinite(comp), total + comp, total) if COMPENSATED_SUM else den
+        # Groups of 8 to 128 peaks at once too, largest first: np.sum adds up eight running sums over blocks of 8, combined pairwise, then the rest one
+        # by one, and adds that to 0.0; sum as above. Larger groups one at a time
+        mid = np.flatnonzero(~small & (sizes <= 128))
+        mid = mid[np.argsort(-sizes[mid], kind = 'stable')]
+        first, n = bounds[mid], sizes[mid]
+        blocks, rest = n // 8, n % 8
+        sums = []
+        for x in (ints, ms * ints):
+            r = x[first[:, None] + np.arange(8)]
+            for k in range(1, 16):
+                r[:np.count_nonzero(blocks > k)] += x[first[:np.count_nonzero(blocks > k), None] + 8 * k + np.arange(8)]
+            res = ((r[:, 0] + r[:, 1]) + (r[:, 2] + r[:, 3])) + ((r[:, 4] + r[:, 5]) + (r[:, 6] + r[:, 7]))
+            for j in range(7):
+                res[rest > j] += x[first[rest > j] + 8 * blocks[rest > j] + j]
+            sums.append(0.0 + res)
+        den, total, comp = sums[0], np.zeros(len(mid)), np.zeros(len(mid))
+        for j in range(int(n[0]) if len(n) else 0):
+            cnt = np.count_nonzero(n > j)
+            w = ints[first[:cnt] + j]
+            if COMPENSATED_SUM:
+                t = total[:cnt] + w
+                comp[:cnt] += np.where(np.abs(total[:cnt]) >= np.abs(w), (total[:cnt] - t) + w, (w - t) + total[:cnt])
+                total[:cnt] = t
+            else:
+                total[:cnt] += w
+        keep[mid[den == 0]] = False
+        keys[mid] = sums[1] / np.where(den == 0, 1.0, den)
+        values[mid] = np.where((comp != 0) & np.isfinite(comp), total + comp, total) if COMPENSATED_SUM else total
+        for g in np.flatnonzero(sizes > 128):
+            a, b = bounds[g], bounds[g + 1]
+            den = ints[a:b].sum()
+            if den == 0:
+                keep[g] = False
+                continue
+            keys[g] = (ms[a:b] * ints[a:b]).sum() / den
+            values[g] = sum(ints[a:b].tolist())
+        # Each cluster's groups by intensity, ties in m/z order, as sorted gives them (one dict made, not two; the two where keys repeat or are NaN)
+        group_owner, keys, values = owner[bounds[:-1]][keep], keys[keep], values[keep]
+        plain = np.ones(len(batch), dtype = bool)
+        plain[group_owner[1:][(group_owner[1:] == group_owner[:-1]) & ~(np.diff(keys) > 0)]] = False
+        plain[group_owner[np.isnan(values)]] = False
+        cuts = np.cumsum(np.bincount(group_owner, minlength = len(batch))).tolist()
+        for c, a, b, p in zip(batch, [0] + cuts[:-1], cuts, plain.tolist()):
+            if p:
+                o = np.argsort(-values[a:b], kind = 'stable')
+                pooled[id(c)] = dict(zip(list(keys[a:b][o]), values[a:b][o].tolist()))
+            else:
+                pooled[id(c)] = dict(sorted(dict(zip(list(keys[a:b]), values[a:b].tolist())).items(), key = lambda x: x[1], reverse = True))
     for cluster in clusters:
         highest_intensity_index = np.argmax(cluster['intensity'])
         highest_intensity = cluster['intensity'][highest_intensity_index]
@@ -2865,55 +3030,8 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
             condensed_data.append([rep_mz, mean_rt, highest_intensity, peaks, binned_intensities, mz_remainder, len(cluster['RT']), rep_charge] + members)
             continue
         # Cluster fragment peaks across spectra by mass proximity, then weight-average mass and sum intensity
-        ms = np.fromiter((m for spec in cluster['peak_d'] for m in spec), float)
-        if all(set(map(type, spec)).union(map(type, spec.values())) <= {float} for spec in cluster['peak_d']) and not np.isnan(ms).any():
-            # Python floats (as every loader gives them) in numpy, bitwise identical to the loop below: a stable argsort is sorted's order, a group starts at
-            # the first peak further than peak_tol from the group's first one, a group below 8 peaks adds up its weighted masses left to right and its
-            # intensities as sum does (compensated from Python 3.12), a larger one as np.average does. The loop was ~40% of condensing a large run
-            ints = np.fromiter((i for spec in cluster['peak_d'] for i in spec.values()), float, len(ms))
-            order = np.argsort(ms, kind = 'stable')
-            ms, ints = ms[order], ints[order]
-            # For every peak, the first one further than peak_tol (found by searchsorted, then corrected to the loop's own subtraction); the groups then
-            # chain from the first peak
-            nxt = np.searchsorted(ms, ms + peak_tol, side = 'right')
-            while (fix := (nxt < len(ms)) & (ms[np.minimum(nxt, len(ms) - 1)] - ms <= peak_tol)).any():
-                nxt[fix] += 1
-            while (fix := ~(ms[np.maximum(nxt - 1, 0)] - ms <= peak_tol)).any():
-                nxt[fix] -= 1
-            nxt, starts, k = nxt.tolist(), [], 0
-            while k < len(nxt):
-                starts.append(k)
-                k = nxt[k]
-            bounds = np.array(starts + [len(nxt)])
-            sizes = np.diff(bounds)
-            small = sizes < 8
-            idx = np.minimum(bounds[:-1][small, None] + np.arange(7), len(ms) - 1)
-            valid = np.arange(7) < sizes[small, None]
-            prods, weights = np.where(valid, ms[idx] * ints[idx], 0.0), np.where(valid, ints[idx], 0.0)
-            num, den, total, comp = (np.zeros(len(idx)) for _ in range(4))
-            for c in range(7):
-                num = num + prods[:, c]
-                den = den + weights[:, c]
-                if COMPENSATED_SUM:
-                    t = total + weights[:, c]
-                    comp += np.where(np.abs(total) >= np.abs(weights[:, c]), (total - t) + weights[:, c], (weights[:, c] - t) + total)
-                    total = t
-            # A group of zero-intensity peaks is no peak (np.average raised for it)
-            keep = np.ones(len(starts), dtype = bool)
-            keep[np.flatnonzero(small)[den == 0]] = False
-            keys, values = np.empty(len(starts)), np.empty(len(starts))
-            keys[small] = num / np.where(den == 0, 1.0, den)
-            values[small] = np.where((comp != 0) & np.isfinite(comp), total + comp, total) if COMPENSATED_SUM else den
-            ints_list = ints.tolist()
-            for g in np.flatnonzero(~small):
-                a, b = bounds[g], bounds[g + 1]
-                den = ints[a:b].sum()
-                if den == 0:
-                    keep[g] = False
-                    continue
-                keys[g] = (ms[a:b] * ints[a:b]).sum() / den
-                values[g] = sum(ints_list[a:b])
-            pk = dict(zip(list(keys[keep]), values[keep].tolist()))
+        if id(cluster) in pooled:
+            peaks = pooled[id(cluster)]
         else:
             mi_pairs = sorted([(m, i) for spec in cluster['peak_d'] for m, i in spec.items()], key = lambda x: x[0])
             starts, grp_start = [], None
@@ -2935,7 +3053,7 @@ def condense_dataframe(df, mz_diff = 0.5, rt_diff = 1.0, min_mz = 39.714, max_mz
                     pk[np.float64(num / den)] = sum(ints)
                 elif sum(ints) != 0:
                     pk[np.average(ms, weights = ints)] = sum(ints)
-        peaks = dict(sorted(pk.items(), key = lambda x: x[1], reverse = True))
+            peaks = dict(sorted(pk.items(), key = lambda x: x[1], reverse = True))
         # The spectra binned (dense again from their occupied bins) and averaged
         binned_intensities, mz_remainder = np.zeros((len(cluster['peak_d']), bin_num)), np.zeros((len(cluster['peak_d']), bin_num))
         for row, spec in enumerate(cluster['peak_d']):
@@ -4554,7 +4672,7 @@ def combine_charge_states(df_out, ms1 = None):
     df_filtered = df_out[df_out['top_pred'].isin(filtered_top_pred)].copy()
     for pred in filtered_top_pred:
         pred_rows = df_filtered[df_filtered['top_pred'] == pred]
-        lowest = pred_rows['charge'].abs().min()
+        charge = pred_rows['charge'].abs()
         # Every lowest-charge row and the higher charge states of this glycan that co-elute with it are one species, reported by its best-supported
         # ion (a reported structure, then the most abundant), as the lowest charge alone let a weak row (e.g. imputed with this structure, without a
         # top1_pred) stand for a reported one, and a z = 1 row cannot match a peak curated at its z = 2 m/z while a z = 2 row matches both; of those a
@@ -4563,7 +4681,6 @@ def combine_charge_states(df_out, ms1 = None):
         # A glycan's charge states co-elute, one ion per charge: each higher-charge row joins the lowest-charge row nearest in RT (within 1 min) that has no
         # row of its charge yet, nearest pairs first. Taking every higher-charge row within 1 min joined isomers that elute apart at that charge (three
         # Hex5HexNAc4 [M+2H]2+ peaks 0.5 min apart became one row with a co-eluting [M+H]+)
-        lows, highs = pred_rows.index[pred_rows['charge'].abs() == lowest], pred_rows.index[pred_rows['charge'].abs() > lowest]
         partner_of = {}
 
         def one_peak(i, j):
@@ -4597,11 +4714,15 @@ def combine_charge_states(df_out, ms1 = None):
         # are its own: without accurate survey scans, a row of the run's end read on such a side product's M+2 sits at its MS1 maximum, and its [M+3H]3+
         # joined that row rather than its own [M+2H]2+, which left the row more spectra than the side product's readings and so a false row of its own
         end = pred_rows['re_offset'].to_dict() if 're_offset' in pred_rows.columns else dict.fromkeys(pred_rows.index, 0.0)
-        for _, d, i, j in sorted((form[i] != form[j], abs(pred_rows.at[j, 'RT'] - pred_rows.at[i, 'RT']), i, j) for i in lows for j in highs):
-            if d < 1 and end[i] == end[j] and j not in partner_of and all(abs(pred_rows.at[k, 'charge']) != abs(pred_rows.at[j, 'charge']) for k, m in partner_of.items() if m == i) and one_peak(i, j):
-                partner_of[j] = i
-        for idx in lows:
-            group = pred_rows.loc[[idx] + [j for j in highs if partner_of.get(j) == idx]]
+        # Rows a lower charge left without a partner then pair among themselves, the next charge up as the lowest: a z = 1 row on the main isomer's peak
+        # had made every z = 2 and z = 3 row of the glycan a higher charge, so the minor isomers' [M-2H]2- and [M-3H]3- rows on one peak stayed two rows
+        for low in sorted(set(charge))[:-1]:
+            lows, highs = [i for i in pred_rows.index[charge == low] if i not in partner_of], pred_rows.index[charge > low]
+            for _, d, i, j in sorted((form[i] != form[j], abs(pred_rows.at[j, 'RT'] - pred_rows.at[i, 'RT']), i, j) for i in lows for j in highs):
+                if d < 1 and end[i] == end[j] and j not in partner_of and all(abs(pred_rows.at[k, 'charge']) != abs(pred_rows.at[j, 'charge']) for k, m in partner_of.items() if m == i) and one_peak(i, j):
+                    partner_of[j] = i
+        for idx in sorted(set(partner_of.values())):
+            group = pred_rows.loc[[idx] + [j for j in pred_rows.index if partner_of.get(j) == idx]]
             rep = group.assign(_weak = group['top1_pred'].isna(), _adduct = group['adduct'].apply(lambda a: isinstance(a, str)) if 'adduct' in group.columns else False).sort_values(
                 ['_weak', '_adduct', 'rel_abundance'], ascending = [True, True, False], kind = 'stable').index[0]
             df_filtered.at[rep, 'rel_abundance'] = group['rel_abundance'].sum()
@@ -4945,6 +5066,14 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         # (at least 3 mDa: the calibration moves with m/z, and low m/z rows left the window of the run's larger ions, Gal-GalNAc 384.15 at -6 ppm in runs centered at -2)
         half = np.maximum(window[1], 3000 / df_out.index.values.astype(float))
         keep = (df_out['ppm_error'].isna() | (np.abs(signed - window[0]) <= half)).values
+        # ... or where at least two of its spectra, and at least half of them, read inside it: the row reports the reading of its most intense spectrum, which can
+        # lie 10-20 ppm off its other spectra's (another ion in that survey scan's isolation window), and the window cut rows of a run's glycans whose other
+        # spectra read in it (Hex5HexNAc4 [M+2H]2- at -20 ppm, its two other spectra at -0.8)
+        if 'member_readings' in df_out.columns:
+            # (rows joined after condense_dataframe, from the database, side-product and glycosylaminitol passes, carry no readings)
+            readings = [m if isinstance(m, tuple) else () for m in df_out['member_readings']]
+            inside = [sum(abs((m - t) / t * 1e6 - window[0]) <= h for m in ms) for ms, t, h in zip(readings, df_out['theo_mz'].values, half)]
+            keep = keep | np.array([k >= 2 and 2 * k >= len(ms) for k, ms in zip(inside, readings)], dtype = bool)
         # ... with twice the half-width for the run's most intense ions (top 20% of precursor intensities), which an orbitrap reads a few ppm off the
         # calibration of the weaker ones, so that a half-width at its floor cut the most abundant glycans of a run
         ab = np.nan_to_num(df_out['rel_abundance'].values.astype(float)) if 'rel_abundance' in df_out.columns else np.zeros(len(df_out))
@@ -5763,7 +5892,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         df_out.loc[~insource, 'confidence'] = confidence
         terms = iter(terms)
         df_out['confidence_terms'] = [t if s else next(terms) for s, t in zip(insource, df_out['confidence_terms'])]
-    df_out = df_out.drop(columns = ['annotation_score', 'evidence'], errors = 'ignore')
+    df_out = df_out.drop(columns = ['annotation_score', 'evidence', 'member_readings'], errors = 'ignore')
     if 're_offset' in df_out.columns:
         df_out = df_out.drop(columns = ['re_offset', 'unlabelled'] + (['reducing_end'] if df_out['reducing_end'].isna().all() else []))
     if (df_out['rel_abundance'] == 0).all():
@@ -7281,6 +7410,25 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         best = next((g for g in others if compared.get(g[0], 0) >= 2 and compared[g[0]] == max(compared.values())), None)
         reordered.append([(best[0], round(best[1], 4))] + [g for g in preds if g[0] != best[0]][:4] if best else preds)
     df_out['predictions'] = reordered
+    # Core or antenna Fuc of a reduced N-glycan in negative mode: losing the reducing-end GlcNAc-ol (B(R-1), at any charge up to the precursor's) takes a core Fuc
+    # along and leaves an antenna Fuc on the ion. Either isomer explains both ions by up to two cleavages, so the override above cannot tell them apart. In ion-trap
+    # CID of curated reduced N-glycans with one Fuc, B(R-1) less the Fuc at >= 10% of the base peak and at least twice B(R-1) with it came with a core Fuc in 1,246
+    # GT rows and an antenna one in 4 (the converse does not hold), so there the row's best isomer with a core Fuc goes first
+    if mode == 'negative' and modification == 'reduced' and sample_prep == 'underivatized' and sialic_derivatization is None:
+        alditol = composition_to_mass({'HexNAc': 1}, sample_prep = sample_prep, modification = modification)
+        for i, (preds, isomers, peaks, charge) in enumerate(zip(df_out['predictions'], df_out['isomers'], df_out['peak_d'], df_out['charge'])):
+            top = preds[0][0] if preds else None
+            if not isinstance(top, str) or top.count('Fuc') != 1 or not top.endswith('Man(b1-4)GlcNAc(b1-4)GlcNAc') or not isinstance(peaks, dict) or not peaks:
+                continue
+            core = next((g for g in isomers if g[0].endswith('Man(b1-4)GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc') and g[0].count('Fuc') == 1), None)
+            if core is None:
+                continue
+            z, mzs, ints = int(abs(charge)), np.array(list(peaks), dtype = float), np.array(list(peaks.values()), dtype = float)
+            b = composition_to_mass(glycan_to_composition(top), sample_prep = sample_prep, modification = modification) - alditol
+            without, kept = [max(ints[np.abs(mzs - (b - fuc - q * PROTON_MASS) / q) <= (fragment_tolerance or 0.3)].max(initial = 0) for q in range(1, z + 1)) / (ints.max() or 1)
+                             for fuc in (mass_dict['dHex'], 0)]
+            if without >= 0.1 and without >= 2 * kept:
+                df_out.iat[i, df_out.columns.get_loc('predictions')] = [(core[0], round(core[1], 4))] + [g for g in preds if g[0] != core[0]][:4]
     # The model's readings that the annotation gate backs: a glycan present mostly as its glycosylaminitol has few spectra at its alditol's mass, whose readings can
     # leave below although its glycosylaminitol spectra carry its signal
     gated_readings = [p[0] for p, s in zip(df_out['predictions'], df_out['annotation_score']) if p and s > crumbs_thresh]
@@ -7540,7 +7688,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                      rows]
             rts = [df_out['RT'].iloc[i] for i in rows]
             pairs = [(a, b) for a in range(len(rows)) for b in range(a + 1, len(rows)) if rts[b] - rts[a] >= rt_diff]
-            if not pairs or np.prod([len(c) for c in cands]) > 50000:
+            if not pairs or np.prod([len(c) for c in cands], dtype = float) > 50000:
                 continue
             best, best_score = None, (False, -np.inf)
             for combo in np.ndindex(*[len(c) for c in cands]):
@@ -7554,9 +7702,11 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                 if g != top1[i]:
                     df_out.iat[i, df_out.columns.get_loc('predictions')] = [(g, round(p, 4))] + [x for x in df_out[
                         'predictions'].iloc[i] if x[0] != g][:4]
+    if 'member_mzs' in df_out.columns:
+        df_out = df_out.assign(member_readings = [tuple(m) if isinstance(m, list) else () for m in df_out['member_mzs']])
     df_out = df_out[
         ['predictions', 'composition', 'num_spectra', 'charge', 'RT', 'peak_d', 'annotation_score', 'rel_abundance',
-         'top_fragments'] + [c for c in ('ms3', 'precursor_charge', 'rt_range') if c in df_out.columns]]
+         'top_fragments'] + [c for c in ('ms3', 'precursor_charge', 'rt_range', 'member_readings') if c in df_out.columns]]
     off_mass = set()
     if not df_out.empty:
         # Deduplicate identical predictions for different spectra
@@ -7749,7 +7899,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # MS2 spectra without a single glycan peak mostly mean settings that do not fit the run, which would otherwise end in an empty table without a word
         print(f"WARNING: none of the {len(loaded_file)} MS2 spectra of {os.path.basename(spectra_filepath)} in its RT range gave a glycan peak; check that the "
               f"settings fit the run (glycan class, reducing end, sample_prep, ion mode, ppm_thresh).")
-        df_out = df_out.drop(columns = ['annotation_score', 'evidence'], errors = 'ignore')
+        df_out = df_out.drop(columns = ['annotation_score', 'evidence', 'member_readings'], errors = 'ignore')
         df_out.insert(0, 'top1_pred', [])
         df_out.insert(1, 'confidence', [])
         df_out['ppm_error'] = []
@@ -8479,8 +8629,6 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                             accurate_survey = accurate_ms1s[file_label] and bool(ms1_paths[file_label]))
         # MS3 spectra are output like the MS2 spectra, only with spectra=True
         inference_dfs[file_label] = (df_out, spectra_out) if spectra else df_out.drop(columns = ['ms3'], errors = 'ignore')
-    # Removed once the MS1 data is not needed any more, as an implicit clean-up raises a ResourceWarning
-    ms1_dir.cleanup()
     all_outputs = [d for d in (v[0] if spectra else v for v in inference_dfs.values()) if not d.empty]
     # A feature is one composition of an isomer group: an m/z cluster can hold isobars that ion traps cannot tell apart (Hex4 [M-H]- 667.23 and a sulfated
     # HexHexNAc2 667.18 at one RT, each in some of the runs), and a feature per group had taken the group's first composition and structure for both, summed
@@ -8506,6 +8654,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             [all_outputs[k] for k in group_keys]).transform('any')
         all_outputs = all_outputs[named | ((all_outputs['comp_key'] != '') & seen)]
     if all_outputs.empty:
+        ms1_dir.cleanup()
         return pd.DataFrame(), inference_dfs
     # Feature table: one row per composition of an isomer group with its consensus annotation, then abundance and evidence per file
     # Without any intensities (e.g., only .mgf files), spectrum counts stand in for abundances
@@ -8514,7 +8663,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     # within intra_cat_thresh and no file in common join the group seen in the most files, which supplies m/z, RT and charge
     aligned = all_outputs['RT'].values + drift(all_outputs['RT'], all_outputs['condition_label'], all_outputs['composition'])
     groups = all_outputs.assign(RT = aligned).groupby(group_keys).agg(
-        top1 = ('top1_pred', 'first'), rt = ('RT', 'median'), files = ('condition_label', set)).reset_index()
+        top1 = ('top1_pred', 'first'), rt = ('RT', 'median'), files = ('condition_label', set), charge = ('charge', 'first')).reset_index()
     groups = groups.assign(n = groups['files'].map(len)).sort_values('n', ascending = False, kind = 'stable')
     target = {}
     for _, grp in groups[groups['top1'].notna()].groupby(['top1', groups['comp_key'].str.endswith(' in-source')]):
@@ -8526,6 +8675,72 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                 target[key] = hit[0]
             else:
                 kept.append([key, rt, set(files)])
+    # Then a glycan's charge states join by composition, as combine_charge_states joins them in each file: the isomer named from a z = 1 and a z = 2 spectrum
+    # of one glycan can differ, and a glycan each file reports at one charge had stayed two features with complementary files (a disialylated core 2 named
+    # sialyl Lewis X at z = 1 in 16 runs, sialyl Lewis A at z = 2 in 56 others, at one RT). A merged group joins the group of its composition with a structure,
+    # then seen in the most files, within intra_cat_thresh that has no file in common and no group of its charge yet, where the two co-elute: within
+    # intra_cat_thresh after drift correction also lie isomers 0.4-0.9 min apart that files fragmented at different charges (N-glycans on PGC, C18 and
+    # HILIC, permethylated N-glycans on C18), which had become one feature under one of their structures
+    ms2_rows = all_outputs[all_outputs['evidence'] != 'ms1_only']
+    rows_of = defaultdict(list)
+    for key, label, rt, mz, charge in zip(zip(ms2_rows.mass_label, ms2_rows.category_label, ms2_rows.comp_key), ms2_rows['condition_label'], ms2_rows['RT'],
+                                         ms2_rows['m/z'], ms2_rows['charge']):
+        rows_of[target.get(key, key)].append((label, rt, mz, charge))
+
+    def co_elute(a, b):
+        # A glycan's charge states are ions of one molecule and peak together, while an isomer peaks at its own RT: in each file whose survey scans resolve
+        # isomers and whose rows stand on their MS1 peaks (not ion-trap MS2, whose rows stand at trigger times, as in combine_charge_states), the
+        # other group's ion peaks at the MS1 maximum an MS2 row's own ion climbs to from the row's RT: there it stands at no less than 0.4 of its highest
+        # maximum within intra_cat_thresh, and does not fall below half that level on the way to it (each isomer can show at both charges, the larger
+        # one nearby); 3-scan means, and a maximum the survey scans show in fewer than 3 of its 5 scans (sporadic hits of a weak ion) is no evidence
+        for rows, other in ((rows_of[a], rows_of[b]), (rows_of[b], rows_of[a])):
+            ions = [float(np.median([m for _, _, m, z in other if z == charge])) for charge in {r[3] for r in other}]
+            for label in {r[0] for r in rows if accurate_ms1s[r[0]] and not ion_traps[r[0]] and ms1_paths[r[0]]}:
+                with np.load(ms1_paths[label]) as ms1_file:
+                    ms1 = (ms1_file['rts'], ms1_file['mzs'], ms1_file['ints'], ms1_file['offsets'])
+                for _, rt, mz, _ in (r for r in rows if r[0] == label):
+                    times = ms1[0][np.searchsorted(ms1[0], rt - 2 * intra_cat_thresh):np.searchsorted(ms1[0], rt + 2 * intra_cat_thresh)]
+                    if len(times) < 5:
+                        continue
+                    raws = [ion_trace(ms1, m, rt, half_width = 2 * intra_cat_thresh) for m in [mz] + ions]
+                    traces = [np.convolve(np.pad(x, 1, mode = 'edge'), np.ones(3) / 3, mode = 'valid') for x in raws]
+                    apex = int(np.argmin(np.abs(times - rt)))
+                    while 0 < apex < len(times) - 1 and max(traces[0][apex - 1], traces[0][apex + 1]) > traces[0][apex]:
+                        apex += 1 if traces[0][apex + 1] > traces[0][apex - 1] else -1
+                    near = np.flatnonzero(np.abs(times - times[apex]) <= intra_cat_thresh)
+                    for raw, smooth in zip(raws[1:], traces[1:]):
+                        peak = int(near[np.argmax(smooth[near])])
+                        if np.count_nonzero(raw[max(peak - 2, 0):peak + 3]) >= 3 and (smooth[apex] < 0.4 * smooth[peak] or
+                                                                                      smooth[min(apex, peak):max(apex, peak) + 1].min() < 0.5 * smooth[apex]):
+                            return False
+        return True
+
+    roots = {}
+    for key, rt, files, charge in zip(zip(groups.mass_label, groups.category_label, groups.comp_key), groups.rt, groups.files, groups.charge):
+        root = target.get(key, key)
+        entry = roots.setdefault(root, [root, rt, set(), set(), False])
+        if root == key:
+            entry[1] = rt
+        entry[2].update(files)
+        entry[3].add(charge)
+    for key, top1 in zip(zip(groups.mass_label, groups.category_label, groups.comp_key), groups.top1):
+        roots[target.get(key, key)][4] |= isinstance(top1, str)
+    by_comp = {}
+    for root, rt, files, charges, named in sorted(roots.values(), key = lambda e: (not e[4], -len(e[2]))):
+        if not root[2] or root[2].endswith(' in-source'):
+            continue
+        kept = by_comp.setdefault(root[2], [])
+        hit = next((k for k in kept if abs(k[1] - rt) <= intra_cat_thresh and not (k[2] & files) and not (k[3] & charges) and co_elute(k[0], root)), None)
+        if hit:
+            hit[2].update(files)
+            hit[3].update(charges)
+            rows_of[hit[0]].extend(rows_of[root])
+            target.update({k: hit[0] for k, v in list(target.items()) if v == root})
+            target[root] = hit[0]
+        else:
+            kept.append([root, rt, set(files), set(charges)])
+    # Removed once the MS1 data is not needed any more (the charge-state merge above reads it), as an implicit clean-up raises a ResourceWarning
+    ms1_dir.cleanup()
     keys = list(zip(all_outputs.mass_label, all_outputs.category_label, all_outputs.comp_key))
     rep = np.array([k not in target for k in keys], dtype = bool)
     merged = [target.get(k, k) for k in keys]

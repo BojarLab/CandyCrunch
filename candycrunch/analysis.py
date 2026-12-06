@@ -788,12 +788,15 @@ def mono_graph_to_nx(mono_graph, directed = True):
     return gr
 
 
-def enumerate_subgraphs(nx_mono, masks = False):
+def enumerate_subgraphs(nx_mono, masks = False, max_cuts = None, uncut = ()):
     """Returns the node sets of all connected induced subgraphs of a graph\n
     | Arguments:
     | :-
     | nx_mono (MonoGraph): monosaccharide only graph
-    | masks (bool): whether to also return each node set as a bit mask (bit i for the i-th node in sorted order); default:False\n
+    | masks (bool): whether to also return each node set as a bit mask (bit i for the i-th node in sorted order); default:False
+    | max_cuts (int): leaves out node sets that have more than this many nodes, other than those in uncut, with a neighbor outside the set, as
+    |                 generate_atomic_frags takes no others (some sets with more are still returned); default:None (all sets)
+    | uncut (set): nodes never counted for max_cuts; default:()\n
     | Returns:
     | :-
     | Returns a list of node sets, one per connected induced subgraph (nx_mono.subgraph(node_set) gives the subgraph), and with masks, a list of their masks
@@ -806,8 +809,20 @@ def enumerate_subgraphs(nx_mono, masks = False):
         nodes = sorted(nx_mono)
         bit = {v: 1 << i for i, v in enumerate(nodes)}
         neighbor_bits = {v: sum(bit[u] for u in set(nx_mono.predecessors(v)) | set(nx_mono.successors(v))) for v in nx_mono}
+        counted = sum(bit[v] for v in nx_mono if v not in uncut)
 
         def extend(subgraph, mask, extension, above, neighbors):
+            if max_cuts is not None:
+                # A node of the set whose neighbor is neither in the set nor in its extension stays cut in every set this search grows from it, as the
+                # search only adds nodes of the extension and nodes beyond the set's neighbors: with more such nodes than max_cuts, none of them is wanted
+                outside, cut, rest = ~(mask | extension), 0, mask & counted
+                while rest:
+                    low = rest & -rest
+                    rest ^= low
+                    if neighbor_bits[nodes[low.bit_length() - 1]] & outside:
+                        cut += 1
+                        if cut > max_cuts:
+                            return
             by_size[len(subgraph)].append((subgraph, mask))
             if len(subgraph) < n - 1:
                 while extension:
@@ -1149,6 +1164,7 @@ PEPTIDE_ONLY_GLOBAL_MODS = {'NH3'}
 # labels whose primary amide loses ammonia, so a glycan fragment that keeps the labeled reducing end loses NH3 like a peptide does: 2-AB Y ions of
 # positive-mode ion-trap CID show [Y - NH3]+ as strong as Y itself (Gal-GalNAc-2AB: Y1 342.17 and 325.14 at the top of the spectrum)
 AMIDE_LABELS = ('2AB',)
+AMIDE_LABEL_MASSES = [calculate_adduct_mass(modification_formula_dict[x]) for x in AMIDE_LABELS]
 ADDUCT_GLOBAL_MODS = {'+Na', '+K', '+Li', '+Acetate'}
 # the methanol only permethylated glycans lose, with its deuterated caps when deuteropermethylated
 METHANOL_LOSSES = {'permethylated': 'CH4O', 'deuteropermethylated': 'CD3OH'}
@@ -1428,7 +1444,7 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
     """
     if mass_tag is None:
         mass_tag = 2 * HYDROGEN_MASS
-    amide_label = any(abs(mass_tag - calculate_adduct_mass(modification_formula_dict[x])) < 0.01 for x in AMIDE_LABELS)
+    amide_label = any(abs(mass_tag - m) < 0.01 for m in AMIDE_LABEL_MASSES)
     # ... a loss of the label, not a neutral loss of the glycan, so it stays when the other global modifications are disabled (protonated precursors)
     if amide_label and 'NH3' not in global_mods:
         global_mods = list(global_mods) + ['NH3']
@@ -1465,7 +1481,7 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
         key = (tuple(nx_mono), tuple(nx_mono.edges()), max_cleavages)
         cached = _NODE_SETS.get(key)
         if cached is None:
-            sets, masks = enumerate_subgraphs(nx_mono, masks = True)
+            sets, masks = enumerate_subgraphs(nx_mono, masks = True, max_cuts = max_cleavages, uncut = all_other_terminals)
             # which nodes each set holds, as a matrix (read off the sets' bit masks while they fit an int64): a node is a cut terminal if one of its neighbors
             # is outside the set
             pos = {v: j for j, v in enumerate(node_list)}
@@ -1492,7 +1508,7 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
     # node order, as the full calculation takes it (a glycopeptide's set has two, the C-terminal residue of its peptide part and a glycan's reducing end).
     # The check sums in another order than the full calculation, so it allows 1e-6 more
     precheck = not unfiltered
-    set_idx = np.array([i for i, s in enumerate(subgraphs) if isinstance(s, set)], dtype = int)
+    set_idx = np.arange(len(subgraphs)) if membership is not None else np.array([i for i, s in enumerate(subgraphs) if isinstance(s, set)], dtype = int)
     # a fragment with an adduct may have one cleavage besides it (positive mode); in ExD of a metal-adducted precursor the metal carries the charge, and its
     # internal ions (sodiated B/Y and C/Z of permethylated glycans) are the isomers' diagnostic ions, so there it may have two
     todo, found, m_thresh = range(len(subgraphs)), {}, 1 if charge < 0 else 2 + metal_carrier
@@ -1553,12 +1569,15 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
                                                  return_index = True, return_inverse = True)
                 # the inner nodes and bonds of each set, and how many peptide terminals it has
                 edges = np.array([[pos[u], pos[v]] for u, v in nx_edge_dict], dtype = int).reshape(-1, 2)
+                # (the sets' terminals with an option, in node order and then the others, as the slots below take them)
+                optioned = terminal & active[:, np.newaxis]
                 topology = (member, allowed, two_reds, active, rows, cols, uniq.tolist(), first.tolist(), inverse.ravel(), member & ~terminal,
                             (member[:, edges[:, 0]] & member[:, edges[:, 1]]).sum(axis = 1),
-                            (terminal & np.array([v.split('-')[0] == '0' for v in node_list])).sum(axis = 1) if peptide_graph else None)
+                            (terminal & np.array([v.split('-')[0] == '0' for v in node_list])).sum(axis = 1) if peptide_graph else None,
+                            np.argsort(~optioned, axis = 1, kind = 'stable'), optioned.sum(axis = 1))
                 if membership is not None:
                     membership[5][tuple(red_ends)] = topology
-            member, allowed, two_reds, active, rows, cols, uniq, first, inverse, inner, inner_bonds, peptide_terminals = topology
+            member, allowed, two_reds, active, rows, cols, uniq, first, inverse, inner, inner_bonds, peptide_terminals, slot_order, n_terminals = topology
             opt_table, opt_ids = [], np.full(member.shape, -1)
             # a terminal's options are kept by its label, bonds (label, direction), whether it is the root (bit len(bonds)) and which bonds stay (bit k for the
             # k-th), whether it is the reducing end, and the settings
@@ -1637,9 +1656,9 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
             for k, o in enumerate(global_table):
                 g_pad[0][k, :len(o[0])], g_pad[1][k, :len(o[0])], g_pad[2][k, :len(o[0])] = o[2], o[3], o[4]
             # each set's terminal options in node order, the empty option (-1) after them
-            slots = np.take_along_axis(opt_ids, np.argsort(opt_ids < 0, axis = 1, kind = 'stable'), axis = 1)
+            slots = np.take_along_axis(opt_ids, slot_order, axis = 1)
             prepared = (member, allowed, two_reds, active, opt_table, opt_ids, gid, global_table, lens, offsets, flat_masses, flat_counts, flat_rings, base,
-                        base + lightest, base + heaviest, caps, same, group, flat_options, g_pad, slots, (slots >= 0).sum(axis = 1))
+                        base + lightest, base + heaviest, caps, same, group, flat_options, g_pad, slots, n_terminals)
             if prep_key is not None:
                 if len(_PREPARED) > 1000:
                     _PREPARED.clear()
@@ -1682,7 +1701,7 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
         hit_set, hit_slot, hit_index, hit_count = c_set[near], c_slot[near], c_index[near], c_count[near]
         found = {int(set_idx[row]): row for row in np.unique(hit_set).tolist()}
         # what the precheck left: sets with a combination near a wanted mass, and sets it does not cover (two reducing ends, a graph)
-        todo = sorted(set(found) | {i for i, s in enumerate(subgraphs) if not isinstance(s, set)} | set(set_idx[allowed & two_reds].tolist()))
+        todo = sorted(set(found) | (set() if membership is not None else {i for i, s in enumerate(subgraphs) if not isinstance(s, set)}) | set(set_idx[allowed & two_reds].tolist()))
     if not unfiltered:
         # the exact check of check_masses (a mass is kept if the nearest wanted mass on either side is within threshold), with the sorted wanted masses
         # padded at both ends so that the nearest ones are two lookups
@@ -3910,6 +3929,14 @@ def hexnac_oxonium_ratio(fragment_masses, mass_threshold = 0.2, mass_threshold_p
     ox = [ints[np.abs(mzs - m) <= (min(mass_threshold, m * mass_threshold_ppm / 1e6) if mass_threshold_ppm else mass_threshold)].sum()
           for m in (OXONIUM_IONS[k] for k in ('HexNAc-C2H4O2-H2O', 'HexNAc-CH2O-2H2O', 'HexNAc-C2H4O2', 'HexNAc-2H2O'))]
     return float((ox[1] + ox[3]) / (ox[0] + ox[2])) if ox[0] + ox[2] > 0 else None
+
+
+# O-GlcNAc against O-GalNAc (Tn) on an O-glycopeptide with one HexNAc: its median hexnac_oxonium_ratio over its collisional spectra above GLCNAC_OXONIUM_RATIO calls GlcNAc,
+# below GALNAC_OXONIUM_RATIO GalNAc, between them neither. Orbitrap HCD at 27-32% NCE: the 100 synthetic O-GlcNAc peptides of JPT SpikeMix PTM-Kit 57 in a budding-yeast digest
+# (MSV000094604, stepped HCD 22.5/30/37.5), against Tn of HEK293 SimpleCells (COSMC knockout, PXD029885) and of purified mucin-domain glycoproteins (C1-INH, GP1b, TIM1, TIM3,
+# TIM4; Malaker lab): per glycopeptide, GlcNAc median 2.15, 37 of 44 called GlcNAc and none GalNAc; Tn median 0.53, 158 of 174 called GalNAc and 2 GlcNAc (AUC 0.987)
+GLCNAC_OXONIUM_RATIO = 1.5
+GALNAC_OXONIUM_RATIO = 1.0
 
 
 # Core fucose by its Y1 ion: a spectrum's ratio above CORE_FUCOSE_RATIO calls core fucose, on precursors of up to CORE_FUCOSE_MAX_CHARGE. On mouse brain Fut8

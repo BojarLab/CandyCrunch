@@ -2764,6 +2764,15 @@ def test_sialic_linkage_share():
     assert sialic_linkage_share({1500.0: 100.0, hexnac: 1.0}) is None and sialic_linkage_share({}) is None
 
 
+def test_glcnac_galnac_oxonium_ratio():
+    from candycrunch.analysis import GALNAC_OXONIUM_RATIO, GLCNAC_OXONIUM_RATIO, OXONIUM_IONS, hexnac_oxonium_ratio
+    m126, m138, m144, m168 = (OXONIUM_IONS[k] for k in ('HexNAc-C2H4O2-H2O', 'HexNAc-CH2O-2H2O', 'HexNAc-C2H4O2', 'HexNAc-2H2O'))
+    # GlcNAc's ring fragments favor 138 and 168, GalNAc's 126 and 144; between the thresholds neither is called
+    assert GALNAC_OXONIUM_RATIO < GLCNAC_OXONIUM_RATIO
+    assert hexnac_oxonium_ratio({m126: 10.0, m138: 30.0, m144: 10.0, m168: 20.0}) > GLCNAC_OXONIUM_RATIO
+    assert hexnac_oxonium_ratio({m126: 40.0, m138: 10.0, m144: 30.0, m168: 15.0}) < GALNAC_OXONIUM_RATIO
+
+
 def test_cc_survey_scans(tmp_path, monkeypatch):
     # A .cc leaves out the survey scans past the last MS2 and its margin, and keeps a run of survey scans alone, whose .cc reads back without spectra
     ms1 = (np.arange(20.0), np.full(20, 500.0, dtype = np.float32), np.full(20, 1000.0, dtype = np.float32), np.arange(21, dtype = np.int64))
