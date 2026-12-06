@@ -808,14 +808,23 @@ def trace_file(captured, preds, gt, rt_col, sign = -1, vocabulary = None):
     def glycan_ms2(gmz, gzz):
         # MS2 of a peak's glycan in accurate runs (20 ppm after the run's shift, in the polarity of its own charge: at M or the 13C peak at any charge,
         # at its own charge also at the 13C2 / 13C3 peaks, which instruments pick as the monoisotopic m/z of large glycans while still isolating the
-        # glycan; a peak without a charge also at the 13C peak of its m/z read at another charge, which for a peak with one is another glycan's ion)
+        # glycan; a peak without a charge also at the 13C peak of its m/z read at another charge, which for a peak with one is another glycan's ion).
+        # An MS2 the instrument read at another charge than the ion its m/z matched is another ion's, unless the survey scan that triggered it holds
+        # the glycan's monoisotopic ion at that charge: then the glycan was isolated with the ion whose envelope, overlapping its own, set the charge
         z = int(abs(gzz)) if gzz == gzz and gzz else 1
         m1, pol = z1(np.array([gmz]), np.array([gzz]), sign)[0], np.sign(gzz) if gzz == gzz and gzz else sign
-        ions = np.array([(m1 + (k - 1) * pol * PROTON_MASS) / k + j * ISOTOPE_SPACING / k for k in range(1, 5) for j in (0, 1)] + [gmz + j * ISOTOPE_SPACING / z for j in (2, 3)]
-                        + ([gmz + ISOTOPE_SPACING / k for k in range(1, 5)] if gzz != gzz or not gzz else []))
+        ions, charges = np.array([((m1 + (k - 1) * pol * PROTON_MASS) / k + j * ISOTOPE_SPACING / k, k) for k in range(1, 5) for j in (0, 1)] + [(gmz + j * ISOTOPE_SPACING / z, z) for j in (2, 3)]
+                                 + ([(gmz + ISOTOPE_SPACING / k, k) for k in range(1, 5)] if gzz != gzz or not gzz else [])).T
         # (a mass given to fewer decimals, 0.1 in some maps, lies anywhere within half its last digit)
         digits = next(d for d in range(5) if abs(gmz - round(gmz, d)) < 1e-6 or d == 4)
-        return (np.abs(lmz[:, None] - ions * (1 + shift)) <= np.maximum(2e-5 * ions, 0.01) + 0.5 * 10.0 ** -digits).any(1)
+        tol = lambda m: np.maximum(2e-5 * m, 0.01) + 0.5 * 10.0 ** -digits
+        is_ion = np.abs(lmz[:, None] - ions * (1 + shift)) <= tol(ions)
+        other = is_ion & (np.abs(lz)[:, None] > 0) & (np.abs(lz)[:, None] != charges)
+        scan = np.clip(np.searchsorted(run.rts, loaded['RT'].values, side = 'right') - 1, 0, len(run.rts) - 1)
+        for k in set(charges[other.any(0)]):
+            mono = (m1 + (k - 1) * pol * PROTON_MASS) / k * (1 + shift)
+            other[:, charges == k] &= (run.trace(mono - tol(mono), mono + tol(mono))[scan] <= 0)[:, None]
+        return (is_ion & ~other).any(1)
 
     for i, g in gt.iterrows():
         gmz, grt, gzz, glycan = g['Mass'], g[rt_col], gt_z[i], g['glycan'] if isinstance(g['glycan'], str) else None

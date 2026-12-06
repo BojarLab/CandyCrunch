@@ -3670,8 +3670,10 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
 
 _PLACEMENTS = {}
 _RESIDUES = {}
+_SIALIC_IONS = {}
 _EXPLAINED = {}
 _CHAIN_RANKS = {}
+_FRAGMENT_TABLES = {}
 _POOL = {}
 
 
@@ -3828,6 +3830,65 @@ def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance 
         if found is False:
             if len(_EXPLAINED) > 20000:
                 _EXPLAINED.clear()
+            # A structure asked for by many spectra (the runs of a cohort hold the same glycans: about 80 generations per structure over 134 serum runs) is
+            # generated once without wanted masses, as a table of the masses at which it has a countable fragment, each with the most nodes of such a
+            # fragment and its single glycosidic cleavages. A generation for these peaks keeps a fragment within mass_tolerance of one of them, on its
+            # unrounded mass, which lies within 5e-6 of the table's: where the table's mass leaves that open, the generation is done. Unfiltered it costs
+            # about 30 generations for 20 peaks (1-26 ms against 0.2-0.7 ms), so from the 30th request on
+            table = _FRAGMENT_TABLES.get(key[:8], 0)
+            if table is not None and not isinstance(table, tuple):
+                if len(_FRAGMENT_TABLES) > 20000:
+                    _FRAGMENT_TABLES.clear()
+                _FRAGMENT_TABLES[key[:8]] = table = table + 1
+                if table >= 30:
+                    try:
+                        if sialic_derivatization is not None and g != glycan and glycan_to_composition(g, sialic_linkage = True) != glycan_to_composition(glycan, sialic_linkage = True):
+                            raise ValueError('other sialic acid linkages than the precursor mass allows')
+                        structure = g if sialic_derivatization is None else derivatize_carboxyls(g, sialic_derivatization)
+                        nx_mono, _ = input_to_graph(glycopeptide_string_to_input(structure))
+                        global_mods, special_residues = get_initial_global_mods(nx_mono, charge, disable_global_mods = True)
+                        subg_frags = generate_atomic_frags(nx_mono, global_mods, special_residues, [], max_cleavages = 2, threshold = mass_tolerance, mass_tag = mass_tag,
+                                                           charge = charge, sample_prep = sample_prep, disable_A_cross_rings = charge > 0 or g in alternatives, max_cross_rings = 1)
+                        graphs = [x for gs in subg_frags.values() for x in gs]
+                        names = dict(zip(map(id, graphs), subgraphs_to_domon_costello(nx_mono, graphs, list(rank_chains(nx_mono)))))
+                        table = ([], [], [])
+                        for mass in sorted(subg_frags):
+                            counted = [(frag.number_of_nodes(), (tuple(names[id(frag)]), mono_frag_to_string(frag.graph), tuple(sorted(frag)),
+                                                                 next((u for u, v in nx_mono.edges() if (u in frag) != (v in frag)), None))
+                                        if len(names[id(frag)]) == 1 and names[id(frag)][0].split('_')[0] in ('B', 'C', 'Y', 'Z') else None)
+                                       for frag in subg_frags[mass] if names[id(frag)] and not (len(names[id(frag)]) > 1 and any(x.split('_')[0][-1] in 'AX' for x in names[id(frag)]))]
+                            if counted:
+                                table[0].append(mass)
+                                table[1].append(max(n for n, _ in counted))
+                                table[2].append([(n, s) for n, s in counted if s is not None])
+                        table = (np.array(table[0], dtype = float),) + table[1:]
+                    except Exception:
+                        table = None
+                    _FRAGMENT_TABLES[key[:8]] = table
+            if isinstance(table, tuple) and relevant:
+                masses, most_nodes, singles = table
+                wanted = np.sort(extend_masses([observed[i][0] for i in relevant], charge))
+                at = np.searchsorted(wanted, masses)
+                dist = np.minimum(np.abs(masses - wanted[np.clip(at - 1, 0, len(wanted) - 1)]), np.abs(masses - wanted[np.clip(at, 0, len(wanted) - 1)]))
+                if not (np.abs(dist - mass_tolerance) <= 1e-5).any():
+                    targets = [observed[i][0] * z - (z - 1) * PROTON_MASS * (1 if charge > 0 else -1) for i in relevant for z in range(1, abs(charge) + 1)]
+                    los, his = np.searchsorted(masses, np.array(targets) - mass_tolerance, 'left').tolist(), np.searchsorted(masses, np.array(targets) + mass_tolerance, 'right').tolist()
+                    found = []
+                    for n_i, names_needed in enumerate(needed):
+                        single, any_fragment = [], False
+                        for z in range(1, abs(charge) + 1):
+                            w = n_i * abs(charge) + z - 1
+                            for k in range(los[w], his[w]):
+                                if dist[k] >= mass_tolerance:
+                                    continue
+                                any_fragment = any_fragment or most_nodes[k] >= z
+                                if names_needed:
+                                    single.extend(s for n, s in singles[k] if n >= z)
+                                if any_fragment and not names_needed:
+                                    break
+                        found.append((tuple(single), any_fragment))
+                    found = _EXPLAINED[key] = tuple(found)
+        if found is False:
             try:
                 if sialic_derivatization is not None and g != glycan and glycan_to_composition(g, sialic_linkage = True) != glycan_to_composition(glycan, sialic_linkage = True):
                     raise ValueError('other sialic acid linkages than the precursor mass allows')
@@ -3883,10 +3944,16 @@ def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance 
     for residue, name, placements, link in residues:
         linkage = None
         if sialic == 1 and link[0] == 'Neu5Ac' and link[1] in ('a2-3', 'a2-6') and link[2] == 'Gal':
-            gr = glycan_to_glycangraph(glycan)
-            target = get_fragment_mass(glycan, 'M', charge = -1) - composition_to_mass({'Neu5Ac': 1}) + WATER_MASS
-            # antennae as non-reducing ends other than Fuc; a scan that stops below the ion cannot read it
-            if sum(not gr.succ[n] and gr.nodes[n]['string_labels'] != 'Fuc' for n in gr if n % 2 == 0) <= 2 and max(peaks) >= target - mass_tolerance:
+            # (the antennae, as non-reducing ends other than Fuc, and the ion's m/z depend only on the glycan, which many spectra of a batch share)
+            if glycan not in _SIALIC_IONS:
+                if len(_SIALIC_IONS) > 5000:
+                    _SIALIC_IONS.clear()
+                gr = glycan_to_glycangraph(glycan)
+                _SIALIC_IONS[glycan] = (sum(not gr.succ[n] and gr.nodes[n]['string_labels'] != 'Fuc' for n in gr if n % 2 == 0),
+                                        get_fragment_mass(glycan, 'M', charge = -1) - composition_to_mass({'Neu5Ac': 1}) + WATER_MASS)
+            antennae, target = _SIALIC_IONS[glycan]
+            # a scan that stops below the ion cannot read it
+            if antennae <= 2 and max(peaks) >= target - mass_tolerance:
                 intensity, mz = max(((i, mz) for mz, i in peaks.items() if abs(mz - target) <= mass_tolerance), default = (0, target))
                 rel = intensity / (max(peaks.values()) or 1)
                 linkage = (round(float(mz), 2), round(rel, 3), 'a2-3' if rel >= 0.15 else 'a2-6', (rel >= 0.15) == (link[1] == 'a2-3'))

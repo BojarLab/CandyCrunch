@@ -4222,7 +4222,8 @@ def canonicalize_biosynthesis(df_out):
         for p in [x for x in preds if len(x) == 2 if x[1]]:
             p_list = list(p)
             if p_list[0] not in sub_counts:
-                if len(_SUBGRAPHS) > 100000:
+                # (a cohort of 91 runs asks for about 930,000 pairs, 234,000 of them distinct, which a cap of 100,000 cleared ten times)
+                if len(_SUBGRAPHS) > 1000000:
                     _SUBGRAPHS.clear()
                 sub_counts[p_list[0]] = sum(_SUBGRAPHS[k] if (k := (p_list[0], t)) in _SUBGRAPHS else _SUBGRAPHS.setdefault(k, subgraph_isomorphism(*k))
                                             for t in rest_top1 if t != p_list[0])
@@ -5861,8 +5862,9 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
     # Map GlyTouCan IDs of the structure reported, which can differ from the first candidate
     df_out["GlyTouCan_ID"] = [glytoucan_mapping.get(g, '') if isinstance(g, str) else '' for g in df_out['top1_pred']]
     if 'reducing_end' in df_out.columns:
-        # the ID of the glycan, not of its ethyl glycoside or other reducing-end variant
-        df_out.loc[df_out['reducing_end'].notna(), 'GlyTouCan_ID'] = ''
+        # the ID of the glycan, not of its ethyl glycoside or other reducing-end variant (the run's own rows, which name their reducing end too when the run
+        # has several side by side, keep it: all of them lost it)
+        df_out.loc[df_out['reducing_end'].notna() & (df_out['re_offset'].values != 0), 'GlyTouCan_ID'] = ''
     # MS2 peaks that support the reported structure, per residue: intense single glycosidic cleavages that no other placement of that residue could form
     # (residues without any other placement are not counted), and peaks that only another placement explains
     supported_by = []
@@ -8135,20 +8137,27 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     # Pool processes limit the threads of the runtime the model runs on: ONNX Runtime (the shipped model without a GPU) or PyTorch
     on_torch = _default_on_torch() if model is None else not isinstance(model, CandyCrunchCNN)
     # The reducing end check of wrap_inference, on the first file: all files are then processed with the reducing end it takes over. The file is read once,
-    # with its MS1 data, which the check does not need; when files are processed one after the other, the first one's prediction then takes it as read
-    first = load_spectra_filepath(spectra_filepath_list[0], extract_ms1 = spectra_filepath_list[0].lower().endswith(('.mzml', '.mzxml', '.mzdata', '.xml', '.raw', '.wiff', '.d', '.cc', '.zip', '.gz')))
+    # with its MS1 data, which the check does not need; when files are processed one after the other, the first one's prediction then takes it as read.
+    # The first file that can be read: one that cannot is left out below like any file whose run fails (an unreadable first file had ended the batch)
+    for k0, fp in enumerate(spectra_filepath_list):
+        try:
+            first = load_spectra_filepath(fp, extract_ms1 = fp.lower().endswith(('.mzml', '.mzxml', '.mzdata', '.xml', '.raw', '.wiff', '.d', '.cc', '.zip', '.gz')))
+            break
+        except Exception:
+            if k0 == len(spectra_filepath_list) - 1:
+                raise
     ms1 = first.attrs.pop('ms1', None)
     condensed = {}
-    best, _ = check_reducing_end(spectra_filepath_list[0], glycan_class, {**inference_kwargs, 'model': model, 'df_use': given_df_use}, loaded = first, condensed = condensed) if not ends else (None, None)
+    best, _ = check_reducing_end(spectra_filepath_list[k0], glycan_class, {**inference_kwargs, 'model': model, 'df_use': given_df_use}, loaded = first, condensed = condensed) if not ends else (None, None)
     if ms1 is not None:
         first.attrs['ms1'] = ms1
     # A switch must hold in most of the first three files (a tie keeps the reducing end given): the first file by name can be a blank or the most dilute run
     # of a series, whose few ions read better as another reducing end, and it switched a whole batch whose other runs keep their own (a dilution series of
     # N-glycans lost its 100x and 1000x runs)
-    for k, fp in enumerate(spectra_filepath_list[1:3] if best is not None else []):
+    for k, fp in enumerate(spectra_filepath_list[k0 + 1:k0 + 3] if best is not None else []):
         if check_reducing_end(fp, glycan_class, {**inference_kwargs, 'model': model, 'df_use': given_df_use}, loaded = load_spectra_filepath(fp), condensed = {})[0] == best:
             break
-        if k == 1 or len(spectra_filepath_list) == 2:
+        if k == 1 or len(spectra_filepath_list) == k0 + 2:
             print("These runs: most of the first files keep the reducing end given, so all files keep it.")
             best = None
     if best is not None:
@@ -8173,8 +8182,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             use_c = glycan_loader.df_glycan
             use_c = copy.deepcopy(use_c[use_c.glycan_type == c])
             use_c = use_c[use_c[taxonomy_level].apply(lambda x: taxonomy_filter in x)].reset_index(drop = True)
-        tasks = [(fp, os.path.join(ms1_dir.name, f'{i}.npz'), {**inference_kwargs, 'glycan_class': glycan_class if c == key else c, 'df_use': given_df_use if c == key else None, **({'_loaded': first.pop()} if i == 0 and first else {}),
-                                                                       **({'_condensed': condensed.pop()} if i == 0 and condensed else {})}) for i, fp in enumerate(spectra_filepath_list)]
+        tasks = [(fp, os.path.join(ms1_dir.name, f'{i}.npz'), {**inference_kwargs, 'glycan_class': glycan_class if c == key else c, 'df_use': given_df_use if c == key else None, **({'_loaded': first.pop()} if i == k0 and first else {}),
+                                                                       **({'_condensed': condensed.pop()} if i == k0 and condensed else {})}) for i, fp in enumerate(spectra_filepath_list)]
         if n_jobs > 1:
             with ProcessPoolExecutor(max_workers = n_jobs, initializer = _pool_threads, initargs = (max(1, (os.cpu_count() or 1) // n_jobs), on_torch)) as pool:
                 runs[c] = (list(pool.map(_batch_inference_file, *zip(*tasks))), use_c)
@@ -8241,11 +8250,13 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     # charged residue (sialic acids, sulfates, phosphates), so with at least 10 anchors it is a + b * RT + c * acidic residues (robust least squares; each
     # term only where the anchors span it), else the median difference over at least 3 anchors. Isomer groups, gap filling and feature merging compare RTs
     # shifted by it, while every row keeps its own RT
-    rt_shift = {}
+    rt_shift, scattered = {}, set()
     keyed = all_ms2.assign(top = [p[0][0] if p else None for p in all_ms2['predictions']]).dropna(subset = ['top'])
     keyed = keyed[keyed.groupby(['condition_label', 'mass_label', 'top'])['RT'].transform('size') == 1].set_index(['mass_label', 'top'])
     if len(keyed):
-        ref = keyed['condition_label'].value_counts().idxmax()
+        # (of files with as many such rows, the first by name: the first one listed made the clock and every group depend on the order of the files)
+        counts = keyed['condition_label'].value_counts()
+        ref = min(counts.index[counts == counts.max()])
         ref_rts = keyed.loc[keyed['condition_label'] == ref, 'RT']
         for file_label, file_rows in keyed[keyed['condition_label'] != ref].groupby('condition_label'):
             diffs = (ref_rts - file_rows['RT']).dropna()
@@ -8253,6 +8264,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                                  [acidic_count(c) for c in file_rows.loc[diffs.index, 'composition']])
             if model is not None:
                 rt_shift[file_label] = model
+            elif len(diffs) >= 3:
+                scattered.add(file_label)
         if rt_shift:
             mid = np.median(keyed['RT'])
             print(f"Retention times aligned to {ref}: " + ', '.join(f"{k} {a + b * mid:+.2f} min" + (f" ({b:+.3f}/min, {c:+.2f} per acidic residue)" if b or c else '')
@@ -8373,7 +8386,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             use_pair = copy.deepcopy(use_pair[use_pair.glycan_type.isin([classes[0], pair])])
             use_pair = use_pair[use_pair[taxonomy_level].apply(lambda x: taxonomy_filter in x)].reset_index(drop = True)
             tasks = [(spectra_filepath_list[file_labels.index(k)], None, {**inference_kwargs, 'glycan_class': [classes[0], pair], 'df_use': None, 'reducing_end_variants': {},
-                                                                          '_pair': (pair, list(zip(inference_dfs[k][0].index.values, inference_dfs[k][0]['RT'].values)))}) for k in triggered]
+                                                                          '_pair': (pair, list(zip(inference_dfs[k][0].index.values, inference_dfs[k][0]['RT'].values))),
+                                                                          **({'_loaded': ms1_paths[k][:-4] + '.pkl'} if ms1_paths[k] else {})}) for k in triggered]
             if n_jobs > 1:
                 with ProcessPoolExecutor(max_workers = n_jobs, initializer = _pool_threads, initargs = (max(1, (os.cpu_count() or 1) // n_jobs), on_torch)) as pool:
                     pair_runs = list(pool.map(_batch_inference_file, *zip(*tasks)))
@@ -8435,9 +8449,11 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     # Consensus of each isomer group that survived clean-up in at least one file, for MS1 gap filling in the others (not of in-source fragments)
     finalized = [v[0][~in_source_rows(v[0], accurate_ms1s[k] and bool(ms1_paths[k]))] for k, v in inference_dfs.items() if not v[0].empty]
     finalized = [v for v in finalized if not v.empty]
-    # Rows with a top1_pred first, so every value of a group comes from one row (groupby.first skips NaN column by column)
+    # Rows with a top1_pred first, so every value of a group comes from one row (groupby.first skips NaN column by column), and of those the most confident
+    # one (then the first file by name): the file listed first gave the group's gap rows its structure, charge and probabilities, which then depended on the
+    # order of the files
     master = pd.concat(finalized).reset_index().pipe(lambda x: x.assign(RT = x['RT'] + drift(x['RT'], x['condition_label'], x['composition']))).sort_values(
-        'top1_pred', key = lambda s: s.isna(), kind = 'stable').groupby(
+        ['top1_pred', 'confidence', 'condition_label'], key = lambda s: s.isna() if s.name == 'top1_pred' else -s if s.name == 'confidence' else s, kind = 'stable').groupby(
         ['mass_label', 'category_label']).agg(
         repr_mz = ('m/z', 'median'),
         repr_rt = ('RT', 'median'),
@@ -8457,9 +8473,12 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         # Jaccard of technical replicates 0.72 at 12 runs, 0.65 at 91, against 0.72-0.74 at every size with two). And only groups whose structure a file with MS2
         # holds more likely right than wrong (calibrated confidence >= 0.5): a gap row has no spectrum of its own and is only as right as the rows it copies, and
         # below 0.5 those are mostly peaks without that glycan, whose MS1 peak the gap search finds all the same (gap rows of such groups matched their glycan in
-        # a quarter to a third of cases, those of the other groups in about half)
+        # a quarter to a third of cases, those of the other groups in about half). And not where the runs keep no common clock: runs whose shared glycans
+        # (anchors) scatter by more than a minute around any drift (other LC set-ups or columns), with no run aligned, tell no RT at which a group of one run
+        # elutes in another (gap rows of such batches matched their glycan in under a third of cases); runs with too few anchors to tell (a dilution series'
+        # most dilute run) keep their gap rows
         missing = master[master['present_in'].apply(lambda s: file_label not in s and any(file_modes[f] == file_mode for f in s) and len(s) >= (2 if len(file_labels) >= 10 else 1)) &
-                         ~(master['repr_confidence'] < 0.5)]
+                         ~(master['repr_confidence'] < 0.5)] if rt_shift or not scattered else master.iloc[:0]
         ms1 = None
         if ms1_paths[file_label] and not missing.empty:
             with np.load(ms1_paths[file_label]) as ms1_file:
@@ -8588,7 +8607,10 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                 zip(missing.iterrows(), areas, apex_rts, details or [None] * len(missing), keep) if k]
             if gaps:
                 gap_df = pd.DataFrame(gaps).set_index('m/z')
+                # (the file's attrs, such as its MS1 calibration and anion, stay those of its own rows: concat drops attrs that its frames do not share)
+                attrs = df_out.attrs
                 df_out = pd.concat([df_out, gap_df]) if not df_out.empty else gap_df
+                df_out.attrs = attrs
                 spectra_out = spectra_out + [None] * len(gaps)
         # Glycans of the user's transition list that the file reports neither by spectra nor by gap filling, from its survey scans; each joins the isomer
         # group of its composition nearest in RT (within intra_cat_thresh), else is a group of its own (category -1 - its entry), one across the files
@@ -8611,7 +8633,9 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                     labels.append((near['mass_label'].iloc[int(np.argmin(gap))], near['category_label'].iloc[int(np.argmin(gap))]) if len(gap) and gap.min() <= intra_cat_thresh else (
                         round(float(mz), 4), -1 - entries[note]))
                 df_transitions = df_transitions.assign(condition_label = file_label, mass_label = [m for m, _ in labels], category_label = [c for _, c in labels])
+                attrs = df_out.attrs
                 df_out = pd.concat([df_out, df_transitions]) if not df_out.empty else df_transitions
+                df_out.attrs = attrs
                 spectra_out = spectra_out + [None] * len(df_transitions)
         # MS2 of the row in this file, or only MS1 signal (a gap filled above)
         df_out['evidence'] = np.where(df_out['num_spectra'].values.astype(float) > 0, 'ms2', 'ms1_only')
@@ -8634,7 +8658,10 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     # HexHexNAc2 667.18 at one RT, each in some of the runs), and a feature per group had taken the group's first composition and structure for both, summed
     # their abundances and judged its flags over both. A row without a composition counts for the group's composition that the most files report
     group_keys = ['mass_label', 'category_label', 'comp_key']
-    all_outputs = pd.concat(all_outputs).reset_index().sort_values('top1_pred', key = lambda s: s.isna(), kind = 'stable') if all_outputs else pd.DataFrame()
+    # (rows with a structure first, the most confident first, then by file name: a feature's structure, charge and composition, and the composition its rows
+    # without one count for, came from the file listed first)
+    all_outputs = pd.concat(all_outputs).reset_index().sort_values(['top1_pred', 'confidence', 'condition_label'], key = lambda s: s.isna() if s.name == 'top1_pred' else
+                                                                    -s if s.name == 'confidence' else s, kind = 'stable') if all_outputs else pd.DataFrame()
     if not all_outputs.empty:
         all_outputs['comp_key'] = [stringify_dict(c) if isinstance(c, dict) else None for c in all_outputs['composition']]
         majority = all_outputs.groupby(group_keys, sort = False)['condition_label'].nunique().sort_values(ascending = False, kind = 'stable').reset_index().drop_duplicates(group_keys[:2])
@@ -8782,16 +8809,26 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
 
 
 def _batch_inference_file(spectra_filepath, ms1_path, inference_kwargs):
-    """runs the per-file part of wrap_inference_batch and parks the file's MS1 data on disk; module-level so that it can run in a process pool\n
+    """runs the per-file part of wrap_inference_batch and parks the file's MS1 data and its spectra as read on disk; module-level so that it can run in a
+   process pool\n
    | Returns:
    | :-
-   | Returns a tuple of (intermediate prediction dataframe, ion mode used, path to the MS1 .npz or None, whether the survey scans are accurate (orbitrap,
-   | TOF), whether the MS2 spectra are orbitrap spectra, the survey scans' ppm floor of MS1_PPM_FLOORS, whether the MS2 spectra are ion-trap spectra)
+   | Returns a tuple of (intermediate prediction dataframe, ion mode used, path to the MS1 .npz or None (the spectra as read in a .pkl beside it), whether
+   | the survey scans are accurate (orbitrap, TOF), whether the MS2 spectra are orbitrap spectra, the survey scans' ppm floor of MS1_PPM_FLOORS, whether
+   | the MS2 spectra are ion-trap spectra)
    """
     try:
+        # The other-class pass processes some files again and takes their spectra as parked here, by their path, instead of reading the file again (half of
+        # that pass for a cohort of ion-trap .raw files)
+        loaded = inference_kwargs.get('_loaded')
+        if isinstance(loaded, str):
+            with open(loaded, 'rb') as file:
+                loaded = pickle.load(file)
+        elif loaded is None and ms1_path is not None:
+            loaded = load_spectra_filepath(spectra_filepath, extract_ms1 = spectra_filepath.lower().endswith(('.mzml', '.mzxml', '.mzdata', '.xml', '.raw', '.wiff', '.d', '.cc', '.zip', '.gz')))
         # In a context of its own, as in a pool process: the charge carriers a file's run sets (its own mode's) stay out of the batch's later steps, which
         # took those of the last file processed when the files ran one after the other, and the batch's own with n_jobs > 1
-        df_out = contextvars.copy_context().run(wrap_inference, spectra_filepath, **inference_kwargs)
+        df_out = contextvars.copy_context().run(wrap_inference, spectra_filepath, **{**inference_kwargs, '_loaded': loaded})
     except Exception as e:
         # returned, not raised, so that wrap_inference_batch can leave out a file it cannot read (cut short, not a run) instead of losing the other files
         e.add_note(traceback.format_exc())
@@ -8807,6 +8844,8 @@ def _batch_inference_file(spectra_filepath, ms1_path, inference_kwargs):
     if ms1 is None or len(ms1[0]) == 0 or ms1_path is None:
         return df_out, file_mode, None, accurate_ms1, accurate_ms2, ms1_ppm_floor, ion_trap
     np.savez(ms1_path, rts = ms1[0], mzs = ms1[1], ints = ms1[2], offsets = ms1[3])
+    with open(ms1_path[:-4] + '.pkl', 'wb') as file:
+        pickle.dump(loaded, file, protocol = pickle.HIGHEST_PROTOCOL)
     return df_out, file_mode, ms1_path, accurate_ms1, accurate_ms2, ms1_ppm_floor, ion_trap
 
 
@@ -8846,16 +8885,21 @@ def filter_top_n_isomers(df_in, top_n = 5, rt_diff = 1.0):
 
 def assign_modal_category_prediction(assigned_cats):
     # Each isomer group takes the structure most of its rows rank first, ties going to the highest probability summed over all rows' candidates
-    # (a 1:1 tie between two files went to the later file); every row keeps its own candidates and its own probability of that structure
+    # (a 1:1 tie between two files went to the later file), then to the structure whose composition more of the group's rows have (rows without a prediction
+    # too), then by name: two isobars named once each at 0.01 went to the file listed first, and with them the structure of a third file's row
+    # without a prediction, which takes the group's structure only if it has its composition; every row keeps its own candidates and its own probability of
+    # that structure
     keys = list(zip(assigned_cats.mass_label, assigned_cats.category_label))
-    votes, probs = defaultdict(lambda: defaultdict(int)), defaultdict(lambda: defaultdict(list))
-    for key, preds in zip(keys, assigned_cats['predictions']):
+    votes, probs, comps = defaultdict(lambda: defaultdict(int)), defaultdict(lambda: defaultdict(list)), defaultdict(list)
+    for key, preds, comp in zip(keys, assigned_cats['predictions'], assigned_cats['composition']):
         if preds:
             votes[key][preds[0][0]] += 1
         for p in preds:
             if len(p) > 1:
                 probs[key][p[0]].append(p[1])
-    modal = {key: max(v, key = lambda g: (v[g], sum(probs[key][g]))) for key, v in votes.items()}
+        if isinstance(comp, dict):
+            comps[key].append(plain_composition(comp))
+    modal = {key: max(v, key = lambda g: (v[g], sum(probs[key][g]), comps[key].count(get_comp(g)), g)) for key, v in votes.items()}
     top1, predictions = [], []
     for key, preds, comp in zip(keys, assigned_cats['predictions'], assigned_cats['composition']):
         g = modal.get(key)
