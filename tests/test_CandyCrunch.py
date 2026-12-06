@@ -2817,6 +2817,16 @@ def test_rescore_psms():
     from concurrent.futures import ThreadPoolExecutor
     with ThreadPoolExecutor(3) as pool:
         assert np.array_equal(rescore_psms(X, decoy, pool_map = pool.map), learned)
+    # held hits (a new kind of candidate) train nothing: the other hits' scores do not depend on their features, and without held hits the scores are as before
+    held = np.zeros(len(X), dtype = bool)
+    held[::9] = True
+    assert np.array_equal(rescore_psms(X, decoy, held = np.zeros(len(X), dtype = bool)), learned)
+    with_held = rescore_psms(X, decoy, held = held)
+    noise = X.copy()
+    noise[held] = rng.normal(5.0, 3.0, (int(held.sum()), 3))
+    assert np.array_equal(rescore_psms(noise, decoy, held = held)[~held], with_held[~held])
+    # held true targets score like the true targets that trained
+    assert abs(np.median(with_held[held[:1500].nonzero()[0]]) - np.median(with_held[:1500][~held[:1500]])) < 0.5
 
 
 

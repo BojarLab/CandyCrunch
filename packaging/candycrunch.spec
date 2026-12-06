@@ -6,7 +6,9 @@ import re
 import sys
 from importlib.metadata import version
 from PyInstaller.utils.hooks import collect_data_files, copy_metadata
-datas = collect_data_files('candycrunch') + collect_data_files('glycowork') + collect_data_files('glycorender')
+# glycowork data the app never reads: lectin binding data, example datasets, LectinOracle's background correction
+datas = collect_data_files('candycrunch') + collect_data_files('glycowork', excludes = ['glycan_data/v12_glycan_binding.csv', 'glycan_data/datasets/**',
+                                                                                      'ml/glycowork_lectinoracle_background_correction.csv']) + collect_data_files('glycorender')
 # These read their own version from package metadata at import
 for package in ('candycrunch', 'glycowork', 'glycorender'):
     datas += copy_metadata(package)
@@ -16,6 +18,9 @@ a = Analysis([os.path.join(SPECPATH, 'candycrunch_app.py')], datas = datas,
              excludes = ['tkinter', 'PyQt5', 'PyQt6', 'PySide2', 'IPython', 'notebook', 'jupyter_client', 'pytest', 'torch'],
              # The app reads its defaults from prediction.py's source, so candycrunch is kept as plain .py files
              module_collection_mode = {'candycrunch': 'py'})
+# Qt's software OpenGL renderer and its translations: the app paints with QPainter and installs no translator
+a.binaries = [b for b in a.binaries if os.path.basename(b[0]).lower() != 'opengl32sw.dll']
+a.datas = [d for d in a.datas if not d[0].replace(os.sep, '/').startswith('PySide6/translations/')]
 pyz = PYZ(a.pure)
 # Windows version resource: antivirus heuristics count an executable without publisher, product and version as suspicious
 version_resource = None

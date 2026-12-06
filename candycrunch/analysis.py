@@ -122,11 +122,11 @@ AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items
 TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j': ('K', 'Guanidinyl'), 'm': ('M', 'Oxidation'), 'n': ('N', 'Deamidated'),
                        'q': ('Q', 'Deamidated'), 'x': ('M', 'Carbamidomethyl'), 'b': ('K', 'Dimethyl'), 'o': ('K', 'Dimethyl:2H(4)'), 'u': ('K', 'Dimethyl:2H(4)13C(2)'),
                        'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)'), 'p': ('Q', 'Gln->pyro-Glu'),
-                       'a': ('C', 'Pyro-carbamidomethyl')}
-# The isotope-coded dimethyl labels, the diethyl labels, and pyro-carbamidomethyl Cys by their masses, for a glycowork that does not name them in PEPTIDE_MODIFICATIONS
+                       'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl')}
+# The isotope-coded dimethyl labels, the diethyl labels, pyro-carbamidomethyl Cys, and AEBS by their masses, for a glycowork that does not name them in PEPTIDE_MODIFICATIONS
 # yet (1.12.1)
 LABEL_MASSES = {'Dimethyl:2H(4)': '+32.056407', 'Dimethyl:2H(4)13C(2)': '+34.063117', 'Dimethyl:2H(6)13C(2)': '+36.07567', 'Diethyl': '+56.0626',
-                'Diethyl:13C(4)': '+60.076021', 'Pyro-carbamidomethyl': '+39.994915'}
+                'Diethyl:13C(4)': '+60.076021', 'Pyro-carbamidomethyl': '+39.994915', 'AEBS': '+183.035399'}
 
 
 def peptide_modification_mass(modification):
@@ -150,10 +150,12 @@ MODIFICATION_TOKENS = {
     'Dimethyl:2H(6)13C(2)': {'K': 'z'},
     'Diethyl': {'K': 'e'},
     'Diethyl:13C(4)': {'K': 'h'},
-    'Oxidation': {'M': 'm'},
+    'Oxidation': {'M': 'm', 'W': 'w'},
     'Deamidated': {'N': 'n', 'Q': 'q'},
     'Gln->pyro-Glu': {'Q': 'p'},
     'Pyro-carbamidomethyl': {'C': 'a'},
+    'AEBS': {'Y': 'y'},
+    'Carbamyl': {'K': 'r'},
 }
 # Relative abundance of the backbone ion types within a fragmentation method; the method already gates
 # which types can occur, so these only rank the allowed types against each other
@@ -2591,7 +2593,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
 
 
 def peptide_to_glycowork(peptide):
-    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, h, j, k, m, n, o, p, q, u, x, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
+    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, h, j, k, m, n, o, p, q, r, u, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
     and formulas; a label the installed glycowork does not name (LABEL_MASSES) is written as its signed mass, which glycowork reads too\n
     | Arguments:
     | :-
@@ -5550,7 +5552,7 @@ def _fold_model(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs):
 
 
 def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iterations = 10, c_pos = (0.1, 1.0, 10.0), c_ratios = (1.0, 3.0, 10.0), min_decoys = 100, seed = 1,
-                 details = None, signs = None, pool_map = None):
+                 details = None, signs = None, pool_map = None, held = None):
     """Percolator-style semi-supervised rescoring of top hits (one per spectrum; Kall et al., Nat Methods 2007): a linear SVM learns from the targets at fdr and all decoys
     which combination of features separates them, cross-validated so that no hit is scored by a model that saw it\n
     | Arguments:
@@ -5569,19 +5571,25 @@ def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iteration
     | signs (list): per feature, 1 if it may only raise a score (evidence), -1 if it may only lower it (e.g., a mass error), 0 if free; without it every weight is free. A free
     |             feature that overlaps others (a count the score already holds) can take an inverted weight and reward a hit for missing evidence; default:None
     | pool_map (callable): a map such as a process pool's map or imap, which trains the folds' models side by side, with the same results; default:None (one after the
-    |             other in this process)\n
+    |             other in this process)
+    | held (array): whether each hit is held out of training (a new kind of candidate): no model learns from it or from its features' scale, each held hit gets the mean of the
+    |             folds' calibrated scores, and every other hit's score is the one it gets without the held hits; default:None (every hit trains)\n
     | Returns:
     | :-
-    | Returns an array of scores on one scale across folds (each fold's fdr cut at 0, its decoys' median at -1), or None with fewer than min_decoys decoys
+    | Returns an array of scores on one scale across folds (each fold's fdr cut at 0, its decoys' median at -1), or None with fewer than min_decoys decoys among the hits that train
     """
     X = np.asarray(features, dtype = float)
     decoy = np.asarray(decoy, dtype = bool)
-    if decoy.sum() < min_decoys or (~decoy).sum() < min_decoys:
+    held = np.zeros(len(X), dtype = bool) if held is None else np.asarray(held, dtype = bool)
+    fit = ~held
+    if decoy[fit].sum() < min_decoys or (~decoy[fit]).sum() < min_decoys:
         return None
-    X = np.where(np.isfinite(X), X, np.nanmedian(np.where(np.isfinite(X), X, np.nan), axis = 0))
-    sd = X.std(axis = 0)
-    Z = (X - X.mean(axis = 0)) / np.where(sd > 0, sd, 1.0)
+    X = np.where(np.isfinite(X), X, np.nanmedian(np.where(np.isfinite(X[fit]), X[fit], np.nan), axis = 0))
+    sd = X[fit].std(axis = 0)
+    Z = (X - X[fit].mean(axis = 0)) / np.where(sd > 0, sd, 1.0)
     fold = np.random.default_rng(seed).integers(0, folds, len(Z))
+    held_scores = np.zeros(int(held.sum()))
+    Zh, Z, decoy, fold = Z[held], Z[fit], decoy[fit], fold[fit]
     jobs = [(_fold_model, (Z[fold != k], decoy[fold != k], fdr, iterations, c_pos, c_ratios, seed + k, signs), {}) for k in range(folds)]
     models = list((pool_map or map)(_run_job, jobs))
     out = np.empty(len(Z))
@@ -5596,9 +5604,12 @@ def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iteration
             found = (q <= fdr) & ~decoy[train]
             cut = trained[found].min() if found.any() else np.median(trained[~decoy[train]])
             out[test] = (Z[test] @ w + b - cut) / max(cut - np.median(trained[decoy[train]]), 1e-9)
+            held_scores += (Zh @ w + b - cut) / max(cut - np.median(trained[decoy[train]]), 1e-9) / folds
             if details is not None:
                 details.append({'weights': w, 'intercept': b, 'kept': bool(kept)})
-    return out
+    full = np.empty(len(held))
+    full[~held], full[held] = out, held_scores
+    return full
 
 
 def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities = True, min_intensity = 0.0, min_isotope_count = 2,
