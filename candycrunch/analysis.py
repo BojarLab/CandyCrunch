@@ -5587,9 +5587,9 @@ def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iteration
     X = np.where(np.isfinite(X), X, np.nanmedian(np.where(np.isfinite(X[fit]), X[fit], np.nan), axis = 0))
     sd = X[fit].std(axis = 0)
     Z = (X - X[fit].mean(axis = 0)) / np.where(sd > 0, sd, 1.0)
-    fold = np.random.default_rng(seed).integers(0, folds, len(Z))
+    fold = np.random.default_rng(seed).integers(0, folds, int(fit.sum()))
     held_scores = np.zeros(int(held.sum()))
-    Zh, Z, decoy, fold = Z[held], Z[fit], decoy[fit], fold[fit]
+    Zh, Z, decoy = Z[held], Z[fit], decoy[fit]
     jobs = [(_fold_model, (Z[fold != k], decoy[fold != k], fdr, iterations, c_pos, c_ratios, seed + k, signs), {}) for k in range(folds)]
     models = list((pool_map or map)(_run_job, jobs))
     out = np.empty(len(Z))

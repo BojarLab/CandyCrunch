@@ -2822,6 +2822,7 @@ def test_rescore_psms():
     held[::9] = True
     assert np.array_equal(rescore_psms(X, decoy, held = np.zeros(len(X), dtype = bool)), learned)
     with_held = rescore_psms(X, decoy, held = held)
+    assert np.array_equal(with_held[~held], rescore_psms(X[~held], decoy[~held]))
     noise = X.copy()
     noise[held] = rng.normal(5.0, 3.0, (int(held.sum()), 3))
     assert np.array_equal(rescore_psms(noise, decoy, held = held)[~held], with_held[~held])
