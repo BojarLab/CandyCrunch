@@ -2773,6 +2773,17 @@ def test_glcnac_galnac_oxonium_ratio():
     assert hexnac_oxonium_ratio({m126: 40.0, m138: 10.0, m144: 30.0, m168: 15.0}) < GALNAC_OXONIUM_RATIO
 
 
+def test_reporter_residues():
+    from candycrunch.analysis import OXONIUM_IONS, mono_attributes
+    from glycowork.motif.tokenization import composition_to_mass
+    # azidoacetyl residues derivatize as their parents (the azide has no H), aminoacetyl ones also cap the glycyl amine (two methyls, one acetyl)
+    for res, base, extra in [('HexNAz', 'HexNAc', (0, 0)), ('HexNGly', 'HexNAc', (2, 1)), ('Neu5Az', 'Neu5Ac', (0, 0)), ('Neu5Gly', 'Neu5Ac', (2, 1))]:
+        assert abs(mono_attributes[res]['mass'][res] - composition_to_mass({res: 1}) + 18.0105647) < 1e-4
+        assert (mono_attributes[res]['permethylated'][res], mono_attributes[res]['peracetylated'][res]) == (mono_attributes[base]['permethylated'][base] + extra[0], mono_attributes[base]['peracetylated'][base] + extra[1])
+    # the DTT-reduced reporter ions of fed PC-3 cells: HexNGly 219.0975, Neu5Gly 307.1136
+    assert abs(OXONIUM_IONS['HexNGly'] - 219.0975) < 1e-3 and abs(OXONIUM_IONS['Neu5Gly'] - 307.1136) < 1e-3 and abs(OXONIUM_IONS['HexNAz'] - 245.0880) < 1e-3
+
+
 def test_cc_survey_scans(tmp_path, monkeypatch):
     # A .cc leaves out the survey scans past the last MS2 and its margin, and keeps a run of survey scans alone, whose .cc reads back without spectra
     ms1 = (np.arange(20.0), np.full(20, 500.0, dtype = np.float32), np.full(20, 1000.0, dtype = np.float32), np.arange(21, dtype = np.int64))

@@ -382,11 +382,11 @@ def smiles_mono_attributes(label):
         ring = [ring_oxygen, anomeric]
         while step := [a for a in adjacency[ring[-1]] if a in cycle and a not in ring]:
             ring.append(step[0])
-        # every O-H and N-H is methylated but a sulfate's (a phosphate's charged oxygen counts as its OH); acetylation caps alcohols and free
+        # every O-H and N-H is methylated but a sulfate's (a phosphate's charged oxygen counts as its OH, an azide's charged nitrogen as nothing); acetylation caps alcohols and free
         # amines once, never an O or N next to a carbonyl, sulfonyl or phosphoryl group
         capped = {i for i in range(len(atoms)) if any(elements[o] in 'CSP' and any(elements[q] == 'O' and q != i and (o, q) in double
                                                                                      for q in adjacency[o]) for o in adjacency[i])}
-        methyls = [hydrogens[i] + (atoms[i][1] < 0) if elements[i] in 'ON' and not (elements[i] == 'O' and any(elements[o] == 'S' for o in adjacency[i]))
+        methyls = [hydrogens[i] + (atoms[i][1] < 0 and elements[i] == 'O') if elements[i] in 'ON' and not (elements[i] == 'O' and any(elements[o] == 'S' for o in adjacency[i]))
                    else 0 for i in range(len(atoms))]
         acetyls = [min(hydrogens[i], 1) if elements[i] in 'ON' and i not in capped and not atoms[i][1] else 0 for i in range(len(atoms))]
         acid = number[anomeric] == 2 and any(number.get(o) == 1 and any((o, q) in double for q in adjacency[o]) for o in adjacency[anomeric])
@@ -432,6 +432,12 @@ for base, isomer in {'Hex': 'Glc', 'HexNAc': 'GlcNAc', 'HexN': 'GlcN', 'dHex': '
         mono_attributes[base][prop] = generated[prop] | mono_attributes[base][prop]
 # inositol (GPI anchors) is a cyclitol without a ring oxygen and so without sugar cross-rings: only its residue, with the mass and derivatized groups of a Hex
 mono_attributes['Ins'] = {prop: {'Ins': values['Hex']} for prop, values in mono_attributes['Hex'].items()}
+# the metabolic chemical reporter residues of compositions (glycowork's REPORTER_RESIDUES: azidoacetyl sugars and the aminoacetyl ones their azides are reduced to), from one
+# stereoisomer each, as for the base residues above
+for _key, _isomer in {'HexNAz': 'GlcNAz', 'HexNGly': 'GlcNGly', 'Neu5Az': 'Neu5Az', 'Neu5Gly': 'Neu5Gly'}.items():
+    _generated = smiles_mono_attributes(_isomer)
+    _whole = next(f for f in _generated['mass'] if not f[0].isdigit())
+    mono_attributes[_key] = {prop: {_key if f == _whole else f: v for f, v in values.items()} for prop, values in _generated.items()}
 
 
 def derivatize_carboxyls(glycan, sialic_derivatization):
@@ -1310,7 +1316,7 @@ def update_global_mods(subg, global_mods, special_residues, amide_label = False)
         x == 'HexA' and map_to_basic(v, obfuscate_ptm = False).startswith(x)) for v in all_labels if len(v) > 1 and v not in CARBOXYL_LABELS)]
     if not present_specials:
         return subg_global_mods
-    own = [mod for mod, present in (('CO2', any(k in present_specials for k in ['Neu5Ac', 'Neu5Gc', 'GlcA', 'HexA', 'Kdn'])),
+    own = [mod for mod, present in (('CO2', any(k in present_specials for k in ['Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn'])),
                                     ('SO4', 'S' in present_specials), ('PO4', 'P' in present_specials)) if present]
     # with hydrogen shifts (radical activation), a residue's own loss can come with one too
     return subg_global_mods + own + [combine_global_mods([mod] + parse_global_mod(s)) for mod in own for s in HYDROGEN_SHIFTS if s in global_mods]
@@ -2553,7 +2559,7 @@ def get_initial_global_mods(nx_mono, charge, disable_global_mods = False, max_gl
     metals = DEFAULT_METAL_CATIONS if metal_cations is True else set(metal_cations or ())
     global_mods = [mod for mod in global_mods if mod not in charge_mods[np.sign(charge)] and (mod in metals or mod not in METAL_GLOBAL_MODS)]
     labels = [v for v in node_attributes(nx_mono, 'string_labels').values() if len(v) > 1]
-    special_mod_residues = ['Neu5Ac', 'Neu5Gc', 'GlcA', 'HexA', 'Kdn', 'S', 'P']
+    special_mod_residues = ['Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn', 'S', 'P']
     # residue by residue (the joined labels of Glc(a1-4)Ara contain GlcA), with every uronic acid (IdoA, GalA) as HexA and only phosphate
     # substituents (Man6P, GlcNAcOP) as P, not the P of Pen, Pse, Pyr or Prop; a derivatized carboxyl (derivatize_carboxyls) loses no CO2
     present_special_residues = [x for x in special_mod_residues if any(re.search(r'(\d|O)P(?![a-z])', v) if x == 'P' else x in v or (
@@ -2998,7 +3004,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
                 for combo in combinations_with_replacement(repeatable, n):
                     global_mods_dict[combine_global_mods(combo)] = sum(global_mods_dict[x] for x in combo)
         # per residue, as the joined labels of {'Hex': 2, 'Ac': 1} contain HexA; a sialic acid of known linkage (Neu5Ac_a2-6) too
-        if any(m.split('_')[0] in ['Neu5Ac', 'Neu5Gc', 'GlcA', 'HexA', 'Kdn'] for comp in all_comps for m in comp):
+        if any(m.split('_')[0] in ['Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn'] for comp in all_comps for m in comp):
             global_mods_dict['CO2'] = mono_attributes['Global']['mass']['CO2']
         if any('S' in comp for comp in all_comps):
             global_mods_dict['SO4'] = mono_attributes['Global']['mass']['SO4']
@@ -3179,7 +3185,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
                         # whole ('M' on a peptide) or in part ('B Hex(1)/Neu5Ac(1)', '02A Neu5Ac'), not in those it lost
                         residues = {r.split('(')[0].split('_')[0] for i, (piece, *_) in enumerate(label[1:] if is_glycopeptide else [label])
                                     if not piece.startswith('loss of') for r in (all_comps[i] if piece == 'M' else piece.split(' ')[1].split('/'))}
-                        if not (residues & {'Neu5Ac', 'Neu5Gc', 'GlcA', 'HexA', 'Kdn'} if gmod == 'CO2' else 'S' in residues if gmod == 'SO4' else
+                        if not (residues & {'Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn'} if gmod == 'CO2' else 'S' in residues if gmod == 'SO4' else
                                 any(r == 'P' or r.endswith('P') for r in residues)):
                             continue
                     if nc + 1 <= max_cleavages:
@@ -4334,7 +4340,7 @@ def rank_glycopeptide_compositions(peptide, compositions, fragment_masses, inten
         # these isobars; Fuc and Hex oxonium ions are too rare (0 and 64% in HCD) to count. With candidates from the reader's precursor m/z at isotope errors
         # -1..+2 (1,206 spectra, 51 of them still on a 13C peak) the identified glycan came first in 0.948, against 0.890 by the isotope error alone and 0.865 by
         # explained share alone; the isotope penalty scanned 0-0.3 (0.05: 0.911, 0.1: 0.931, 0.2: 0.948, 0.3: 0.953, the 13C-picked spectra 0.745 from 0.1 on)
-        sialic = [r for r in ('Neu5Ac', 'Neu5Gc') if comp.get(r)]
+        sialic = [r for r in ('Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly') if comp.get(r)]
         found = [check_masses(np.union1d(observed, raw_top), np.array([mono_attributes[r]['mass'][r] + PROTON_MASS - d for d in (0, WATER_MASS)]), np.minimum(
             mass_threshold, (mono_attributes[r]['mass'][r] + PROTON_MASS) * mass_threshold_ppm / 1e6) if mass_threshold_ppm else mass_threshold).any() for r in sialic]
         evidence = float(np.mean(found)) if sialic else 1.0
@@ -5025,6 +5031,13 @@ OXONIUM_IONS = {
     'Hex2HexNAc': _oxonium_mass(['Hex', 'Hex', 'HexNAc']),
     'Neu5AcHexHexNAc': _oxonium_mass(['Neu5Ac', 'Hex', 'HexNAc']),
     'Neu5GcHexHexNAc': _oxonium_mass(['Neu5Gc', 'Hex', 'HexNAc']),
+    # metabolic chemical reporters: azidoacetyl sugars, and the aminoacetyl ones a thiol or phosphine reduces them to
+    'HexNAz': _oxonium_mass(['HexNAz']),
+    'HexNGly': _oxonium_mass(['HexNGly']),
+    'Neu5Az': _oxonium_mass(['Neu5Az']),
+    'Neu5Az-H2O': _oxonium_mass(['Neu5Az'], [WATER_MASS]),
+    'Neu5Gly': _oxonium_mass(['Neu5Gly']),
+    'Neu5Gly-H2O': _oxonium_mass(['Neu5Gly'], [WATER_MASS]),
 }
 PEAK_COLORS = {'oxonium': 'b2', 'backbone_n': 'a0', 'backbone_c': 'a2',
                'glycopeptide': 'b1', 'glycan': 'b1'}
