@@ -1278,7 +1278,7 @@ def mz_order(mzs, rts, charges, compositions):
     return ranks
 
 
-ACIDIC_RESIDUES = {'Neu5Ac', 'Neu5Gc', 'Kdn', 'S', 'P', 'HexA'}
+ACIDIC_RESIDUES = {'Neu5Ac', 'Neu5Gc', 'Kdn', 'S', 'P', 'HexA', 'Neu5Az', 'Neu5Gly'}
 
 
 def acidic_count(composition):

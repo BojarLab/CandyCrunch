@@ -28,7 +28,7 @@ classifiers = [
 keywords = ["glycomics", "glycans", "mass spectrometry", "LC-MS/MS", "deep learning", "glycoproteomics"]
 requires-python = ">=3.11"
 dependencies = [
-    "glycowork>=1.12.0",
+    "glycowork>=1.12.1",
     "networkx",
     "scipy",
     "threadpoolctl",
@@ -40,7 +40,7 @@ dependencies = [
     "pandas>=2.2.2",
     "zstandard; python_version < '3.14'",
     "openpyxl",
-    "viscose>=0.3.3",
+    "viscose>=0.4.1",
     "glycorender",
 ]
 
@@ -54,7 +54,7 @@ Data = "https://doi.org/10.5281/zenodo.7940046"
 [project.optional-dependencies]
 # (PySide6 6.12.0 drops a reference to None in every call of a method returning None, which kills Python 3.11 after a few thousand calls; None is immortal from 3.12)
 gui = ["PySide6-Essentials>=6.7,!=6.12.0; python_version < '3.12'", "PySide6-Essentials>=6.7; python_version >= '3.12'"]
-train = ["glycowork[ml]>=1.12.0", "torchmetrics"]
+train = ["glycowork[ml]>=1.12.1", "torchmetrics"]
 
 [project.scripts]
 candycrunch_predict = "candycrunch.cli:main"
