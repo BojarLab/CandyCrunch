@@ -4341,8 +4341,9 @@ def pair_spectra(df, max_scans = 30, ppm = 10.0):
     | Returns the HCD scans of df (all scans but the electron-activated ones in a run without HCD; the electron-activated ones, unpaired, in a run of nothing else), with their
     | partners' peaks, activation, analyzer, and scan number in paired_peak_d, paired_activation, paired_analyzer, and paired_scan; a run whose electron-activated scans come
     | before their HCD scans (more HCD scans find a partner within max_scans before than after) is paired backwards, each HCD scan with the nearest earlier one. In a run whose
-    | HCD scans come at two collision energies, a precursor fragmented at both is one row, its scan at the higher energy, with its scan at the lower one in stepped_peak_d,
-    | stepped_scan, and stepped_collision_energy (the nearest such scan of its precursor within max_scans either way)
+    | HCD scans come at two or three collision energies, a precursor fragmented at the lowest and the highest is one row, its scan at the highest energy, with its scan at the
+    | lowest in stepped_peak_d, stepped_scan, and stepped_collision_energy (the nearest such scan of its precursor within max_scans either way); a scan at the middle energy
+    | of three stays a row of its own
     """
     df = df.dropna(subset = ['precursor_charge']).sort_values('scan')
     # Survey scans stay with the reader's table: pandas compares attrs when runs are concatenated, which raises on the arrays of different runs
@@ -4356,12 +4357,16 @@ def pair_spectra(df, max_scans = 30, ppm = 10.0):
     hcd = (hcd[hcd['activation'].eq('HCD')] if hcd['activation'].eq('HCD').any() else hcd).copy()
     # A method that fragments each precursor by HCD at two collision energies (the oxonium-triggered 33% and 20% scans of the PXD035158 mouse brain runs, the 20% scan 1-3 scans
     # after its 33% one; the 30% and 20% scans of PXD080194's stepped HILIC runs) gives the precursor one row, its scan at the higher energy, which keeps the nearest scan of its
-    # precursor at the lower energy within max_scans either way; runs of one energy, and energy series of more (MSV000091172's 5-50% cycles), stay as they are
+    # precursor at the lower energy within max_scans either way. A method of three energies (the 20, 30, and 35% scans of every precursor in the Larson lab's GAG glycopeptide
+    # runs, PXD033230 and PXD024230) pairs its highest with its lowest, where the linkage-region Y ladder of a GAG glycopeptide is richest (3.9 Y0-Y4 ions a scan at 20%, 2.4
+    # at 30%, 1.5 at 35%; the richest in 151 of 167 curated bikunin precursors), and keeps the middle scan as a row of its own: in GAG search, curated scans
+    # called 78 -> 80 (mother) and 20 -> 21 (patient), scans read at 1% 536 -> 680 and 105 -> 120. Runs of one energy, and energy series of more (MSV000091172's 5-50% cycles),
+    # stay as they are
     energy = pd.to_numeric(hcd['collision_energy'], errors = 'coerce') if 'collision_energy' in hcd else pd.Series(np.nan, index = hcd.index)
     levels = np.sort(energy.dropna().unique())
     stepped = {}
-    if len(levels) == 2 and hcd['activation'].eq('HCD').all():
-        low, high = hcd[energy.eq(levels[0])], hcd[energy.eq(levels[1])]
+    if len(levels) in (2, 3) and hcd['activation'].eq('HCD').all():
+        low, high = hcd[energy.eq(levels[0])], hcd[energy.eq(levels[-1])]
         h_scan, h_mz, h_z = high['scan'].values, high['m/z'].values, high['precursor_charge'].values
         for i, scan, mz, z in zip(low.index, low['scan'].values, low['m/z'].values, low['precursor_charge'].values):
             near = [j for j in range(np.searchsorted(h_scan, scan - max_scans), np.searchsorted(h_scan, scan + max_scans, side = 'right'))
@@ -8388,14 +8393,30 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     # cosine of at least library_thresh. It also takes that row's composition: its own is often an isobaric alternative (Hex4HexNAc4S1 for Man7)
     if library_thresh is not None:
         cats = smoothed_category_predictions
-        vecs = np.zeros((len(cats), 3001), dtype = np.float32)
-        for k, peaks in enumerate(cats['peak_d']):
-            for m, x in peaks.items() if isinstance(peaks, dict) else []:
-                vecs[k, int(round(min(max(m, 0), 3000)))] += x
-        vecs = np.sqrt(vecs)
-        vecs /= np.linalg.norm(vecs, axis = 1, keepdims = True) + 1e-12
         named = np.array([bool(p) and isinstance(t, str) for p, t in zip(cats['predictions'], cats['top1_pred'])], dtype = bool)
         in_library = named & np.array([isinstance(t, str) and in_classes(t, classes) for t in cats['top1_pred']], dtype = bool)
+        unnamed = ~named & np.array([isinstance(p, dict) for p in cats['peak_d']], dtype = bool)
+        # (the vectors of the library rows and the rows without a structure only, each kept as its nonzero bins: one dense float32 row of 3001 bins for every
+        # row ran a batch of tens of thousands of rows out of memory, as the square root and the normalization each copied the GB-sized matrix)
+        peak_ds, bins, weights = list(cats['peak_d']), [np.zeros(0, dtype = np.intp)] * len(cats), [np.zeros(0, dtype = np.float32)] * len(cats)
+        for k in np.flatnonzero(in_library | unnamed):
+            vec = np.zeros((1, 3001), dtype = np.float32)
+            for m, x in peak_ds[k].items() if isinstance(peak_ds[k], dict) else []:
+                vec[0, int(round(min(max(m, 0), 3000)))] += x
+            bins[k] = np.flatnonzero(vec[0])
+            vec = np.sqrt(vec)
+            vec /= np.linalg.norm(vec, axis = 1, keepdims = True) + 1e-12
+            weights[k] = vec[0, bins[k]]
+        sizes = np.array([len(b) for b in bins], dtype = np.intp)
+        offsets, bins, weights = np.cumsum(sizes) - sizes, np.concatenate([np.zeros(0, dtype = np.intp)] + bins), np.concatenate([np.zeros(0, dtype = np.float32)] + weights)
+
+        def dense(rows):
+            # (rows as the dense float32 vectors they were, so that their cosines stay bit for bit those of the full matrix)
+            n = sizes[rows]
+            at = np.repeat(offsets[rows] - np.cumsum(n) + n, n) + np.arange(n.sum())
+            out = np.zeros((len(rows), 3001), dtype = np.float32)
+            out[np.repeat(np.arange(len(rows)), n), bins[at]] = weights[at]
+            return out
         # (the file labels as a NumPy array: indexing a string extension array row by row took 60 ms a row)
         mzs, charges, files = cats.index.values.astype(float), cats['charge'].abs().values, cats['condition_label'].to_numpy(dtype = object)
         top1, predictions, compositions = list(cats['top1_pred']), list(cats['predictions']), list(cats['composition'])
@@ -8403,10 +8424,10 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         lib = np.flatnonzero(in_library)
         lib = lib[np.argsort(mzs[lib], kind = 'stable')]
         lib_mzs = mzs[lib]
-        for k in np.flatnonzero(~named & np.array([isinstance(p, dict) for p in cats['peak_d']], dtype = bool)):
+        for k in np.flatnonzero(unnamed):
             near = np.sort(lib[np.searchsorted(lib_mzs, mzs[k] - mass_tolerance - 1e-6):np.searchsorted(lib_mzs, mzs[k] + mass_tolerance + 1e-6, side = 'right')])
             hits = near[(np.abs(mzs[near] - mzs[k]) <= mass_tolerance) & (charges[near] == charges[k]) & (files[near] != files[k])]
-            sims = vecs[hits] @ vecs[k]
+            sims = dense(hits) @ dense(np.array([k]))[0]
             if len(hits) and sims.max() >= library_thresh:
                 j = hits[np.argmax(sims)]
                 top1[k], predictions[k], compositions[k] = top1[j], [cats['predictions'].iloc[j][0]], compositions[j]

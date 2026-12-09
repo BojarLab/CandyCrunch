@@ -2712,6 +2712,12 @@ def test_mass_spec_helpers_from_glycopeptide_search():
     assert paired.loc[1, 'stepped_collision_energy'] == 20.0 and paired.loc[[2, 4, 5], 'stepped_scan'].isna().all()
     # A run of one energy keeps every scan
     assert pair_spectra(df.assign(collision_energy = 33.0))['stepped_scan'].isna().all()
+    # A precursor fragmented at three energies is its highest-energy scan with its lowest beside it, and its middle-energy scan a row of its own
+    df = pd.DataFrame({'scan': [1, 2, 3, 4], 'm/z': [500.0, 500.001, 500.0, 700.0], 'precursor_charge': [2, 2, 2, 2], 'activation': ['HCD'] * 4, 'analyzer': ['orbitrap'] * 4,
+                       'collision_energy': [20.0, 30.0, 35.0, 35.0], 'peak_d': [{1.0: 1.0}, {2.0: 2.0}, {3.0: 3.0}, {4.0: 4.0}]})
+    paired = pair_spectra(df).set_index('scan')
+    assert paired.index.tolist() == [2, 3, 4] and paired.loc[3, 'stepped_scan'] == 1 and paired.loc[3, 'stepped_collision_energy'] == 20.0
+    assert paired.loc[[2, 4], 'stepped_scan'].isna().all()
 
 
 def test_core_fucose_ratio():
