@@ -236,7 +236,7 @@ def averaged_precursor_mz(ms1, rt, mz, charge, averaged = 6, isotope_spacing = I
 
 
 def refine_precursor_mz(ms1, mzs, rts, scans, refine, mz_tolerance = 0.3, isotope_tolerance = 0.25, min_explained = 0.7, charges = None, isolation_mz = False,
-                        max_lighter = None, walk_charges = (1, 2), survey_scans = 0):
+                        max_lighter = None, walk_charges = (1, 2), survey_scans = 0, charge_from_walk = False):
     """moves precursor m/z values the instrument never refined onto the monoisotopic centroid of their survey scan\n
    | Arguments:
    | :-
@@ -257,7 +257,9 @@ def refine_precursor_mz(ms1, mzs, rts, scans, refine, mz_tolerance = 0.3, isotop
    | max_lighter (float): a lighter peak only counts as the monoisotopic peak if it is at most this many times as intense as the trigger peak; default:None (any)
    | walk_charges (tuple): the charges whose isotope spacings a precursor without a charge state walks, in this order; default:(1, 2)
    | survey_scans (int): with header charges and not isolation_mz, the survey scans on either side of the trigger scan read as it is, which must
-   |                     agree on a walk by half their trigger signal; default:0 (the trigger scan alone)\n
+   |                     agree on a walk by half their trigger signal; default:0 (the trigger scan alone)
+   | charge_from_walk (bool): whether a precursor without a charge state takes the charge (2 or more) whose isotope spacing it walked down, written into
+   |                          charges; default:False\n
    | Returns:
    | :-
    | (1) a list of refined precursor m/z values
@@ -328,6 +330,10 @@ def refine_precursor_mz(ms1, mzs, rts, scans, refine, mz_tolerance = 0.3, isotop
             if mono != k:
                 break
         walked[i] = mono != k
+        # On TOF tolerances a walk at the spacing of z >= 2 is that envelope's charge, which a charge-less spectrum otherwise lacks (as the apex of its
+        # ion's cluster it left the cluster without the charge its other spectra carry, and the cluster was lost)
+        if charge_from_walk and walked[i] and z > 1 and not charges[i]:
+            charges[i] = z
         # Ion-trap centroids jitter between scans, so average the monoisotopic centroid over the neighboring survey scans, within the isotope tolerance (an
         # orbitrap or TOF neighbor's nearest centroid up to 0.2 away is often another ion: walked glycopeptide precursors moved by up to 120 ppm)
         pos, wts = [], []
@@ -355,7 +361,7 @@ def refine_tof_precursors(ms1, mzs, rts, scans, charges):
    | mzs (list): precursor m/z values (Bruker's monoisotopic m/z where it has a charge state)
    | rts (list): retention time of each MS2 spectrum
    | scans (list): index of each MS2 spectrum's survey frame, -1 if there was none
-   | charges (list): Bruker's charge state of each precursor (None if undetermined)\n
+   | charges (list): Bruker's charge state of each precursor (None if undetermined); one walked down its isotopes without one takes the walk's charge\n
    | Returns:
    | :-
    | (1) a list of precursor m/z values
@@ -366,7 +372,7 @@ def refine_tof_precursors(ms1, mzs, rts, scans, charges):
     # peak whose isotope envelope explains it: the walk of refine_precursor_mz at the header charge with TOF tolerances (as for Bruker HCT headers, as the
     # 3-4 Da PASEF isolation window holds the whole envelope, so no spectrum is dropped), and every other precursor keeps Bruker's m/z
     refined, drop = refine_precursor_mz(ms1, mzs, rts, scans, [True] * len(mzs), mz_tolerance = 0.02, isotope_tolerance = 0.02, charges = charges,
-                                        isolation_mz = True)
+                                        isolation_mz = True, walk_charges = (1, 2, 3), charge_from_walk = True)
     out = [r if not z or abs(r - m) > ISOTOPE_SPACING / z / 2 else m for r, m, z in zip(refined, mzs, charges)]
     # The intensity is the precursor's isotope envelope (M to M+3, within 20 ppm) in its survey frame: Bruker's per-precursor intensity belongs to one
     # ion mobility feature, so precursors of one peak picked at different mobilities from one frame differ up to 20-fold, which split chromatographic peaks
@@ -550,14 +556,17 @@ def process_mzML_stack(filepath, num_peaks = 1000,
            np.concatenate([[0], np.cumsum([len(m) for m in ms1_mzs], dtype = np.int64)]))
     if detected_ms1_trap == 'tof' and tims:
         df_out['m/z'], drop, tof_intensities = refine_tof_precursors(ms1, mzs, rts, ms1_scans, charges)
+        df_out['precursor_charge'] = charges
         if intensity:
             df_out['intensity'] = tof_intensities
     elif detected_ms1_trap == 'tof':
         # Other TOF headers give the isolation target (Agilent, Bruker) or the survey peak (SCIEX, Waters), off its recalibrated survey centroid by up to ~30 ppm
         # (Waters' set mass 8 ppm in pwiz's test run), so every precursor moves onto the strongest centroid within 0.05 m/z and walks its isotopes at the
-        # header charge with TOF tolerances
+        # header charge with TOF tolerances; one without a charge state walks the 3+ spacing too (resolved at 0.02 m/z, unlike on an ion trap) and takes
+        # the walk's charge
         df_out['m/z'], drop = refine_precursor_mz(ms1, mzs, rts, ms1_scans, [True] * len(mzs), mz_tolerance = 0.05, isotope_tolerance = 0.02, charges = charges,
-                                                  isolation_mz = True)
+                                                  isolation_mz = True, walk_charges = (1, 2, 3), charge_from_walk = True)
+        df_out['precursor_charge'] = charges
     elif not any(thermo) and detected_ms1_trap in ('linear', 'amazon'):
         # Bruker and Agilent ion traps give the isolation target as precursor m/z, also with a charge state, so every precursor is refined as from their
         # mzXML and .d files
@@ -911,7 +920,7 @@ def process_mzdata_stack(filepath, num_peaks = 1000, intensity = False, extract_
         # The precursor m/z is the isolation target, so every precursor moves onto the strongest survey centroid within 0.05 m/z and walks its isotopes at the
         # header charge with TOF tolerances, as for TOF mzML
         refined, drop = refine_precursor_mz(ms1, mzs, rts, ms1_scans, [True] * len(mzs), mz_tolerance = 0.05, isotope_tolerance = 0.02, charges = charges,
-                                            isolation_mz = True)
+                                            isolation_mz = True, walk_charges = (1, 2, 3), charge_from_walk = True)
     elif trap == 'linear':
         # Ion traps other than Thermo's give the isolation target too, refined as from their mzML
         refined, drop = refine_precursor_mz(ms1, mzs, rts, ms1_scans, [True] * len(mzs), mz_tolerance = 0.6, min_explained = 0.3, charges = charges,
@@ -1144,6 +1153,7 @@ def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
         details.append(('tof', frames[frame_id][1], abs(energy) if energy is not None else None, iso_width, scan_low, mzs[-1]))
     df_out = pd.DataFrame({'m/z': mzs, 'peak_d': peak_ds, 'RT': rts, 'precursor_charge': charges}).assign(**{c: [d[k] for d in details] for k, c in enumerate(SPECTRUM_DETAILS)})
     df_out['m/z'], drop, intensities = refine_tof_precursors(ms1, mzs, rts, ms1_scans, charges)
+    df_out['precursor_charge'] = charges
     if intensity:
         df_out['intensity'] = intensities
     df_out['scan'], df_out['activation'], df_out['ion_mobility'] = scans, ['CID'] * len(df_out), mobilities
@@ -1263,7 +1273,7 @@ def process_yep_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
     return df_out
 
 
-def process_masshunter_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, spectra = None, mz_tolerance = 0.05, walk_charges = (1, 2),
+def process_masshunter_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, spectra = None, mz_tolerance = 0.05, walk_charges = (1, 2, 3),
                              charge_1 = False):
     """function extracting all MS/MS spectra from an Agilent MassHunter .d folder (Q-TOF; AcqData with MSScan.bin and MSPeak.bin)\n
    | Arguments:
@@ -1274,7 +1284,7 @@ def process_masshunter_stack(filepath, num_peaks = 1000, intensity = False, extr
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False
    | spectra (iterable): the spectra of another Q-TOF reader (dicts as read_masshunter yields them, read_baf's, read_tsf's, read_waters'), to process instead of the folder's; default:None
    | mz_tolerance (float): how far from its header m/z the survey centroid of a precursor may lie; default:0.05
-   | walk_charges (tuple): the isotope spacings walked for precursors without a charge state, as in refine_precursor_mz; default:(1, 2)
+   | walk_charges (tuple): the isotope spacings walked for precursors without a charge state, which take the walk's charge, as in refine_precursor_mz; default:(1, 2, 3)
    | charge_1 (bool): whether a header charge of 1 is one the instrument determined (kept) rather than its default (undetermined); default:False\n
    | Returns:
    | :-
@@ -1321,7 +1331,8 @@ def process_masshunter_stack(filepath, num_peaks = 1000, intensity = False, extr
            np.concatenate([[0], np.cumsum([len(m) for m in ms1_mzs], dtype = np.int64)]))
     # The precursor m/z is the isolation target (Waters: the DDA set mass), refined from the survey scan with TOF tolerances as for other TOF mzML
     df_out['m/z'], drop = refine_precursor_mz(ms1, mzs, rts, ms1_scans, [True] * len(mzs), mz_tolerance = mz_tolerance, isotope_tolerance = 0.02, charges = charges,
-                                              isolation_mz = True, walk_charges = walk_charges)
+                                              isolation_mz = True, walk_charges = walk_charges, charge_from_walk = True)
+    df_out['precursor_charge'] = charges
     df_out = df_out[~drop].reset_index(drop = True)
     df_out['header_shift'] = df_out['header_shift'] - df_out['m/z']
     df_out.attrs['detected_mode'] = detected_mode
@@ -1395,7 +1406,8 @@ def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
    | :-
-   | Returns a pandas dataframe of spectra with m/z, peak dictionary, retention time, charge (SCIEX stores none), intensity if True, scan (the native ID
+   | Returns a pandas dataframe of spectra with m/z, peak dictionary, retention time, charge (SCIEX stores none; a precursor walked down its isotopes
+   | takes the walk's), intensity if True, scan (the native ID
    | msconvert gives the spectrum), activation and the SPECTRUM_DETAILS as in process_mzML_stack (of them analyzer, scan window lower limit and
    | header_shift), from the profile spectra centroided as TOF data
    """
@@ -1423,7 +1435,8 @@ def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms
             # The precursor intensity is the survey peak's height IDA chose it by, else the summed survey centroids within 1.5 m/z
             intensities.append(scan['precursor']['i'] if scan['precursor']['i'] > 0 else
                                float(ms1_ints[-1][(ms1_mzs[-1] >= mz - 1.5) & (ms1_mzs[-1] < mz + 1.5)].sum()) if ms1_mzs else np.nan)
-    df_out = pd.DataFrame({'m/z': mzs, 'peak_d': peak_ds, 'RT': rts, 'precursor_charge': [None] * len(mzs)})
+    charges = [None] * len(mzs)
+    df_out = pd.DataFrame({'m/z': mzs, 'peak_d': peak_ds, 'RT': rts, 'precursor_charge': charges})
     if intensity:
         df_out['intensity'] = intensities
     # A Q-TOF collision cell is beam-type CID, which the mzML of such runs names as such and the pipeline reads as HCD; a ZenoTOF's EAD scans are ECD
@@ -1434,7 +1447,8 @@ def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms
            np.concatenate([[0], np.cumsum([len(m) for m in ms1_mzs], dtype = np.int64)]))
     # SCIEX's precursor m/z is the survey peak IDA fragmented (its centroid here within 0.4 ppm), refined with TOF tolerances as for other TOF mzML
     df_out['m/z'], drop = refine_precursor_mz(ms1, mzs, rts, ms1_scans, [True] * len(mzs), mz_tolerance = 0.05, isotope_tolerance = 0.02,
-                                              charges = [None] * len(mzs), isolation_mz = True, walk_charges = (1, 2, 3))
+                                              charges = charges, isolation_mz = True, walk_charges = (1, 2, 3), charge_from_walk = True)
+    df_out['precursor_charge'] = charges
     df_out = df_out[~drop].reset_index(drop = True)
     df_out['header_shift'] = df_out['header_shift'] - df_out['m/z']
     # The polarity of a .wiff scan is not decoded (no negative-mode run was at hand), so the ion mode is the one wrap_inference is given

@@ -1937,8 +1937,9 @@ def test_waters_raw(tmp_path):
     assert [s['scan'] for s in candycrunch.utils.read_waters(str(folder), peaks = False)] == ['function=1 process=0 scan=1', 'function=2 process=0 scan=1',
                                                                                              'function=2 process=0 scan=2']
     df = load_spectra_filepath(str(folder), extract_ms1 = True)
-    # The 3+ precursor walks down its isotopes from the 13C peak, the 1+ one is found 0.06 below its set mass; MassLynx stores no charge states
-    assert np.allclose(df['m/z'], [965.844, 675.36], atol = 1e-4) and df['precursor_charge'].isna().all()
+    # The 3+ precursor walks down its isotopes from the 13C peak and takes the walk's charge, the 1+ one is found 0.06 below its set mass; MassLynx stores no
+    # charge states
+    assert np.allclose(df['m/z'], [965.844, 675.36], atol = 1e-4) and df['precursor_charge'].iloc[0] == 3 and pd.isna(df['precursor_charge'].iloc[1])
     # Continuum points are calibrated and centroided (calibrated centroids are not calibrated again); the lock mass function is no survey scan
     assert sorted(df['peak_d'][0]) == pytest.approx(fragments, abs = 1e-3) and list(df['peak_d'][0].values()) == pytest.approx([280] * 3)
     assert len(df.attrs['ms1'][0]) == 1 and not np.any(np.abs(df.attrs['ms1'][1] - 554.2615) < 0.01) and df.attrs['ms1'][1][0] == pytest.approx(675.36, abs = 1e-4)
