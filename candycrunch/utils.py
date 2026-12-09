@@ -882,7 +882,7 @@ WIFF_SCAN = np.dtype({'names': ['offset', 'size', 'rt', 'tic', 'base_peak', 'bas
 
 
 def read_wiff(filepath):
-    """iterates over the scans of a SCIEX .wiff file (Analyst, information-dependent acquisition on a TripleTOF or QSTAR), from the .wiff.scan beside it\n
+    """iterates over the scans of a SCIEX .wiff file (Analyst or SCIEX OS, information-dependent acquisition on a TripleTOF, QSTAR, or ZenoTOF), from the .wiff.scan beside it\n
    | Arguments:
    | :-
    | filepath (string): absolute path to the .wiff file\n
@@ -890,7 +890,8 @@ def read_wiff(filepath):
    | :-
    | Yields a dict per scan: scan (its row in the scan index), cycle and experiment (1-based, as SCIEX and pwiz number them), ms_level, rt (min), peaks
    | ((n, 2) array of centroid m/z and intensity), precursor (mz and i of the survey peak IDA chose, None for survey scans) and scan_low (the lower end
-   | of the experiment's mass range); dependent scans without a precursor are skipped
+   | of the experiment's mass range) and activation (ECD for electron-activated dissociation, HCD for the collision cell, None for survey scans);
+   | dependent scans without a precursor are skipped
    """
     name = os.path.basename(filepath)
     if not os.path.exists(filepath + '.scan'):
@@ -924,6 +925,10 @@ def read_wiff(filepath):
     bin_ns = struct.unpack_from('<d', sample['TDCInfo'], 32)[0]
     summed = [struct.unpack_from('<I', headers[e], 56)[0] for e in range(n_exp)]
     scan_low = [struct.unpack_from('<d', headers[e], 66)[0] for e in range(n_exp)]
+    # A ZenoTOF names the fragmentation of an electron-activated product ion experiment in its ExperimentTOFEx ('EAD Simultaneous Trapping'), read as ECD
+    # for its radical fragments, as msconvert's EAD term is; every other product ion scan is beam-type CID
+    tof_ex = {int(m.group(1)): v for k, v in streams.items() if (m := re.match(r'MethodSubtree/Method1/DeviceMethod\d+/Period0/Experiment(\d+)/ExperimentTOFEx$', k))}
+    activation = [None] + ['ECD' if 'EAD' in tof_ex.get(e, b'').decode('utf-16-le', 'ignore') else 'HCD' for e in range(1, n_exp)]
     # TOF calibration m/z = (A (t - t0))^2, t in ns: a default (A, t0) at byte 32, then a count and, where the instrument recalibrated each scan (TripleTOF
     # survey and product ion scans each have their own), one (A, t0, int32) per scan of the index
     calibration = sample['TOFCalibrationData']
@@ -985,7 +990,7 @@ def read_wiff(filepath):
             # The profile is centroided as TOF data (points evenly spaced in sqrt(m/z)); survey scans keep their TIMS_MS1_PEAKS most intense centroids
             peaks = centroid_tof((a * (t - t0)) ** 2, point_ints[bounds[k - k0]:bounds[k - k0 + 1]], max_peaks = None if experiment else TIMS_MS1_PEAKS)
             yield dict(scan = row, cycle = cycle + 1, experiment = experiment + 1, ms_level = 2 if experiment else 1, rt = float(scans['rt'][row]) / 60000,
-                       peaks = peaks, precursor = precursor, scan_low = scan_low[experiment])
+                       peaks = peaks, precursor = precursor, scan_low = scan_low[experiment], activation = activation[experiment])
 
 
 def read_baf(folder, peaks = True):

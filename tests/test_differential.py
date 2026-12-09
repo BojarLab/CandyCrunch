@@ -117,6 +117,9 @@ def test_compare_three_groups_and_errors():
     # Tukey's tests for the significant glycans
     posthoc = result['posthoc'][GLYCANS[0]]
     assert len(posthoc) == 3 and posthoc.set_index(['group1', 'group2']).loc[('a', 'c'), 'reject']
+    # and each pair of groups by the two-group test, as comparing only their runs gives it
+    assert list(result['pairwise']) == [('a', 'b'), ('a', 'c'), ('b', 'c')] and not compare_groups(df, {run: run[0] for run in runs[:6]})['pairwise']
+    assert result['pairwise'][('a', 'c')]['table'].equals(compare_groups(df, {run: run[0] for run in runs if run[0] != 'b'})['table'])
     # runs without a group are left out
     assert sum(map(len, compare_groups(df, {**{run: run[0] for run in runs}, 'a0': ''})['members'].values())) == 8
     with pytest.raises(ValueError, match = 'two groups'):
@@ -206,4 +209,8 @@ def test_gui_compare_three_groups():
     tab.show_result(result)
     tab.select_row(result['table']['Glycan'].tolist().index(GLYCANS[0]))
     assert tab.tabs.isTabVisible(2) and tab.posthoc.rowCount() == 3 and tab.posthoc.item(0, 0).text() in 'abc'
+    # the volcano plot shows the ANOVA, or a pair of groups chosen above it, with the glycan selected ringed
+    assert [tab.pair.itemText(i) for i in range(tab.pair.count())] == ['All groups (ANOVA)', 'b vs a', 'c vs a', 'c vs b'] and not tab.glycowork_volcano.isEnabled()
+    tab.pair.setCurrentIndex(2)
+    assert tab.shown() is result['pairwise'][('a', 'c')] and tab.glycowork_volcano.isEnabled() and len(tab.volcano.canvas.rings) == 1
     tab.shutdown()

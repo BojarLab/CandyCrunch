@@ -1632,13 +1632,18 @@ def test_bruker_mzxml(tmp_path):
 
 
 def test_run_activation_in_tables(tmp_path):
-    # A run's table names its fragmentation (most frequent activation), alone and in a batch, as the app annotates its spectra with it
+    # A run's table names its fragmentation (most frequent activation) and fragment tolerance (the analyzer's, or the user's), alone and in a batch, as
+    # the app annotates its spectra with them; each row its MS2 scans (as many as its spectra) and its absolute abundance, of which rel_abundance is a share
     run = BASE_DIR / 'packaging' / 'self_test.mzML'
-    assert wrap_inference(str(run), 'O').attrs['activation'] == 'CID'
+    df = wrap_inference(str(run), 'O')
+    ratio = df['abundance'] / df['rel_abundance']
+    assert df.attrs['activation'] == 'CID' and all(isinstance(s, list) and len(s) == n for s, n in zip(df['scans'], df['num_spectra'])) and np.allclose(ratio, ratio.iloc[0])
+    assert wrap_inference(str(run), 'O', fragment_tolerance = 0.3).attrs['fragment_tolerance'] == (0.3, None)
     for name in ('a.mzML', 'b.mzML'):
         (tmp_path / name).write_bytes(run.read_bytes())
-    _, tables = wrap_inference_batch([str(tmp_path / 'a.mzML'), str(tmp_path / 'b.mzML')], 'O', intra_cat_thresh = 1.0)
-    assert [t.attrs['activation'] for t in tables.values()] == ['CID', 'CID']
+    _, tables = wrap_inference_batch([str(tmp_path / 'a.mzML'), str(tmp_path / 'b.mzML')], 'O', intra_cat_thresh = 1.0, fragment_ppm = 300)
+    assert [t.attrs['activation'] for t in tables.values()] == ['CID', 'CID'] and [t.attrs['fragment_tolerance'] for t in tables.values()] == [(1.5, 300)] * 2
+    assert all(all(len(s) == n for s, n in zip(t['scans'], t['num_spectra'])) and 'abundance' in t.columns for t in tables.values())
 
 
 def test_mzxml_without_ms2_or_rt(tmp_path):

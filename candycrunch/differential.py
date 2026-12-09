@@ -54,10 +54,10 @@ def compare_groups(features, groups, pairs = None, motifs = False, transform = N
    | impute (bool): replace zeros by glycowork's biosynthetic imputation; default:True
    | min_samples (float): share of runs a glycan has to be found in to be tested; default:0.1
    | covariates (dict): a nuisance variable of each run, {run: value}, or several as {name: {run: value}} (such as secretor status, sex, age or batch; values that are all numbers are a slope, anything else a factor); the groups are compared within them; every compared run needs a value; not with pairs; default:None
-      | include_flagged (bool or list): compare flagged features too (see abundance_table): True all of them, a list those all of whose flags it names; default:False\n
+   | include_flagged (bool or list): compare flagged features too (see abundance_table): True all of them, a list those all of whose flags it names; default:False\n
    | Returns:
    | :-
-   | Returns a dictionary: groups (in order), members ({group: runs}), left_out (runs without glycan signal, and their pairs), paired, covariates ({name: {run: value}}), motifs, include_flagged, table (glycowork's results, plus 'Mean in <group>' columns of measured abundance, 'Found in' (runs per group) and, for glycans, the number of features in each row), posthoc ({glycan: Tukey's table}, three or more groups), values (measured abundance in % per row and run, before imputation), input (the abundance table of the runs compared), test, alpha, transform, and log (what glycowork printed)
+   | Returns a dictionary: groups (in order), members ({group: runs}), left_out (runs without glycan signal, and their pairs), paired, covariates ({name: {run: value}}), pairwise ({(group, later group): this dictionary of the two-group comparison of their runs}, for three or more groups), motifs, include_flagged, table (glycowork's results, plus 'Mean in <group>' columns of measured abundance, 'Found in' (runs per group) and, for glycans, the number of features in each row), posthoc ({glycan: Tukey's table}, three or more groups), values (measured abundance in % per row and run, before imputation), input (the abundance table of the runs compared), test, alpha, transform, and log (what glycowork printed)
    """
     from glycowork.motif.analysis import get_differential_expression, get_glycanova
     from glycowork.motif.annotate import quantify_motifs
@@ -136,7 +136,17 @@ def compare_groups(features, groups, pairs = None, motifs = False, transform = N
     table_out['Found in'] = [', '.join(f'{g} {present.iloc[i][members[g]].sum()}/{len(members[g])}' for g in names) for i in range(len(table_out))]
     if not motifs:
         table_out['Features'] = counts.reindex(table_out['Glycan']).values
-    return {'groups': names, 'members': members, 'left_out': empty, 'paired': bool(pairs), 'covariates': covariates, 'motifs': motifs, 'include_flagged': include_flagged, 'table': table_out,
+    # With three or more groups, each pair of them also by the two-group test, as comparing only their runs gives it (a volcano plot per pair); a pair that
+    # cannot be compared (a covariate constant within it) is named in the log
+    pairwise = {}
+    for k, a in enumerate(names if len(names) > 2 else []):
+        for b in names[k + 1:]:
+            try:
+                pairwise[(a, b)] = compare_groups(features, {r: g for r, g in groups.items() if g in (a, b)}, motifs = motifs, transform = transform, impute = impute,
+                                                  min_samples = min_samples, covariates = covariates or None, include_flagged = include_flagged)
+            except Exception as error:
+                print(f'{b} vs {a} not compared as a pair: {error}', file = log)
+    return {'groups': names, 'members': members, 'left_out': empty, 'paired': bool(pairs), 'covariates': covariates, 'pairwise': pairwise, 'motifs': motifs, 'include_flagged': include_flagged, 'table': table_out,
             'posthoc': {k: pd.DataFrame(v).reset_index(drop = True) for k, v in posthoc.items()}, 'values': values.reindex(table_out['Glycan']),
             'input': table, 'test': attrs.get('test', ''), 'alpha': float(attrs.get('alpha', 0.05)), 'transform': attrs.get('transform', transform or ''),
             'log': log.getvalue()}

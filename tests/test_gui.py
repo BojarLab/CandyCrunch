@@ -41,6 +41,14 @@ def test_gui_settings_match_wrap_inference(app):
     assert panel.values()['sialic_derivatization'] == 'EEA'
     panel.set_values(values)
     assert panel.values()['sialic_derivatization'] is None
+    # the fragment tolerance: automatic (None), or the user's in Da or ppm
+    assert (values['fragment_tolerance'], values['fragment_ppm']) == (None, None)
+    panel.set_values({**values, 'fragment_ppm': 25.0})
+    assert (panel.values()['fragment_tolerance'], panel.values()['fragment_ppm']) == (None, 25.0) and panel.fragment_unit.currentData() == 'ppm'
+    panel.set_values({**values, 'fragment_tolerance': 0.02})
+    assert (panel.values()['fragment_tolerance'], panel.values()['fragment_ppm']) == (0.02, None)
+    panel.set_values(values)
+    assert panel.fragment_unit.currentData() is None
 
 
 def test_gui_main_adduct(app):
@@ -195,7 +203,9 @@ def test_gui_fits_laptop_screens(app, tmp_path, monkeypatch):
     monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args: (str(tmp_path / 'fragments'), 'CSV (*.csv)'))
     panel.export_fragments()
     table = pd.read_csv(tmp_path / 'fragments.csv', encoding = 'utf-8-sig')
-    assert list(table.columns) == ['Observed m/z', 'Relative intensity (%)', 'Fragment', 'Theoretical m/z', 'Error (Da)', 'Error (ppm)', 'z'] and len(table) == len(panel.fragment_records) > 0
+    assert list(table.columns) == ['Observed m/z', 'Relative intensity (%)', 'Fragment', 'Rank', 'Theoretical m/z', 'Error (Da)', 'Error (ppm)', 'z'] and len(table) == len(panel.fragment_records) > 0
+    # each peak's fragment first, then the other candidates of its mass
+    assert (table['Rank'] == 1).sum() == table['Observed m/z'].nunique()
     assert 510.19 in table['Observed m/z'].tolist() and not table['Fragment'].str.contains('<').any()
     panel.show_message('')
     assert panel.fragment_frame().empty

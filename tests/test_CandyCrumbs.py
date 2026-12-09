@@ -11,7 +11,7 @@ from candycrunch.analysis import CandyCrumbs, get_fragment_mass, glycan_to_graph
     build_glycopeptide_input, rank_glycopeptide_structures, rank_glycopeptide_compositions, rank_glycopeptide_sites, glycan_splits, O_SITE_GLYCANS, O_SITE_OCCUPANCY, \
     O_OCCUPANCY_WEIGHT, supporting_ions, WATER_MASS, \
     mono_attributes, smiles_mono_attributes, \
-    CHAIN_IONS, domon_costello_to_label, deisotope_ms2, \
+    CHAIN_IONS, domon_costello_to_label, deisotope_ms2, spectrum_hits, \
     peptide_to_glycowork, infer_glycosites, AA_masses, fragment_residue_mass, backbone_ions, generate_atomic_frags, get_initial_global_mods, input_to_graph, glycopeptide_string_to_input, extend_masses, \
     subgraphs_to_domon_costello, rank_chains, X_cross_rings, peptide_to_RF_nomenclature, get_glycan_cleavages, max_fragment_charge, chance_fragment, relabel_graph
 from glycowork.motif.tokenization import glycan_to_mass, composition_to_mass, calculate_adduct_mass, HYDROGEN_MASS, PROTON_MASS, modification_formula_dict
@@ -366,6 +366,21 @@ def test_deisotope_ms2_weak_neighbors():
                                                                               365.1361: 800, 291.6010: 300}
     # an isotope pattern above 1 kDa, whose M+1 outweighs its monoisotopic peak, stays one peak
     assert deisotope_ms2({1500.70: 100, 1501.70: 110, 1502.71: 60}, 1, 0.05, bound_isotope_ratio = True) == {1500.70: 270}
+    # and the charge its isotope spacing shows
+    assert deisotope_ms2({344.1683: 17801, 345.1727: 3647}, 3, 0.05, return_charges = True) == ({344.1683: 21448}, {344.1683: 1})
+    assert deisotope_ms2({344.1683: 17801, 344.5028: 3647}, 3, 0.05, return_charges = True)[1] == {344.1683: 3}
+
+
+def test_spectrum_hits_isotope_charges_and_alternatives():
+    # A peak whose 13C peak lies 1.003 above it is singly charged and takes no triply charged fragment, as it did without its isotope peak (EAD of a
+    # permethylated N-glycan at z = 3, TOF); alternatives add the other candidates of its mass after the fragment picked, which stays the same
+    glycan = 'Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Man(a1-3/6)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    kwargs = dict(sample_prep = 'permethylated', fragmentation_method = 'ECD')
+    hit = spectrum_hits(glycan, {344.1683: 17801, 345.1727: 3647, 346.1724: 591}, 3, 0.05, **kwargs)[344.1683]
+    assert hit['Domon-Costello nomenclatures'][0] == ['B_1_Alpha', 'M_CH4O'] and hit['Fragment charges'][0] == 1
+    assert spectrum_hits(glycan, {344.1683: 17801}, 3, 0.05, **kwargs)[344.1683]['Fragment charges'][0] == 3
+    more = spectrum_hits(glycan, {344.1683: 17801, 345.1727: 3647}, 3, 0.05, alternatives = 3, **kwargs)[344.1683]
+    assert more['Domon-Costello nomenclatures'][0] == hit['Domon-Costello nomenclatures'][0] and len(more['Domon-Costello nomenclatures']) == 4
 
 
 def test_glycopeptide_structure_chance_categories():

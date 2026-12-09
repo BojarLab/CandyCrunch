@@ -62,7 +62,9 @@ If you would like to run our main inference function from the command line, you 
 --spectra, type=bool: whether to also output the actual spectra used for prediction, as a peak_d column; default:False <br />
 --get_missing, type=bool: whether to also organize spectra without a matching prediction but a valid composition; default:False <br />
 --filter_out, type=string(s): space-separated monosaccharide or modification types; compositions containing any of them are not considered (e.g., Pen if you know there is none); the list replaces the default, and giving none of them filters nothing; Ac is always left out of permethylated and peracetylated samples; default: HexA <br />
---ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matching compositions, and filtering by ppm error (all on precursors), and for matching fragments of ion-trap MS2 (orbitrap MS2 are matched at 15 ppm, other MS2 at 0.05 Da); default:300 <br />
+--ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matching compositions, and filtering by ppm error (all on precursors), and for matching fragments of ion-trap MS2 (orbitrap MS2 are matched at 15 ppm, other MS2 at 0.05 Da) unless a fragment tolerance is given; default:300 <br />
+--fragment_tolerance, type=float: fragment (MS2) mass tolerance in Da, in place of the MS2 analyzer's; default:None (by analyzer) <br />
+--fragment_ppm, type=float: fragment (MS2) mass tolerance in ppm, alone or on top of --fragment_tolerance; default:None (by analyzer) <br />
 --pred_thresh, type=float: minimum model probability of a structure among the isomers of its composition; default:0.01 <br />
 --crumbs_thresh, type=float: CandyCrumbs annotation score a prediction has to exceed to be kept (2 lower for files with orbitrap or timsTOF survey scans); default:3 <br />
 --extra_thresh, type=float: model probability from which structures of another glycan class are allowed; default:0.2 <br />
@@ -141,7 +143,9 @@ temperature, type=float: the temperature factor used to calibrate logits; defaul
 spectra, type=bool: whether to also output the actual spectra used for prediction; the result is then a tuple (dataframe, list of peak dictionaries); default:False <br />
 get_missing, type=bool: whether to also organize spectra without a matching prediction but a valid composition; default:False <br />
 filter_out, type=set: set of monosaccharide or modification types that is used to filter out compositions (e.g., if you know there is no Pen); Ac is always left out of permethylated and peracetylated samples; default:{'HexA'} <br />
-ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matching compositions, and filtering by ppm error (all on precursors), and for matching fragments of ion-trap MS2 (orbitrap MS2 are matched at 15 ppm, other MS2 at 0.05 Da); default:300 <br />
+ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matching compositions, and filtering by ppm error (all on precursors), and for matching fragments of ion-trap MS2 (orbitrap MS2 are matched at 15 ppm, other MS2 at 0.05 Da) unless a fragment tolerance is given; default:300 <br />
+fragment_tolerance, type=float: fragment (MS2) mass tolerance in Da, in place of the MS2 analyzer's; default:None (by analyzer) <br />
+fragment_ppm, type=float: fragment (MS2) mass tolerance in ppm, alone or on top of fragment_tolerance; default:None (by analyzer) <br />
 crumbs_thresh, type=float: CandyCrumbs annotation score a prediction has to exceed to be kept (2 lower for files with orbitrap or timsTOF survey scans); default:3 <br />
 sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', and 'peracetylated'; default:'underivatized' <br />
 extra_thresh, type=float: model probability from which structures of another glycan class are allowed (e.g., N-glycans in O-glycan samples); default:0.2 <br />
@@ -178,7 +182,7 @@ annotated_spectra_df = wrap_inference("C:/myfiles/my_spectra.mzML", 'O')
 
 confidence is the probability that top1_pred is the glycan of the peak, exactly as written: one calibrated score built from the model's probability of the structure among the isomers of its composition (also in predictions, with the other candidates), the CandyCrumbs fragment evidence, the MS2 peaks that place each residue (see `supporting_ions`), other peaks with the same structure, where the structure came from, the peak's abundance, and more (see `candycrunch/confidence.py`; the app shows each row's breakdown). On curated test sets it is calibrated to within about 0.03.
 
-rel_abundance is the peak's share (in %) of the summed abundance of all rows. With survey scans it sums the isotope envelope of the glycan's ion over its chromatographic peak, its other charge states that follow that peak, and, in a run whose neutral glycans ionize as adducts of the mobile phase's anion (e.g., ammonium bicarbonate), the adduct ions that follow it ([M+HCO3-H]2-, [M+HCO3]-), whether or not they were fragmented. supported_by lists the MS2 peaks that place each residue of the structure (see `supporting_ions`).
+rel_abundance is the peak's share (in %) of the summed abundance of all rows; abundance is the absolute value behind it. With survey scans it sums the isotope envelope of the glycan's ion over its chromatographic peak, its other charge states that follow that peak, and, in a run whose neutral glycans ionize as adducts of the mobile phase's anion (e.g., ammonium bicarbonate), the adduct ions that follow it ([M+HCO3-H]2-, [M+HCO3]-), whether or not they were fragmented. supported_by lists the MS2 peaks that place each residue of the structure (see `supporting_ions`), and scans the file's scans of the MS2 spectra of the row (as many as num_spectra).
 
 ### `wrap_inference_batch` (in `candycrunch.prediction`) <br>
 Wrapper function to predict glycan structures from multiple LC-MS/MS files using CandyCrunch. <br />

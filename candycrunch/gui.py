@@ -943,10 +943,11 @@ def _annotation_step(kind, request):
                                    mass_tag = request['mass_tag'], sample_prep = request['sample_prep'], sialic_derivatization = request['kwargs'].get('sialic_derivatization'))
         except Exception:
             return {'residues': [], 'candidates': []}
-    # The mirrored spectrum (e.g., the EThcD scan an HCD scan triggered) is annotated as the spectrum is, deisotoped, at its own tolerance and with its own settings
+    # The mirrored spectrum (e.g., the EThcD scan an HCD scan triggered) is annotated as the spectrum is, deisotoped, at its own tolerance and with its own settings;
+    # each peak's other candidate fragments within tolerance follow the one drawn, for the fragment table
     spectrum = request['mirror'] if kind == 'mirror' else request
     return spectrum_hits(request['structure'], dict(zip(spectrum['mzs'], spectrum['intensities'])), spectrum['charge'], spectrum['tolerance'],
-                         mass_threshold_ppm = spectrum['ppm'], mass_tag = request['mass_tag'], sample_prep = request['sample_prep'],
+                         mass_threshold_ppm = spectrum['ppm'], mass_tag = request['mass_tag'], sample_prep = request['sample_prep'], alternatives = 4,
                          **(request['kwargs'] | (spectrum['kwargs'] if kind == 'mirror' else {})))
 
 
@@ -1803,12 +1804,17 @@ class SpectrumPanel(QWidget):
                     # CandyCrumbs gives a multiply charged fragment as its singly charged mass, so it is turned into the m/z it is observed at
                     theo = (theo + np.sign(z) * (abs(z) - 1) * PROTON_MASS) / abs(z)
                     flat = [x for sub in names for x in sub] if names and isinstance(names[0], list) else list(names)
-                    first = f'<td>{mz:.4f}</td><td align="right">{peak_d.get(mz, 0) / base * 100:.1f}</td>' if n == 0 else '<td></td><td></td>'
-                    rows.append(f'<tr>{first}<td>{domon_costello_to_html(flat)}</td><td>{theo:.4f}</td><td align="right">{mz - theo:+.3f}</td><td align="right">{(mz - theo) / theo * 1e6:+.1f}</td><td align="right">{z}</td></tr>')
+                    # the fragment drawn, then in gray the other candidates within tolerance, most likely first
+                    first, style = (f'<td>{mz:.4f}</td><td align="right">{peak_d.get(mz, 0) / base * 100:.1f}</td>', '') if n == 0 else ('<td></td><td></td>', f' style="color:{MUTED}"')
+                    rows.append(f'<tr{style}>{first}<td>{domon_costello_to_html(flat)}</td><td>{theo:.4f}</td><td align="right">{mz - theo:+.3f}</td>'
+                                f'<td align="right">{(mz - theo) / theo * 1e6:+.1f}</td><td align="right">{z}</td></tr>')
                     records.append({'Spectrum': spectrum, 'Observed m/z': round(mz, 4), 'Relative intensity (%)': round(peak_d.get(mz, 0) / base * 100, 1),
-                                    'Fragment': html.unescape(re.sub(r'<[^>]+>', '', domon_costello_to_html(flat))), 'Theoretical m/z': round(theo, 4),
+                                    'Fragment': html.unescape(re.sub(r'<[^>]+>', '', domon_costello_to_html(flat))), 'Rank': n + 1, 'Theoretical m/z': round(theo, 4),
                                     'Error (Da)': round(mz - theo, 4), 'Error (ppm)': round((mz - theo) / theo * 1e6, 1), 'z': z})
-                    tips[mz] = tips.get(mz, f'Observed m/z <b>{mz:.4f}</b>') + f'<br>{domon_costello_to_html(flat)}: theoretical m/z <b>{theo:.4f}</b> (error {mz - theo:+.4f} Da' + (f', z = {z}' if abs(z) > 1 else '') + ')'
+                    tips[mz] = tips.get(mz, f'Observed m/z <b>{mz:.4f}</b>') + (f'<br>{domon_costello_to_html(flat)}: theoretical m/z <b>{theo:.4f}</b> (error {mz - theo:+.4f} Da' +
+                                                                                (f', z = {z}' if abs(z) > 1 else '') + ')' if n == 0 else
+                                                                                f'<br><span style="color:{MUTED}">or {domon_costello_to_html(flat)}: {theo:.4f}' +
+                                                                                (f', z = {z}' if abs(z) > 1 else '') + '</span>')
             return rows, records, tips
 
         rows, self.fragment_records, tips = fragment_rows(hits, peaks, 'upper' if mirror is not None else None)
@@ -1889,7 +1895,7 @@ class SpectrumPanel(QWidget):
 
     def fragment_frame(self):
         """The fragment table shown, a row per fragment of an annotated peak; its Spectrum column only where a mirrored spectrum is shown"""
-        frame = pd.DataFrame(self.fragment_records, columns = ['Spectrum', 'Observed m/z', 'Relative intensity (%)', 'Fragment', 'Theoretical m/z', 'Error (Da)', 'Error (ppm)', 'z'])
+        frame = pd.DataFrame(self.fragment_records, columns = ['Spectrum', 'Observed m/z', 'Relative intensity (%)', 'Fragment', 'Rank', 'Theoretical m/z', 'Error (Da)', 'Error (ppm)', 'z'])
         return frame.drop(columns = 'Spectrum') if frame['Spectrum'].isna().all() else frame
 
     def fragments_menu(self, position):
@@ -2298,7 +2304,17 @@ class SettingsPanel(QScrollArea):
         self.inputs['ppm_thresh'].valueChanged.connect(lambda v: self.inputs['ppm_thresh'].setToolTip(
             f'Precursors (MS1): the limit of the ppm error filter, and a flat {v * MZ_REF / 1e6:.2f} Da window (its value at m/z {MZ_REF}) for grouping spectra and matching compositions; '
             f'with orbitrap or TOF survey scans, the run\'s own narrower ppm window applies within it. Fragments (MS2): the same {v * MZ_REF / 1e6:.2f} Da window for ion-trap MS2; '
-            f'orbitrap MS2 are annotated at 15 ppm and other MS2 (e.g., TOF) at 0.05 Da, whatever this is set to'))
+            f'orbitrap MS2 are annotated at 15 ppm and other MS2 (e.g., TOF) at 0.05 Da, unless Fragment tolerance sets another'))
+        # Automatic: the MS2 analyzer's fragment tolerance; else the user's, in Da or ppm
+        self.fragment_unit = _combo([('Automatic', None), ('Da', 'Da'), ('ppm', 'ppm')])
+        self.fragment_unit.setToolTip('Fragments (MS2) are matched within this. Automatic: by the MS2 analyzer, orbitrap at 15 ppm, other MS2 (e.g., TOF) at 0.05 Da, and '
+                                      'ion traps at the mass tolerance above')
+        self.fragment_unit.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.fragment_value = _spin(0.001, 1000, 0.01, 3)
+        # (3 decimals for Da, 1 for ppm, which keeps the box narrow)
+        self.fragment_unit.currentIndexChanged.connect(lambda: self.fragment_value.setDecimals(1 if self.fragment_unit.currentData() == 'ppm' else 3))
+        self.fragment_unit.currentIndexChanged.connect(lambda: (self.advanced_form.setRowVisible(self.fragment_value, self.fragment_unit.currentData() is not None), self.fragment_value.setValue(
+            {'Da': 0.02, 'ppm': 20.0}.get(self.fragment_unit.currentData(), self.fragment_value.value())), self.fragment_value.setSuffix(f' {self.fragment_unit.currentData()}')))
         self.inputs['pred_thresh'] = _spin(0, 1, 0.005, 3)
         self.inputs['pred_thresh'].setToolTip('Minimum probability the model gives a structure among the isomers of its composition (not the calibrated '
                                               'confidence reported per peak)')
@@ -2336,6 +2352,8 @@ class SettingsPanel(QScrollArea):
         form.addRow('RT until', self.inputs['rt_max'])
         form.addRow('Peak width', self.inputs['rt_diff'])
         form.addRow('Mass tolerance', self.inputs['ppm_thresh'])
+        form.addRow('Fragment tolerance', self.fragment_unit)
+        form.addRow('', self.fragment_value)
         form.addRow('Main adduct', self.adducts)
         form.addRow('Min. model probability', self.inputs['pred_thresh'])
         form.addRow('Fragment score above', self.inputs['crumbs_thresh'])
@@ -2388,7 +2406,8 @@ class SettingsPanel(QScrollArea):
         self.files_changed.connect(lambda: self.show_experiment(self.current_experiment()))
         self.files_changed.connect(lambda: self.files.setFixedHeight(min(240, max(110, 6 + max(self.files.sizeHintForRow(0), self.files.fontMetrics().height() + 4) * sum(
             self.files.topLevelItem(i).childCount() + 1 for i in range(self.files.topLevelItemCount()))))))
-        for widget in list(self.inputs.values()) + list(self.filter_boxes.values()) + [self.mode, self.charge, self.sialic, self.adducts, self.model, self.database]:
+        for widget in list(self.inputs.values()) + list(self.filter_boxes.values()) + [self.mode, self.charge, self.sialic, self.adducts, self.model, self.database,
+                                                                                    self.fragment_unit, self.fragment_value]:
             getattr(widget, {QComboBox: 'currentIndexChanged', QCheckBox: 'toggled', QLineEdit: 'textChanged'}.get(type(widget), 'valueChanged')).connect(
                 lambda *_: self.reset.setEnabled(any(v != DEFAULTS.get(k, v) for k, v in self.values().items())))
         self.set_values(DEFAULTS)
@@ -2675,6 +2694,8 @@ class SettingsPanel(QScrollArea):
         values['filter_out'] = {name for name, box in self.filter_boxes.items() if box.isChecked()}
         values['modification'], values['mass_tag'] = ('custom', None) if values['modification'] == 'unreduced' else (values['modification'], values['mass_tag'] if values['modification'] == 'custom' else None)
         values['sialic_derivatization'] = self.sialic.currentData()
+        values['fragment_tolerance'], values['fragment_ppm'] = {'Da': (self.fragment_value.value(), None), 'ppm': (None, self.fragment_value.value())}.get(
+            self.fragment_unit.currentData(), (None, None))
         values['adducts'], values['run_anion'] = (None, self.adducts.currentData()) if self.mode.currentData() == 'negative' else (self.adducts.currentData(), None)
         values['model_file'] = self.model.currentData()
         mode = self.database.currentData()
@@ -2720,6 +2741,11 @@ class SettingsPanel(QScrollArea):
             _set_combo(self.inputs['modification'], 'unreduced')
         self.sample_form.setRowVisible(self.inputs['mass_tag'], self.inputs['modification'].currentData() == 'custom')
         self.sialic.setCurrentIndex(max(self.sialic.findData(values.get('sialic_derivatization')), 0) if values.get('sialic_derivatization') else 0)
+        unit = 'ppm' if values.get('fragment_ppm') else 'Da' if values.get('fragment_tolerance') else None
+        _set_combo(self.fragment_unit, unit)
+        self.advanced_form.setRowVisible(self.fragment_value, unit is not None)
+        if unit is not None:
+            self.fragment_value.setValue(values['fragment_ppm' if unit == 'ppm' else 'fragment_tolerance'])
         adducts = values.get('run_anion') or values.get('adducts')
         self.adducts.setCurrentIndex(max(self.adducts.findData(adducts if isinstance(adducts, str) or not adducts else adducts[0]), 0) if adducts else 0)
         # A model from a session or the last run that is not in the list is added if its file still exists, else the built-in model is shown
@@ -2988,7 +3014,10 @@ class ResultsView(QWidget):
         # as many real fragments (labels minus those of m/z-shifted decoy spectra) as the pipeline's 0.02 Da, which CandyCrumbs applies to the singly charged
         # mass (0.01 m/z at z = 2), and 10% more with the peaks moved to -9 ppm (calibration offsets seen in orbitrap runs), where 0.01 Da or 10 ppm lost 30-50%
         # and 20 ppm added mostly decoy labels. TOF MS2 (fragments 10-40 ppm off) keep 0.05 Da until audited, ion traps the precursor window until audited
-        tolerance = {'orbitrap': (15.0, 'ppm'), 'other': (0.05, 'Da')}.get(payload['settings'].get('trap'), (payload['settings'].get('ppm_thresh', DEFAULTS['ppm_thresh']) * MZ_REF / 1e6, 'Da'))
+        # (or the fragment tolerance set for the experiment)
+        settings = payload['settings']
+        tolerance = ((settings['fragment_ppm'], 'ppm') if settings.get('fragment_ppm') else (settings['fragment_tolerance'], 'Da') if settings.get('fragment_tolerance') else
+                     {'orbitrap': (15.0, 'ppm'), 'other': (0.05, 'Da')}.get(settings.get('trap'), (settings.get('ppm_thresh', DEFAULTS['ppm_thresh']) * MZ_REF / 1e6, 'Da')))
         for panel in (self.spectrum, self.ms3_panel):
             panel.set_tolerance(*tolerance)
         self.dataset.blockSignals(True)
@@ -3205,9 +3234,18 @@ class ResultsView(QWidget):
         if self.dataset.currentData() == FEATURES:
             facts.append(('MS2 runs', f'{df["n_files_ms2"].iat[row]} of {len(self.payload["tables"])}'))
         else:
+            # the absolute abundance is the MS1 peak area where the row was integrated, else the precursor intensity; the scans are the file's, the first 3
+            # here without the fields every scan of the run shares (a SCIEX run's sample and period), all of them copied by the link
+            absolute = df['abundance'].iat[row] if 'abundance' in df.columns else None
+            xic = df['xic'].iat[row] if 'xic' in df.columns else None
+            ids = [str(s) for x in df['scans'] if isinstance(x, list) for s in x] if 'scans' in df.columns else []
+            shared = set.intersection(*(set(t for t in s.split() if '=' in t) for s in ids)) if len(ids) > 1 else set()
+            scans = [' '.join(t for t in str(s).split() if t not in shared) for s in df['scans'].iat[row]] if 'scans' in df.columns and isinstance(df['scans'].iat[row], list) else []
             facts += [('Abundance', f'{_fmt(df["rel_abundance"].iat[row], 2)}%' if 'rel_abundance' in df.columns else ''),
+                      ('Peak area' if isinstance(xic, list) and xic else 'Intensity', f'{absolute:,.0f}' if isinstance(absolute, (int, float)) and np.isfinite(absolute) else ''),
                       ('Confidence', _fmt(df['confidence'].iat[row], 2) if 'confidence' in df.columns else ''),
                       ('Spectra', str(df['num_spectra'].iat[row])), ('ppm error', _fmt(df['ppm_error'].iat[row], 1) if 'ppm_error' in df.columns else ''),
+                      ('Scans', ', '.join(scans[:3]) + (f', … <a href="scans">copy all {len(scans)}</a>' if len(scans) > 3 else '')),
                       ('Notes', df['notes'].iat[row] if 'notes' in df.columns and isinstance(df['notes'].iat[row], str) else '')]
         glytoucan = df['GlyTouCan_ID'].iat[row] if 'GlyTouCan_ID' in df.columns else ''
         if isinstance(glytoucan, str) and glytoucan:
@@ -3242,6 +3280,10 @@ class ResultsView(QWidget):
     def open_fact_link(self, link):
         if link == 'references':
             self.tabs.setCurrentWidget(self.references)
+        elif link == 'scans':
+            scans = self.frame['scans'].iat[self.row]
+            QApplication.clipboard().setText('\n'.join(map(str, scans)))
+            self.status.emit(f'Copied the {len(scans)} scans of this peak')
         else:
             QDesktopServices.openUrl(QUrl(link))
 
@@ -3360,6 +3402,8 @@ class ResultsView(QWidget):
         scale = total / (total + after - before)
         table['rel_abundance'] = table['rel_abundance'] * scale
         table.loc[table.index[r], 'rel_abundance'] = after / (total + after - before) * 100
+        if 'abundance' in table.columns:
+            table.loc[table.index[r], 'abundance'] = table['abundance'].iat[r] + after - before
         feature = None
         if features is not None and run in features.columns:
             feature = self.row if self.dataset.currentData() == FEATURES else next((f for f in range(len(features)) if self.matched_rows(f).get(run) == r), None)
@@ -4292,7 +4336,24 @@ class CompareTab(QWidget):
         posthoc_layout.addWidget(self.posthoc, 1)
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
-        self.tabs.addTab(self.volcano, 'Volcano plot')
+        # With three or more groups the volcano plot shows the ANOVA, or one pair of groups by the two-group test
+        self.pair = QComboBox()
+        self.pair.setToolTip('The groups the volcano plot compares: all of them (ANOVA effect size), or two of them (log2 fold change, by the two-group test of their runs)')
+        # (as wide as its choices, down to 110 px, so that it does not widen the tab)
+        self.pair.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.pair.setMinimumWidth(110)
+        self.pair_row = QWidget()
+        pair_layout = QHBoxLayout(self.pair_row)
+        pair_layout.setContentsMargins(8, 4, 8, 0)
+        pair_layout.addWidget(self.pair)
+        pair_layout.addStretch(1)
+        volcano = QWidget()
+        volcano_layout = QVBoxLayout(volcano)
+        volcano_layout.setContentsMargins(0, 0, 0, 0)
+        volcano_layout.setSpacing(0)
+        volcano_layout.addWidget(self.pair_row)
+        volcano_layout.addWidget(self.volcano, 1)
+        self.tabs.addTab(volcano, 'Volcano plot')
         self.tabs.addTab(self.by_group, 'By group')
         self.tabs.addTab(posthoc, 'Post-hoc tests')
         self.splitter = QSplitter(Qt.Vertical)
@@ -4335,6 +4396,8 @@ class CompareTab(QWidget):
         self.redraw.timeout.connect(lambda: self.result is not None and (self.draw_volcano(self.volcano.new_figure()), self.draw_selection()))
         self.volcano.canvas.resized.connect(lambda: self.result is not None and self.redraw.start())
         self.tabs.currentChanged.connect(lambda: self.row is not None and self.draw_selection())
+        self.pair.currentIndexChanged.connect(lambda: self.result is not None and (self.draw_volcano(self.volcano.new_figure()), self.draw_selection(),
+                                                                                   self.glycowork_volcano.setEnabled(len(self.shown()['groups']) == 2)))
         self.set_session(None)
 
     def set_session(self, session):
@@ -4544,6 +4607,16 @@ class CompareTab(QWidget):
         menu.clear()
         self.export.setEnabled(result is not None)
         self.tabs.setTabVisible(2, result is not None and len(result['groups']) > 2)
+        pair = self.pair.currentData()
+        self.pair.blockSignals(True)
+        self.pair.clear()
+        if result is not None and result.get('pairwise'):
+            self.pair.addItem('All groups (ANOVA)', None)
+            for a, b in result['pairwise']:
+                self.pair.addItem(f'{b} vs {a}', f'{b} vs {a}')
+            self.pair.setCurrentIndex(max(self.pair.findData(pair), 0) if pair is not None else 0)
+        self.pair.blockSignals(False)
+        self.pair_row.setVisible(self.pair.count() > 1)
         if result is None:
             self.summary.setText(html.escape(message or 'Give the runs their groups, then compare them.'))
             self.model.set_table(pd.DataFrame({'excluded': [], 'curation': []}), [])
@@ -4594,8 +4667,9 @@ class CompareTab(QWidget):
         menu.addAction('Save comparison…', self.export_results)
         menu.addSeparator()
         menu.addAction('Save volcano plot…', self.save_plot)
-        if two:
-            menu.addAction('Save volcano plot (glycowork)…', self.save_volcano)
+        self.glycowork_volcano = menu.addAction('Save volcano plot (glycowork)…', self.save_volcano)
+        self.glycowork_volcano.setVisible(two or self.pair.count() > 1)
+        self.glycowork_volcano.setEnabled(len(self.shown()['groups']) == 2)
         self.draw_volcano(self.volcano.new_figure())
         self.select_row(keep_row if keep_row is not None and keep_row < len(df) else (self.proxy.mapToSource(self.proxy.index(0, 0)).row() if len(df) else None))
 
@@ -4616,61 +4690,71 @@ class CompareTab(QWidget):
             self.row = self.proxy.mapToSource(rows[0]).row()
             self.draw_selection()
 
+    def shown(self):
+        """The comparison the volcano plot shows: the result, or with three or more groups the two-group test of the pair chosen"""
+        return {f'{b} vs {a}': r for (a, b), r in self.result.get('pairwise', {}).items()}.get(self.pair.currentData(), self.result)
+
     def volcano_axes(self):
-        """x, y and colors of the volcano plot: fold change (two groups) or effect size (ANOVA) against the corrected p-value. The log2 fold change of
-        one missing from every run of a group is that of glycowork's floor (some 20), so it is drawn at the edge of the others"""
-        df, two = self.result['table'], len(self.result['groups']) == 2
+        """x, y, colors, the two-group flag, the features missing from every run of a group, and the row of the result table of each point of the volcano
+        plot: fold change (two groups) or effect size (ANOVA) against the corrected p-value. The log2 fold change of one missing from every run of a group is
+        that of glycowork's floor (some 20), so it is drawn at the edge of the others"""
+        result = self.shown()
+        df, two = result['table'], len(result['groups']) == 2
+        present = result['values'].fillna(0) > 0
+        absent = ~np.logical_and.reduce([present[result['members'][g]].any(axis = 1).to_numpy() for g in result['groups']]) if result is not self.result else self.absent
         x = df['Log2FC' if two else 'Effect size'].astype(float).values
-        if two and self.absent.any():
-            edge = 1.15 * np.abs(x[~self.absent]).max(initial = 1)
-            x = np.where(self.absent, np.sign(x) * edge, x)
+        if two and absent.any():
+            edge = 1.15 * np.abs(x[~absent]).max(initial = 1)
+            x = np.where(absent, np.sign(x) * edge, x)
         q = df['corr p-val'].astype(float).values
         # an underflowed 0 at the smallest p-value above it
         y = -np.log10(np.clip(q, q[q > 0].min() if (q > 0).any() else 1e-300, None))
         colors = np.where(df['significant'].values.astype(bool), np.where(x > 0, 'b1', 'a1') if two else 'a1', '#cccccc')
-        return x, y, colors, two
+        # a pair's glycans as rows of the table shown (-1: one the comparison of all groups did not test)
+        index = {g: i for i, g in enumerate(self.result['table']['Glycan'])}
+        rows = np.arange(len(df)) if result is self.result else np.array([index.get(g, -1) for g in df['Glycan']], dtype = int)
+        return x, y, colors, two, absent, rows
 
     def volcano_pressed(self, event):
         for target, rows in self.volcano_rows.items():
             hit, info = target.contains(event)
-            if hit:
+            if hit and rows[info['ind'][0]] >= 0:
                 self.select_row(int(rows[info['ind'][0]]))
                 return
 
     def draw_volcano(self, figure, small = True):
         ax = figure.add_axes([0.09, 0.14, 0.86, 0.8] if small else [0.12, 0.12, 0.83, 0.82])
-        x, y, colors, two = self.volcano_axes()
+        x, y, colors, two, absent, table_rows = self.volcano_axes()
         colors = np.where(colors == '#cccccc', _gray(ax, '#cccccc'), colors)
         # those tested on detection as triangles pointing to the group they were found in
         rows_at = {}
-        for rows, marker in ((~self.absent, 'o'), (self.absent & (x > 0), '>'), (self.absent & (x <= 0), '<')):
+        for rows, marker in ((~absent, 'o'), (absent & (x > 0), '>'), (absent & (x <= 0), '<')):
             if rows.any():
                 ax.scatter(x[rows], y[rows], s = 34 if marker != 'o' else 28, hue = colors[rows], colors = {c: c for c in set(colors[rows])}, marker = marker if two else 'D' if marker != 'o' else 'o',
                            edge = ('paper', 0.5), legend = None)
-                rows_at[Target(ax, x[rows], y[rows], radius = 4.0)] = np.flatnonzero(rows)
-        if self.absent.any():
+                rows_at[Target(ax, x[rows], y[rows], radius = 4.0)] = table_rows[rows]
+        if absent.any():
             ax.text(0.99, 0.98, f'{"Triangles at the edges" if two else "Diamonds"}: missing from every run of a group, tested on detection', axes_fraction = True,
                     ha = 'right', va = 'top', size = 7, color = 'muted')
         ax.axhline(-np.log10(self.result['alpha']), color = 'muted', dash = (3.0, 1.3))
         if two:
             ax.axvline(0, color = _gray(ax, '#dddddd'), dash = None)
-            a, b = self.result['groups']
+            a, b = self.shown()['groups']
             ax.set_xlabel(f'Log2 fold change, {b} over {a}')
         else:
             ax.set_xlabel('Effect size (omega squared)')
         ax.set_ylabel('-log10 corrected p-value')
-        self.add_cartoons(ax, x, y)
+        self.add_cartoons(ax, self.shown()['table'], x, y)
         if small:
             # The selection marker is a ring the canvas paints over the plot, as on the glycan map
             self.volcano_ax = ax
             self.volcano_rows = rows_at
             self.volcano.canvas.draw_idle()
 
-    def add_cartoons(self, ax, x, y):
+    def add_cartoons(self, ax, df, x, y):
         """SNFG drawings of the most significant glycans or motifs (up to 15; GlycoDraw draws named motifs, not those defined by a glyco-regex) as vector glyphs,
         which viscose places each at the free spot nearest its point, clear of the points and of each other, with a leader where it stands apart, as glycowork's
         volcano does; one GlycoDraw cannot draw is left out"""
-        df = self.result['table']
         bottom, top = ax.get_ylim()
         # room above the most significant points
         ax.set_ylim(bottom, top + 0.25 * (top - bottom))
@@ -4682,8 +4766,8 @@ class CompareTab(QWidget):
     def draw_selection(self):
         if self.row is None or self.result is None:
             return
-        x, y, _, _ = self.volcano_axes()
-        self.volcano.canvas.rings = [(self.volcano_ax, x[self.row], y[self.row])]
+        x, y, _, _, _, rows = self.volcano_axes()
+        self.volcano.canvas.rings = [(self.volcano_ax, x[k], y[k]) for k in np.flatnonzero(rows == self.row)]
         self.volcano.canvas.update()
         label = self.result['table']['Glycan'].iat[self.row]
         if self.by_group.isVisible():
@@ -4720,6 +4804,8 @@ class CompareTab(QWidget):
         if not path:
             return
         posthoc = pd.concat([table.assign(Glycan = glycan) for glycan, table in result['posthoc'].items()], ignore_index = True) if result['posthoc'] else None
+        # each pair of three or more groups by the two-group test, as the volcano plot shows it
+        pairwise = {f'{b} vs {a}': r['table'] for (a, b), r in result.get('pairwise', {}).items()}
         if kind == 'snfg':
             with IMPORT_LOCK:
                 from glycowork.motif.draw import plot_glycans_excel
@@ -4732,12 +4818,17 @@ class CompareTab(QWidget):
                 result['table'].to_csv(path, index = False)
                 if posthoc is not None:
                     posthoc.to_csv(os.path.splitext(path)[0] + '_posthoc.csv', index = False)
+                for name, table in pairwise.items():
+                    table.to_csv(os.path.splitext(path)[0] + '_' + re.sub(r'[^\w.-]+', '_', name) + '.csv', index = False)
             else:
                 # with the post-hoc tests and the abundances compared, so the numbers can be followed up
                 with pd.ExcelWriter(path) as writer:
                     result['table'].to_excel(writer, sheet_name = 'Comparison', index = False)
                     if posthoc is not None:
                         posthoc.to_excel(writer, sheet_name = 'Post-hoc tests', index = False)
+                    # (a sheet name holds up to 31 characters, none of []:*?/\)
+                    for name, table in pairwise.items():
+                        table.to_excel(writer, sheet_name = re.sub(r'[][:*?/\\]', '_', name)[:31], index = False)
                     result['values'].rename_axis('Motif' if result['motifs'] else 'Glycan').to_excel(writer, sheet_name = 'Abundances (%)')
                     covariates = result.get('covariates', {})  # comparisons saved before covariates have none
                     pd.DataFrame([(run, g, *(v.get(run) for v in covariates.values())) for g, runs in result['members'].items() for run in runs],
@@ -4768,7 +4859,7 @@ class CompareTab(QWidget):
         if self.pool is None or getattr(self.pool, '_broken', False):
             self.pool = ProcessPoolExecutor(1, mp_context = mp.get_context('spawn'))
         self.status.emit('Drawing the volcano plot…')
-        self.pool.submit(save_volcano, self.result, path).add_done_callback(
+        self.pool.submit(save_volcano, self.shown(), path).add_done_callback(
             lambda future: self.status.emit(f'Could not save the volcano plot: {future.exception()}' if future.exception() else f'Saved {os.path.basename(path)}'))
 
 

@@ -3342,7 +3342,8 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
                 iupac = False, intensities = None, disable_global_mods = False, disable_X_cross_rings = None, chance_filter = None,
                 disable_A_cross_rings = None, sample_prep = 'underivatized', prior_weight = 1.0, glycan_class = None,
                 fragmentation_method = None, allow_internal_peptide_fragments = False, mass_threshold_ppm = None,
-                max_global_mods = None, ms3_precursor = None, sialic_derivatization = None, metal_cations = True, n_term_modification = None):
+                max_global_mods = None, ms3_precursor = None, sialic_derivatization = None, metal_cations = True, n_term_modification = None,
+                fragment_charges = None, alternatives = 0):
     """Basic wrapper for the annotation of observed masses with correct nomenclature given a glycan\n
     | Arguments:
     | :-
@@ -3390,11 +3391,15 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
     |                              cannot, or the ones they can carry (e.g., {'+Li'} for a lithiated precursor); default:True
     | n_term_modification (string or float): a modification of a glycopeptide's N-terminal amine, by Unimod name (e.g., 'Carbamidomethyl' of an over-alkylated
     |                                        peptide) or mass, which every N-terminal ion and the intact peptide carry; glycopeptides with glycan compositions;
-    |                                        default:None\n
+    |                                        default:None
+    | fragment_charges (dict): observed mass : the charge its isotope spacing shows (e.g., from deisotope_ms2's return_charges), to which that mass's
+    |                          fragments are then held; default:None (any charge up to the precursor's)
+    | alternatives (int): with simplify, how many of the other fragments within tolerance of each mass to list after the one picked, most likely first
+    |                     (fewest cleavages, then fragmentation prior, then mass error); default:0\n
     | Returns:
     | :-
     | Returns a dict keyed by observed mass, each pointing to None or a dict of 'Theoretical fragment masses', 'Domon-Costello nomenclatures' and
-    | 'Fragment charges' (the best option, or up to 5 without simplify; plus 'Fragment IUPAC' with iupac)
+    | 'Fragment charges' (the best option and its alternatives, or up to 5 without simplify; plus 'Fragment IUPAC' with iupac)
     """
     if not len(fragment_masses):
         return {}
@@ -3642,8 +3647,10 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
                     return False
             return True
 
-        for fragment_properties in matches:
-            keep = [i for i, g in enumerate(fragment_properties[-1]) if id(g) in names and plausible(names[id(g)], fragment_properties[3][i], g)]
+        for observed_mass, fragment_properties in zip(fragment_masses, matches):
+            seen = (fragment_charges or {}).get(observed_mass)
+            keep = [i for i, g in enumerate(fragment_properties[-1]) if id(g) in names and plausible(names[id(g)], fragment_properties[3][i], g) and
+                    seen in (None, abs(fragment_properties[3][i]))]
             fragment_properties = [[v[i] for i in keep] for v in fragment_properties]
             downstream_values.append((*fragment_properties, [[list(x) for x in names[id(g)]] for g in fragment_properties[-1]],
                                       [lability[id(g)] for g in fragment_properties[-1]]))
@@ -3664,6 +3671,10 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
         for observed_mass in fragment_masses:
             fragment_properties = match_fragment_properties(subg_frags, observed_mass, mass_threshold, charge,
                                                             sorted_frag_keys, mass_threshold_ppm = mass_threshold_ppm)
+            # a peak whose isotope spacing shows its charge only takes fragments of that charge
+            if (seen := (fragment_charges or {}).get(observed_mass)) is not None:
+                keep = [i for i, z in enumerate(fragment_properties[3]) if abs(z) == seen]
+                fragment_properties = [[v[i] for i in keep] for v in fragment_properties]
             if parents is not None:
                 # at most ms3_cleavages cleavages the isolated fragment does not have, of which at most one X cross-ring
                 keep = []
@@ -3710,10 +3721,13 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
                                                intensities = intensities, charge = charge, prior_weight = prior_weight,
                                                lability_scores = filtered_lability, mass_threshold = mass_threshold, chain_lengths = chain_lengths,
                                                ranks = None if peptide else ranks)
+        # the fragment picked, then the other candidates of its mass in priority order
+        if alternatives:
+            filtered_dc_names = [picked + [x for x in r[0] if x not in picked][:alternatives] if picked else picked for picked, r in zip(filtered_dc_names, filtered_results)]
     for i, frag_dc_names in enumerate(filtered_dc_names):
         if frag_dc_names:
             filtered_properties = list(zip(*downstream_values[i]))
-            final_hits = [next(y for y in filtered_properties if y[5] == x) for x in frag_dc_names[:5]]
+            final_hits = [next(y for y in filtered_properties if y[5] == x) for x in frag_dc_names[:max(5, alternatives + 1)]]
             final_hits = [list(x) for x in zip(*final_hits)]
             hit_dict[fragment_masses[i]] = {'Theoretical fragment masses': [float(x) for x in final_hits[1]],
                                             'Domon-Costello nomenclatures': final_hits[5],
@@ -5682,7 +5696,7 @@ def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iteration
 
 
 def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities = True, min_intensity = 0.0, min_isotope_count = 2,
-                  validate_pattern = False, relabel = False, bound_isotope_ratio = False):
+                  validate_pattern = False, relabel = False, bound_isotope_ratio = False, return_charges = False):
     """collapses isotope patterns of an MS2 spectrum onto their monoisotopic peak\n
    | Arguments:
    | :-
@@ -5696,10 +5710,12 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
    | validate_pattern (bool): whether a pattern only continues with peaks of 5-120% of the intensity of its previous peak; default:False
    | relabel (bool): whether a pattern whose first peak has less than half the intensity of its most intense peak is named by the latter; default:False
    | bound_isotope_ratio (bool): whether each peak of a pattern has at most max(1, 0.0011 x fragment mass) times the intensity of the previous one, as
-   |                         isotope patterns of glycans and peptides do (used for glycopeptides); default:False\n
+   |                         isotope patterns of glycans and peptides do (used for glycopeptides); default:False
+   | return_charges (bool): whether to also return the charge each isotope pattern's spacing shows, as a dictionary of form monoisotopic m/z : charge
+   |                        (a peak without a pattern is not in it); default:False\n
    | Returns:
    | :-
-   | Returns a dictionary of form (fragment) m/z : intensity, sorted by descending intensity
+   | Returns a dictionary of form (fragment) m/z : intensity, sorted by descending intensity, and with return_charges the charges of the patterns
    """
     # a NaN m/z is no peak (it used to make the whole spectrum one peak at NaN)
     items = [(m, i) for m, i in peaks.items() if i >= min_intensity and m == m]
@@ -5727,7 +5743,7 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
         sorted_peaks, ints, arr = [sorted_peaks[k] for k in keep.tolist()], [ints[k] for k in keep.tolist()], arr[keep]
         masses = arr.tolist() if plain else [m for m, _ in sorted_peaks]
     consumed = [False] * len(sorted_peaks)
-    deisotoped = {}
+    deisotoped, charges = {}, {}
     spacings = [1.0034 / z for z in range(1, precursor_charge + 1)]
     # Whether any peak lies one isotope spacing of a tested charge above a peak, for all peaks at once (with the bounds the search below computes): a peak
     # without one starts no pattern, which spares most peaks of a pooled orbitrap or TOF spectrum the search
@@ -5749,9 +5765,9 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
         else:
             lo, hi = bisect.bisect_left(masses, current_mass - mass_tolerance), bisect.bisect_right(masses, current_mass + mass_tolerance)
             consumed[lo:hi] = [True] * (hi - lo)
-        best_pattern = [i]
+        best_pattern, best_charge = [i], None
         # Check all charge states
-        for spacing in spacings if partner[i] else []:
+        for z, spacing in enumerate(spacings if partner[i] else [], 1):
             next_mass = current_mass
             charge_pattern = [i]
             # With bound_isotope_ratio, an isotope peak is at most max(1, 0.0011 x fragment mass) times the peak before it (twice the M+1 share of
@@ -5773,7 +5789,7 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
                     charge_pattern.append(j)
                     next_mass = candidate_mass
             if len(charge_pattern) > len(best_pattern):
-                best_pattern = charge_pattern
+                best_pattern, best_charge = charge_pattern, z
         if len(best_pattern) >= min_isotope_count:
             apex = max(best_pattern, key = ints.__getitem__)
             # With relabel, a pattern whose first peak is less than half its most intense one is named by the most intense: in spectra pooled from many
@@ -5783,9 +5799,11 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
                 lo, hi = bisect.bisect_left(masses, masses[j] - mass_tolerance), bisect.bisect_right(masses, masses[j] + mass_tolerance)
                 consumed[lo:hi] = [True] * (hi - lo)
             deisotoped[mono_mass] = sum(sorted_peaks[j][1] for j in best_pattern) if sum_intensities else sorted_peaks[i][1]
+            charges[mono_mass] = best_charge
         else:
             deisotoped[sorted_peaks[i][0]] = sorted_peaks[i][1]
-    return dict(sorted(deisotoped.items(), key = lambda x: x[1], reverse = True))
+    deisotoped = dict(sorted(deisotoped.items(), key = lambda x: x[1], reverse = True))
+    return (deisotoped, charges) if return_charges else deisotoped
 
 
 def spectrum_hits(input_string, peaks, charge, mass_threshold = 0.5, mass_threshold_ppm = None, mass_tag = None, sample_prep = 'underivatized', max_cleavages = 3, **kwargs):
@@ -5810,12 +5828,17 @@ def spectrum_hits(input_string, peaks, charge, mass_threshold = 0.5, mass_thresh
     # monoisotopic peak of a heavy fragment, whose M+1 is often the most intense one (and more so when the isolation window centered the precursor's M+1);
     # glycopeptides with bounded isotope ratios, as the glycopeptide functions score them
     glycopeptide = bool(resolve_spectrum_input(input_string)[0])
-    mono = sorted({m for relabel in (False, True) for m in deisotope_ms2(peaks, max(abs(charge), 1), min(mass_threshold, 0.05), relabel = relabel,
-                                                                          bound_isotope_ratio = glycopeptide)})
+    readings = [deisotope_ms2(peaks, max(abs(charge), 1), min(mass_threshold, 0.05), relabel = relabel, bound_isotope_ratio = glycopeptide, return_charges = True)
+                for relabel in (False, True)]
+    mono = sorted({m for deisotoped, _ in readings for m in deisotoped})
+    # Where isotopes are resolved (accurate MS2), a peak whose 13C peak lies 1.003 above it, with none at half or a third of that, is singly charged and only
+    # takes singly charged fragments: else small peaks took doubly and triply charged fragments of three cleavages. A peak half a spacing away can be another
+    # ion's by chance, so a multiply charged pattern restricts nothing
+    seen = {m: z for _, charges in readings for m, z in charges.items() if z == 1} if mass_threshold_ppm is not None or mass_threshold <= 0.05 else None
     # (a ppm tolerance alone bounds the matches: CandyCrumbs' Da window, 0.5 by default, is then wider at any fragment m/z)
     return CandyCrumbs(input_string, mono, None if mass_threshold_ppm is not None else mass_threshold, mass_threshold_ppm = mass_threshold_ppm,
                        max_cleavages = max_cleavages, simplify = True, charge = charge, mass_tag = mass_tag, sample_prep = sample_prep,
-                       intensities = [peaks[m] for m in mono], **kwargs)
+                       intensities = [peaks[m] for m in mono], fragment_charges = seen, **kwargs)
 
 
 def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_threshold = None,
