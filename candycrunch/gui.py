@@ -2,6 +2,7 @@
 import ast
 import contextlib
 import faulthandler
+import gc
 import glob
 import gzip
 import html
@@ -49,6 +50,19 @@ except ImportError as error:
 from candycrunch import __version__, references
 from candycrunch.utils import PALETTE, acidic_count, format_composition, one_file_per_run, read_glycan_database, read_transition_list, rt_drift, vc
 from viscose.qt import DPI, Canvas, ChartEvent, ChartView, Target, Toolbar
+
+# Python 3.14.0 to 3.14.4 collect cycles incrementally, and a collection that starts in one of the window's threads while it works (GlycanImages, Annotator)
+# can crash the process inside the collector (an access violation); 3.14.5 brought back the generational collector. There, a thread of its own collects at
+# the usual threshold instead, which never crashed
+if (3, 14) <= sys.version_info[:3] < (3, 14, 5) and gc.isenabled():
+    def _collect_cycles():
+        while True:
+            time.sleep(0.05)
+            if gc.get_count()[0] > gc.get_threshold()[0]:
+                gc.collect(1)
+
+    gc.disable()
+    threading.Thread(target = _collect_cycles, daemon = True, name = 'cycle collector').start()
 
 # Defaults and constants are read from prediction.py's source, so the app always offers the library's own defaults without importing torch. Only the
 # statements read are parsed: the whole module took 0.15 s at every start of the window, the worker, and each of its pool processes
