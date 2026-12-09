@@ -353,7 +353,7 @@
     },
     "GPST000750": {
         "scores": {
-            "(True, True, 'xlsx')": 0.9999999850000002,
+            "(True, True, 'xlsx')": 0.6666666577777778,
             "(True, True, 'raw')": 0.6666666577777778
         },
         "gt_hash": "14844536026404721138-hungarian-halfopen-seeded-braces",

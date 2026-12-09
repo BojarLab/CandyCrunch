@@ -1583,6 +1583,94 @@ def ion_trace(ms1, mz, rt, half_width = 0.75, ppm = 7.0):
     return out
 
 
+def isolation_window_precursors(ms1, rt, mz, charge, width, min_share = 0.2, charges = range(2, 9), ppm = 10.0, averaged = 6, isotope_spacing = ISOTOPE_SPACING):
+    """the other precursors an MS2 scan isolated with its own (a chimeric spectrum): the isotope envelopes in its isolation window in the survey scan before it besides the
+    precursor's, each with its charge (the most isotope peaks on either side of its strongest peak in the window, a tie to the higher charge), monoisotopic m/z
+    (averaged_precursor_mz) and share (its intensity in the window over the precursor's). The window is centered on the precursor's most intense isotope peak, the peak the
+    instrument isolated, as a file holds the window's width but not always its center. An envelope read again at another of its peaks (the precursor's own or one found
+    before: the same charge, whole isotope steps apart within twice ppm, as averaged_precursor_mz walks down to the monoisotopic peak) is passed over\n
+    | Arguments:
+    | :-
+    | ms1 (tuple): flat MS1 data from process_mzML_stack, (rts sorted ascending, mzs, intensities, scan offsets)
+    | rt (float): retention time of the MS2 scan
+    | mz (float): monoisotopic m/z of its precursor
+    | charge (int): the precursor's charge
+    | width (float): the isolation window's width in m/z
+    | min_share (float): smallest share an envelope must have; default:0.2
+    | charges (iterable): the charges an envelope may have; default:2 to 8
+    | ppm (float): half-width of a peak's window; default:10.0
+    | averaged (int): survey scans summed on either side for the monoisotopic m/z; default:6
+    | isotope_spacing (float): spacing of the isotopes; default:ISOTOPE_SPACING\n
+    | Returns:
+    | :-
+    | Returns a list of (monoisotopic m/z, charge, share), the envelope with the strongest peak in the window first
+    """
+    rts, mzs, ints, offsets = ms1
+    s = max(int(np.searchsorted(rts, rt)) - 1, 0)
+    scan_mz, scan_int = mzs[offsets[s]:offsets[s + 1]], ints[offsets[s]:offsets[s + 1]]
+    used, out = np.zeros(len(scan_mz), dtype = bool), []
+
+    def envelope(mono, z):
+        # the scan's peaks of an envelope, from one isotope step below its monoisotopic m/z to ten above
+        targets = mono + np.arange(-1, 11) * isotope_spacing / z
+        lo, hi = np.searchsorted(scan_mz, targets * (1 - ppm * 1e-6)), np.searchsorted(scan_mz, targets * (1 + ppm * 1e-6), side = 'right')
+        mask = np.zeros(len(scan_mz), dtype = bool)
+        for a, b in zip(lo, hi):
+            mask[a:b] = True
+        return mask
+
+    def same(mono, z, seen):
+        # one envelope read at another of its peaks: the same charge and a whole number of isotope steps apart, within twice ppm (an averaged m/z lies some ppm off a scan's peaks)
+        for other, other_z in seen:
+            steps = (mono - other) * z / isotope_spacing
+            if z == other_z and abs(steps) <= 11 and abs(mono - other - round(steps) * isotope_spacing / z) <= 2 * ppm * 1e-6 * mono:
+                return True
+        return False
+
+    own = envelope(mz, charge)
+    if not own.any():
+        return out
+    # the isolated peak is the strongest of the precursor's from its monoisotopic one up
+    peaks = own & (scan_mz >= mz * (1 - ppm * 1e-6))
+    center = scan_mz[peaks][np.argmax(scan_int[peaks])] if peaks.any() else mz
+    window = (scan_mz >= center - width / 2) & (scan_mz <= center + width / 2)
+    total = float(scan_int[own & window].sum())
+    used |= own
+    seen = [(mz, charge)]
+    if total <= 0:
+        return out
+    for p in np.flatnonzero(window & ~used)[np.argsort(-scan_int[window & ~used], kind = 'stable')]:
+        if used[p]:
+            continue
+        found = []
+        for z in charges:
+            steps = 0
+            for direction in (1, -1):
+                for step in range(1, 4):
+                    target = scan_mz[p] + direction * step * isotope_spacing / z
+                    k = int(np.searchsorted(scan_mz, target * (1 - ppm * 1e-6)))
+                    if k >= len(scan_mz) or scan_mz[k] > target * (1 + ppm * 1e-6):
+                        break
+                    steps += 1
+            found.append((steps, z))
+        steps, z = max(found)
+        used[p] = True
+        if not steps:
+            continue
+        mono = averaged_precursor_mz(ms1, rt, float(scan_mz[p]), z, averaged, isotope_spacing)
+        mask = envelope(mono, z) | envelope(float(scan_mz[p]), z)
+        mask[p] = True
+        if same(mono, z, seen):
+            used |= mask
+            continue
+        seen.append((mono, z))
+        share = float(scan_int[mask & window & ~used].sum() + scan_int[p]) / total
+        used |= mask
+        if share >= min_share:
+            out.append((float(mono), int(z), share))
+    return out
+
+
 def coeluting_lighter_ion(ms1, mz, charge, rt, mass_delta, min_height = 0.02, min_r = 0.8):
     """whether an ion has a partner mass_delta lighter at the same charge that co-elutes with it, as an adduct has its protonated form\n
     | Arguments:

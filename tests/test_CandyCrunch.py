@@ -2677,6 +2677,17 @@ def test_mass_spec_helpers_from_glycopeptide_search():
     assert envelope_reading(ms1, 500.0, 2, 1.0, shape, shape) == 'lighter'
     assert envelope_reading(ms1, 500.0 - 0.5017, 2, 1.0, shape, shape) == 'heavier'
     assert envelope_reading(ms1, 900.0, 2, 1.0, shape, shape) is None
+    # A precursor at 500.0 (2+) isolated in 2 m/z with a 3+ envelope at 500.3 and a lone peak: the 3+ envelope is the one other precursor, with its share of the window
+    from candycrunch.prediction import isolation_window_precursors
+    peaks = sorted([(500.0, 1000.0), (500.5017, 600.0), (501.0033, 200.0), (500.3, 400.0), (500.6345, 300.0), (500.969, 100.0), (499.7, 50.0), (502.5, 900.0), (502.8345, 500.0)])
+    scan = (np.array([1.0]), np.array([m for m, _ in peaks]), np.array([i for _, i in peaks]), np.array([0, len(peaks)]))
+    found = isolation_window_precursors(scan, 1.05, 500.0, 2, 2.0, min_share = 0.05)
+    assert len(found) == 1 and found[0][1] == 3 and np.isclose(found[0][0], 500.3, atol = 0.001) and np.isclose(found[0][2], 0.5)
+    assert isolation_window_precursors(scan, 1.05, 500.0, 2, 2.0, min_share = 0.6) == [] and isolation_window_precursors(scan, 1.05, 700.0, 2, 2.0) == []
+    # the precursor's own envelope 15 ppm off, as an averaged m/z can lie off a scan's peaks, is read as the precursor again, not as another one
+    shifted = sorted(peaks + [(500.0075, 500.0), (500.5092, 300.0)])
+    scan = (np.array([1.0]), np.array([m for m, _ in shifted]), np.array([i for _, i in shifted]), np.array([0, len(shifted)]))
+    assert [z for _, z, _ in isolation_window_precursors(scan, 1.05, 500.0, 2, 2.0, min_share = 0.05)] == [3]
     # An EThcD scan pairs with the HCD scan that triggered it, not across charges or too many scans
     df = pd.DataFrame({'scan': [1, 2, 3, 4, 50], 'm/z': [500.0, 500.001, 700.0, 700.0, 700.0], 'precursor_charge': [2, 2, 3, 3, 3], 'activation': ['HCD', 'EThcD', 'HCD', 'CID', 'EThcD'],
                        'analyzer': ['orbitrap'] * 5, 'peak_d': [{1.0: 1.0}, {2.0: 2.0}, {3.0: 3.0}, {3.5: 3.5}, {4.0: 4.0}]})
