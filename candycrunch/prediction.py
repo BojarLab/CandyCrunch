@@ -8707,7 +8707,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     # Rows with a top1_pred first, so every value of a group comes from one row (groupby.first skips NaN column by column), and of those the most confident
     # one (then the first file by name): the file listed first gave the group's gap rows its structure, charge and probabilities, which then depended on the
     # order of the files
-    master = pd.concat(finalized).reset_index().pipe(lambda x: x.assign(RT = x['RT'] + drift(x['RT'], x['condition_label'], x['composition']))).sort_values(
+    rows = pd.concat(finalized).reset_index().pipe(lambda x: x.assign(RT = x['RT'] + drift(x['RT'], x['condition_label'], x['composition']))) if finalized else None
+    master = rows.sort_values(
         ['top1_pred', 'confidence', 'condition_label'], key = lambda s: s.isna() if s.name == 'top1_pred' else -s if s.name == 'confidence' else s, kind = 'stable').groupby(
         ['mass_label', 'category_label']).agg(
         repr_mz = ('m/z', 'median'),
@@ -8719,6 +8720,34 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         repr_confidence = ('confidence', 'max'),
         present_in = ('condition_label', set)
     ).reset_index() if finalized else pd.DataFrame(columns = ['present_in', 'repr_confidence'])
+    master = master.assign(n_files = master['present_in'].map(len), n_peaks = 1, peak_window = intra_cat_thresh)
+    # An isomer group holds one peak per file, but a file whose survey scans resolve isomers (not ion-trap MS2, as in co_elute below) keeps two rows of one
+    # structure apart where the trace between them falls (finalise_predictions), and the group then holds both. For files with accurate survey scans each such
+    # peak is gap-filled on its own: at the RT of the file reporting the most of them, missing from the files without a row nearest to it, and searched within
+    # half the way to its neighbors (one entry per group, at the median RT, gave a file without MS2 for the group one of the peaks, and a file reporting one
+    # of them none of the others)
+    peak_master = master
+    resolving = {k for k in file_labels if accurate_ms1s[k] and not ion_traps[k] and ms1_paths[k]}
+    if finalized and resolving:
+        named = rows[rows['top1_pred'].notna() & rows['condition_label'].isin(resolving)]
+        counts = named.groupby(['mass_label', 'category_label', 'condition_label'], observed = True).size()
+        peaks = {}
+        for (m, c), n in counts[counts >= 2].groupby(level = [0, 1]):
+            ref = sorted(n[n == n.max()].index.get_level_values(2))[0]
+            rts = np.unique(named.loc[(named['mass_label'] == m) & (named['category_label'] == c) & (named['condition_label'] == ref), 'RT'].values.astype(float))
+            if len(rts) < 2:
+                continue
+            group = rows[(rows['mass_label'] == m) & (rows['category_label'] == c)]
+            nearest = np.abs(group['RT'].values.astype(float)[:, None] - rts[None, :]).argmin(axis = 1)
+            space = np.diff(rts)
+            windows = np.minimum(intra_cat_thresh, 0.5 * np.minimum(np.r_[np.inf, space], np.r_[space, np.inf]))
+            peaks[(m, c)] = [(rt, set(group['condition_label'].values[nearest == k]), w) for k, (rt, w) in enumerate(zip(rts, windows))]
+        if peaks:
+            entries = []
+            for r in master.to_dict('records'):
+                key = (r['mass_label'], r['category_label'])
+                entries.extend([{**r, 'repr_rt': rt, 'present_in': files, 'n_peaks': len(peaks[key]), 'peak_window': w} for rt, files, w in peaks[key]] if key in peaks else [r])
+            peak_master = pd.DataFrame(entries, columns = master.columns)
     for file_label, spectra_filepath in zip(file_labels, spectra_filepath_list):
         df_out, spectra_out = inference_dfs[file_label]
         file_mode = file_modes[file_label]
@@ -8732,8 +8761,9 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         # (anchors) scatter by more than a minute around any drift (other LC set-ups or columns), with no run aligned, tell no RT at which a group of one run
         # elutes in another (gap rows of such batches matched their glycan in under a third of cases); runs with too few anchors to tell (a dilution series'
         # most dilute run) keep their gap rows
-        missing = master[master['present_in'].apply(lambda s: file_label not in s and any(file_modes[f] == file_mode for f in s) and len(s) >= (2 if len(file_labels) >= 10 else 1)) &
-                         ~(master['repr_confidence'] < 0.5)] if rt_shift or not scattered else master.iloc[:0]
+        source = peak_master if accurate_ms1s[file_label] and df_out.attrs.get('ms1_calibration') else master
+        missing = source[np.array([file_label not in s and any(file_modes[f] == file_mode for f in s) and n >= (2 if len(file_labels) >= 10 else 1)
+                                   for s, n in zip(source['present_in'], source['n_files'])], dtype = bool) & ~(source['repr_confidence'] < 0.5)] if rt_shift or not scattered else source.iloc[:0]
         ms1 = None
         if ms1_paths[file_label] and not missing.empty:
             with np.load(ms1_paths[file_label]) as ms1_file:
@@ -8748,6 +8778,10 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             _, apex_rts, apex_ints, is_peak = extract_xic_areas(ms1, theo_mzs if calibration else missing['repr_mz'].values, file_rt(missing['repr_rt'].values, file_label, missing['repr_composition'].values),
                                                                 mz_tolerance = mass_tolerance, search_window = intra_cat_thresh,
                                                                 isotopes = 0, mz_calibration = calibration or (0, mass_tolerance))
+            for i in np.flatnonzero(missing['peak_window'].values.astype(float) < intra_cat_thresh):
+                _, apex_rts[i:i + 1], apex_ints[i:i + 1], is_peak[i:i + 1] = extract_xic_areas(
+                    ms1, np.array([theo_mzs[i] if calibration else missing['repr_mz'].iat[i]]), file_rt(missing['repr_rt'].values[i:i + 1], file_label, missing['repr_composition'].values[i:i + 1]),
+                    mz_tolerance = mass_tolerance, search_window = float(missing['peak_window'].iat[i]), isotopes = 0, mz_calibration = calibration or (0, mass_tolerance))
             # Then quantify that peak exactly like the MS2 rows of this file, so both share one abundance scale
             # with the other charge states the neutral mass allows, as finalise_predictions quantifies the MS2 rows
             z_max = int(max(np.abs(missing['repr_charge']).max(), np.abs(df_out['charge']).max() if len(df_out) else 1))
@@ -8783,9 +8817,26 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             # O-glycan release is in the batch) is another ion at its mass
             own_classes = {c for t in set(df_out['top1_pred']) if isinstance(t, str) for c in ('N', 'O', 'free') if enforce_class(t, c)} if len(df_out) else set()
             keep, gap_rts = np.zeros(len(missing), dtype = bool), defaultdict(list)
+
+            def resolved(i, t1, t2):
+                # Two peaks of the gap row's ion, as finalise_predictions keeps them apart: its survey-scan trace (3-scan medians, in the window of the envelope
+                # test) falls below half the lower of its maxima within 0.1 min of either RT on the way between them
+                center = theo_mzs[i] + calibration[0]
+                width = max(calibration[1], 5e-6 * center)
+                s0, s1 = int(np.searchsorted(ms1[0], min(t1, t2) - 0.1)), int(np.searchsorted(ms1[0], max(t1, t2) + 0.1, side = 'right'))
+                if s1 - s0 < 3:
+                    return False
+                trace = median3(np.array([ms1[2][ms1[3][s]:ms1[3][s + 1]][np.abs(ms1[1][ms1[3][s]:ms1[3][s + 1]] - center) <= width].sum() for s in range(s0, s1)]))
+                a, b = np.flatnonzero(np.abs(ms1[0][s0:s1] - min(t1, t2)) <= 0.1), np.flatnonzero(np.abs(ms1[0][s0:s1] - max(t1, t2)) <= 0.1)
+                if not len(a) or not len(b):
+                    return False
+                a, b = a[np.argmax(trace[a])], b[np.argmax(trace[b])]
+                return bool(b > a + 1 and trace[a + 1:b].min() < 0.5 * min(trace[a], trace[b]))
+
             for i in np.argsort(-np.nan_to_num(np.asarray(areas, dtype = float)), kind = 'stable'):
                 row, apex_rt = missing.iloc[i], apex_rts[i]
-                if not is_peak[i] or apex_ints[i] < floor or (np.abs(own_rts.get(row['mass_label'], np.zeros(0)) - apex_rt) <= rt_diff).any():
+                apart = bool(calibration) and row['n_peaks'] > 1
+                if not is_peak[i] or apex_ints[i] < floor or any(abs(r - apex_rt) <= rt_diff and not (apart and resolved(i, r, apex_rt)) for r in own_rts.get(row['mass_label'], [])):
                     continue
                 if own_classes and isinstance(row['repr_top1'], str) and not any(enforce_class(row['repr_top1'], c) for c in own_classes) and any(
                         enforce_class(row['repr_top1'], c) for c in ('N', 'O', 'free')):
@@ -8838,7 +8889,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                     continue
                 if isinstance(row['repr_composition'], dict):
                     ck = stringify_dict(row['repr_composition'])
-                    if (np.abs(np.array(comp_rts.get(ck, []) + gap_rts[ck]) - apex_rt) <= rt_diff).any():
+                    if any(abs(r - apex_rt) <= rt_diff and not (apart and resolved(i, r, apex_rt)) for r in comp_rts.get(ck, []) + gap_rts[ck]):
                         continue
                     gap_rts[ck].append(apex_rt)
                 keep[i] = True
