@@ -47,7 +47,7 @@ If you would like to run our main inference function from the command line, you 
 <pre>
 --mode, type=string: mass spectrometry mode; options are 'negative' or 'positive'; default: 'negative' <br />
 --max_charge, type=int: maximum precursor charge to consider; default:3 <br />
---sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', and 'peracetylated'; default:'underivatized' <br />
+--sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', and 'peracetylated'; the oxonium ions of accurate positive-mode MS2 spectra override 'underivatized' and 'permethylated'; default:'underivatized' <br />
 --sialic_derivatization, type=string: linkage-specific sialic acid derivatization of underivatized samples, or of samples permethylated after it; options are 'EE' (ethyl esterification), 'EEA' (ethyl esterification and amidation), 'ME' (methyl esterification), 'DMA' (dimethylamidation), 'SALSA', 'GQ' (glycoqueuing: aniline on every sialic acid, which tells no linkage; with GirardP), and 'GQ-d5' (d5-aniline on a2-6); precursor masses then tell a2-6 from a2-3/8/9 sialic acids; default:None <br />
 --reducing_end_variants, type=string(s): other reducing ends the glycans may carry: 'free' (glycans that escaped reduction or labeling, counted for their glycan), 'ethyl_glycoside' (rows of their own), 'glycosylamine' (PA glycans whose label was not reduced, counted for their glycan), and/or 'glycosylaminitol' (1-amino-1-deoxy-alditols of reduced N-glycans that were still glycosylamines when reduced, counted for their glycan); give none of them to turn this off; default: free, plus ethyl_glycoside for lipid, glycosylamine for PA, and glycosylaminitol for reduced N-glycans <br />
 --adducts, type=string(s): ions that carry the charge of the precursors in place of protons, e.g., Li+ for lithium salts in the mobile phase ([M+Li]+, [M+2Li]2+, ...); the usual adducts (Na+, K+, NH4+ in positive, acetate, formate, HCO3- in negative mode) are always considered; default:None (Na+ for permethylated glycans in positive mode) <br />
@@ -62,7 +62,7 @@ If you would like to run our main inference function from the command line, you 
 --spectra, type=bool: whether to also output the actual spectra used for prediction, as a peak_d column; default:False <br />
 --get_missing, type=bool: whether to also organize spectra without a matching prediction but a valid composition; default:False <br />
 --filter_out, type=string(s): space-separated monosaccharide or modification types; compositions containing any of them are not considered (e.g., Pen if you know there is none); the list replaces the default, and giving none of them filters nothing; Ac is always left out of permethylated and peracetylated samples; default: HexA <br />
---ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matching compositions, and filtering by ppm error (all on precursors), and for matching fragments of ion-trap MS2 (orbitrap MS2 are matched at 15 ppm, other MS2 at 0.05 Da) unless a fragment tolerance is given; default:300 <br />
+--ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matching compositions, and filtering by ppm error (all on precursors), and for matching fragments of ion-trap MS2 (orbitrap MS2 are matched within 0.02 Da and 15 ppm, other MS2 at 0.05 Da) unless a fragment tolerance is given; default:300 <br />
 --fragment_tolerance, type=float: fragment (MS2) mass tolerance in Da, in place of the MS2 analyzer's; default:None (by analyzer) <br />
 --fragment_ppm, type=float: fragment (MS2) mass tolerance in ppm, alone or on top of --fragment_tolerance; default:None (by analyzer) <br />
 --pred_thresh, type=float: minimum model probability of a structure among the isomers of its composition; default:0.01 <br />
@@ -143,11 +143,11 @@ temperature, type=float: the temperature factor used to calibrate logits; defaul
 spectra, type=bool: whether to also output the actual spectra used for prediction; the result is then a tuple (dataframe, list of peak dictionaries); default:False <br />
 get_missing, type=bool: whether to also organize spectra without a matching prediction but a valid composition; default:False <br />
 filter_out, type=set: set of monosaccharide or modification types that is used to filter out compositions (e.g., if you know there is no Pen); Ac is always left out of permethylated and peracetylated samples; default:{'HexA'} <br />
-ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matching compositions, and filtering by ppm error (all on precursors), and for matching fragments of ion-trap MS2 (orbitrap MS2 are matched at 15 ppm, other MS2 at 0.05 Da) unless a fragment tolerance is given; default:300 <br />
+ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matching compositions, and filtering by ppm error (all on precursors), and for matching fragments of ion-trap MS2 (orbitrap MS2 are matched within 0.02 Da and 15 ppm, other MS2 at 0.05 Da) unless a fragment tolerance is given; default:300 <br />
 fragment_tolerance, type=float: fragment (MS2) mass tolerance in Da, in place of the MS2 analyzer's; default:None (by analyzer) <br />
 fragment_ppm, type=float: fragment (MS2) mass tolerance in ppm, alone or on top of fragment_tolerance; default:None (by analyzer) <br />
 crumbs_thresh, type=float: CandyCrumbs annotation score a prediction has to exceed to be kept (2 lower for files with orbitrap or timsTOF survey scans); default:3 <br />
-sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', and 'peracetylated'; default:'underivatized' <br />
+sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', and 'peracetylated'; the oxonium ions of accurate positive-mode MS2 spectra override 'underivatized' and 'permethylated'; default:'underivatized' <br />
 extra_thresh, type=float: model probability from which structures of another glycan class are allowed (e.g., N-glycans in O-glycan samples); default:0.2 <br />
 supplement, type=bool: whether to impute observed biosynthetic intermediaries from biosynthetic networks; default:True <br />
 experimental, type=bool: whether to impute missing predictions via database searches etc.; default:True <br />

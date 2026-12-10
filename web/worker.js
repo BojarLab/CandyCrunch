@@ -15,10 +15,11 @@ async function init(threads) {
   py = await loadPyodide({stdout: (text) => post('log', {text}), stderr: (text) => post('log', {text})});
   post('status', {text: 'Loading CandyCrunch and its packages'});
   await py.loadPackage('micropip', {messageCallback: () => {}});
-  // The wheels the Pages workflow built (glycowork from the ref CI tests against, then candycrunch); micropip takes the rest from Pyodide and PyPI
+  // The wheels the Pages workflow built (glycowork from the ref CI tests against, then candycrunch); micropip takes the rest from Pyodide and PyPI, PyPI's
+  // at the versions pip resolved for the build (packaging/build_web.py), as micropip's own resolution does not backtrack
   const manifest = await (await fetch(new URL('wheels/manifest.json', self.location.href))).json();
   const micropip = py.pyimport('micropip');
-  await micropip.install(manifest.wheels.map((w) => new URL('wheels/' + w, self.location.href).href));
+  await micropip.install.callKwargs(manifest.wheels.map((w) => new URL('wheels/' + w, self.location.href).href), {constraints: manifest.constraints});
   micropip.destroy();
   post('status', {text: 'Loading the model'});
   // The model is made now, while the heap is small: made during a run, its build took its place on top of the run's data

@@ -37,7 +37,8 @@ def read_standard(text):
 
 
 def glycan_report(features, runs, filepath = None, spectra_filepaths = None, standards = None, sample_names = None, modification = 'reduced',
-                  sample_prep = 'underivatized', title = 'Glycan profiles', settings = None, drawings = True, linked_slope = 0.3, spectra = True):
+                  sample_prep = 'underivatized', title = 'Glycan profiles', settings = None, drawings = True, linked_slope = 0.3, spectra = True, mass_tag = None,
+                  sialic_derivatization = None):
     """the report of a batch: wrap_inference_batch's features as the glycan profile of every sample (structures, or compositions, summed over their peaks
     at different retention times, in % of the sample's glycan signal), glycowork's motifs per sample, sample checks, and every peak with a note on what is not in the
     profile; with an internal standard, each sample's glycan signal relative to it, and the standard (and any ion that comes with it) out of the profile; as
@@ -69,7 +70,7 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
    | its spectrum takes)
    """
     from glycowork.motif.processing import canonicalize_composition, get_class
-    from glycowork.motif.tokenization import composition_to_mass, get_formula, get_ion_mzs
+    from glycowork.motif.tokenization import composition_to_mass, get_formula, get_ion_mzs, modification_formula_dict
     from glycowork.motif.annotate import quantify_motifs
     from candycrunch.differential import abundance_table, _row_label
     from candycrunch import __version__
@@ -81,12 +82,19 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     run_cols = sorted([r for r in runs if r in features.columns], key = lambda r: [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', str(r))])
     names = {r: (sample_names or {}).get(r, r) for r in run_cols}
     samples = [names[r] for r in run_cols]
-    end = modification[0] if isinstance(modification, (list, tuple)) else modification
-    end = None if end in ('custom', 'unreduced') else end
+    ends = list(modification) if isinstance(modification, (list, tuple)) else [modification]
+    end = None if ends[0] in ('custom', 'unreduced') else ends[0]
+    # A glycan as measured: the runs' reducing end with its label's mass_tag, or the one its feature names (another of the runs' ends, or a side product's
+    # group on the free glycan), and its sialic acids as derivatized
+    other = lambda e: isinstance(e, str) and (e in ends[1:] or e in REDUCING_END_GROUPS)
+    own_end = lambda e: (e if e in modification_formula_dict else None) if other(e) else end
+    group = lambda e: REDUCING_END_GROUPS.get(e, '') if other(e) else ''
+    neutral = lambda c, e: composition_to_mass(c, sample_prep = sample_prep, modification = own_end(e), sialic_derivatization = sialic_derivatization, adduct = group(e) or None) + (0 if other(e) else mass_tag or 0)
     # (the (de)protonated ion of charge z: glycowork's ions of a mass come by charge, from 1 to z)
-    ion_mz = lambda c, z: list(get_ion_mzs(composition_to_mass(c, sample_prep = sample_prep, modification = end), max_charge = z).values())[abs(z) - 1]
-    formula = lambda c: get_formula(c, sample_prep = sample_prep, modification = end)
-    mass = lambda c: composition_to_mass(c, sample_prep = sample_prep, modification = end) if isinstance(c, dict) and c else np.nan
+    ion_mz = lambda c, z, e = None: list(get_ion_mzs(neutral(c, e), max_charge = z).values())[abs(z) - 1]
+    formula = lambda c, e = None: get_formula(c, sample_prep = sample_prep, modification = own_end(e), sialic_derivatization = sialic_derivatization, adduct = group(e) or None)
+    mass = lambda c, e = None: neutral(c, e) if isinstance(c, dict) and c else np.nan
+    feature_ends = features['reducing_end'] if 'reducing_end' in features.columns else pd.Series(None, index = features.index, dtype = object)
     flags = features['flag'].fillna('').astype(str) if 'flag' in features.columns else pd.Series('', index = features.index)
     excluded = features['excluded'].astype(bool) if 'excluded' in features.columns else pd.Series(False, index = features.index)
     note = pd.Series(['; '.join(f"{CLASS_NAMES.get(get_class(s) if isinstance(s, str) else '', 'Glycan')}, {PEAK_NOTES[f]}" if f == 'other class' else PEAK_NOTES.get(f, f)
@@ -100,6 +108,8 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
         hits = features[[c == comp for c in features['composition']]]
         best = hits.loc[hits['n_files_ms2'].idxmax()] if len(hits) else None
         charge = int(s.get('charge') or (best['charge'] if best is not None else features['charge'].iloc[0]))
+        # (a charge given without its sign has the runs' polarity)
+        charge = abs(charge) * (-1 if (features['charge'] < 0).mean() >= 0.5 else 1)
         specs.append({'composition': comp, 'charge': charge, 'rt': s.get('rt') or (float(best['RT']) if best is not None else None), 'mz': ion_mz(comp, charge),
                       'name': s.get('name') or format_composition(comp, 'letters'), 'feature': best.name if best is not None and not s.get('rt') else None})
         note[[c == comp for c in features['composition']]] = f"Internal standard {specs[-1]['name']}"
@@ -108,7 +118,7 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     checks, analyzers = {r: {} for r in run_cols}, {}
     in_profile = (note == '') & ~excluded
     candidates = features.index[in_profile & np.array([isinstance(c, dict) and bool(c) for c in features['composition']])]
-    cand_mz = [ion_mz(features.loc[i, 'composition'], int(features.loc[i, 'charge'])) for i in candidates]
+    cand_mz = [ion_mz(features.loc[i, 'composition'], int(features.loc[i, 'charge']), feature_ends[i]) for i in candidates]
     measured, genuine = pd.DataFrame(np.nan, index = candidates, columns = run_cols), pd.DataFrame(False, index = candidates, columns = run_cols)
     labels = [_row_label(s, c) for s, c in zip(features['top1_pred'], features['composition'])]
     if specs and spectra_filepaths:
@@ -137,8 +147,9 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
             t = runs[r].reset_index()
             t = t[np.array([isinstance(c, dict) and bool(c) for c in t['composition']]) & t.get('adduct', pd.Series(None, index = t.index)).isna().values & (t['rel_abundance'] > 0).values
                   & ~in_source_rows(t, runs[r].attrs.get('accurate_survey', False))]
-            areas = extract_xic_areas(ms1, [ion_mz(c, z) for c, z in zip(t['composition'], t['charge'])], t['RT'].values, charges = t['charge'].values,
-                                      mz_tolerance = tol, weights = t['rel_abundance'].values, glycans = [formula(c) for c in t['composition']]) if len(t) else np.zeros(0)
+            row_ends = t['reducing_end'] if 'reducing_end' in t.columns else [None] * len(t)
+            areas = extract_xic_areas(ms1, [ion_mz(c, z, e) for c, z, e in zip(t['composition'], t['charge'], row_ends)], t['RT'].values, charges = t['charge'].values,
+                                      mz_tolerance = tol, weights = t['rel_abundance'].values, glycans = [formula(c, e) for c, e in zip(t['composition'], row_ends)]) if len(t) else np.zeros(0)
             checks[r].update({'signal': float(areas.sum()), 'ms2': len(df)})
             if len(candidates):
                 # (apex heights, not areas, as integration bounds scatter more; whether the apex is a peak of its own is kept apart, as where a run's RT
@@ -237,12 +248,12 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     for g in table.index:
         f = feats[feats['label'] == g]
         main = f.loc[f[run_cols].fillna(0).mean(axis = 1).idxmax()]
-        comp, z, structure = main['composition'], int(main['charge']), g if g in structures else ''
+        comp, z, structure, end_of = main['composition'], int(main['charge']), g if g in structures else '', feature_ends[main.name]
         e = evidence.get(g)
         support = runs[e[1]]['supported_by'].iat[e[2]] if structure and e and 'supported_by' in runs[e[1]].columns else ''
         rows.append({'Structure': structure, 'Composition': format_composition(comp, 'names'),
-                     'Class': get_class(structure) if structure else '', 'Formula': formula(comp), 'Mass': mass(comp),
-                     'm/z (theoretical)': ion_mz(comp, z), 'Charge': z, 'RT (min)': ', '.join(f'{x:.1f}' for x in sorted(f['RT'])),
+                     'Class': get_class(structure) if structure else '', 'Formula': formula(comp, end_of), 'Mass': mass(comp, end_of),
+                     'm/z (theoretical)': ion_mz(comp, z, end_of), 'Charge': z, 'RT (min)': ', '.join(f'{x:.1f}' for x in sorted(f['RT'])),
                      'GlyTouCan ID': next((x for x in f.get('GlyTouCan_ID', []) if isinstance(x, str) and x), ''), 'Best confidence': confidence.get(structure, np.nan),
                      # (the residues placed and the readings, without the count of residues before them)
                      'Diagnostic ions': re.sub(r'^\d+/\d+ residues supported(: |; |$)', '', support) if isinstance(support, str) else '',
@@ -277,7 +288,8 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
         spectrum_rows.append({'Glycan': g if g in structures else format_composition(meta.loc[g, '_composition'], 'names'), 'Sample': names[r], 'RT (min)': float(t['RT'].iat[k]),
                               'Precursor m/z': float(t['m/z'].iat[k] if 'm/z' in t.columns else t.index[k]), 'Charge': int(t['charge'].iat[k]), 'Confidence': rank[0] if rank[0] >= 0 else np.nan,
                               '_glycan': j, '_annotation': {'structure': g, 'peaks': peaks, 'charge': int(t['charge'].iat[k]), 'tolerance': da or 300 * MZ_REF / 1e6,
-                                                            'ppm': ppm, 'mass_tag': crumbs_mass_dict.get((row_end, sample_prep), 0), 'sample_prep': sample_prep,
+                                                            'ppm': ppm, 'mass_tag': crumbs_mass_dict.get((row_end, sample_prep), 0) + (
+                                                                (mass_tag or 0) if not isinstance(own, str) or own.startswith('custom') else 0), 'sample_prep': sample_prep,
                                                             'candidates': [p[0] for p in preds if p[0] != g] if g in structures and isinstance(preds, list) else [],
                                                             'ion_trap': ppm is None and (da or 1) > 0.1, 'kwargs': kwargs}})
     # (most abundant first)
@@ -301,11 +313,11 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
     # (a glycan that also comes with the standard shows what rises above its background)
     vals = values[run_cols].astype(float).div(total.replace(0, np.nan), axis = 1) * 100
     vals.columns = samples
-    theoretical = pd.Series([ion_mz(c, z) if isinstance(c, dict) and c else np.nan for c, z in zip(features['composition'], features['charge'])], index = features.index)
+    theoretical = pd.Series([ion_mz(c, z, e) if isinstance(c, dict) and c else np.nan for c, z, e in zip(features['composition'], features['charge'], feature_ends)], index = features.index)
     # (a peak read as another ion than its (de)protonated one, a metal or anion adduct, keeps only its measured m/z)
     theoretical[(theoretical - features['m/z']).abs() > 1] = np.nan
     peak_table = pd.concat([pd.DataFrame({'Note': note, 'Structure': features['top1_pred'].fillna(''), 'Composition': [format_composition(c, 'names') for c in features['composition']],
-                                          'Mass': [mass(c) for c in features['composition']], 'm/z (theoretical)': theoretical,
+                                          'Mass': [mass(c, e) for c, e in zip(features['composition'], feature_ends)], 'm/z (theoretical)': theoretical,
                                           'm/z (measured)': features['m/z'], 'Charge': features['charge'].astype(int), 'RT (min)': features['RT'],
                                           'GlyTouCan ID': features.get('GlyTouCan_ID', ''), 'Samples with MS2': features['n_files_ms2'],
                                           'Samples detected': (vals > 0).sum(axis = 1)}), vals.where(vals > 0)], axis = 1)
@@ -527,6 +539,8 @@ def write_report(report, filepath, drawings = True, spectra = True):
     add_svg_twins(filepath, svgs)
 
 
+# Groups on the free glycan's reducing end of the side products wrap_inference reports at their own m/z, named in reducing_end (its default reducing_end_variants)
+REDUCING_END_GROUPS = {'free': '', 'glycosylaminitol': 'NH3-O', 'glycosylamine': 'C5H4N2-O', 'ethyl glycoside': 'C2H4'}
 # CandyCrunch's settings in the terms of GlycoPOST's MIRAGE 2025 submission form (project type Glycomics MS 2025), its dropdown entries where it has them
 MIRAGE_SAMPLES = {'N': 'N-linked oligosaccharides', 'O': 'O-linked oligosaccharides', 'free': 'Oligosaccharides', 'lipid': 'Glycolipids'}
 MIRAGE_ENDS = {'reduced': 'Reduction to alditols', 'reduced_D': 'Reduction to alditols with borodeuteride', '2AA': '2-AA label', '2AB': '2-AB label',
@@ -570,7 +584,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
     from candycrunch.prediction import wrap_inference, wrap_inference_batch, mass_check, RUN_ADDUCTS, MZ_REF, TRANSITION_NOTE, glycans as vocabulary
     from candycrunch.utils import format_composition
     defaults = {k: p.default for f in (wrap_inference, wrap_inference_batch) for k, p in inspect.signature(f).parameters.items() if p.default is not inspect.Parameter.empty}
-    s = defaults | {k: v for k, v in (settings or {}).items() if v is not None}
+    s = defaults | {'glycan_class': 'N'} | {k: v for k, v in (settings or {}).items() if v is not None}
     runs = {r: (t[0] if isinstance(t, tuple) else t) for r, t in runs.items()}
     # (the app keeps each run's m/z as a column)
     runs = {r: t.set_index('m/z') if 'm/z' in t.columns else t for r, t in runs.items()}
@@ -677,11 +691,14 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
     carriers = contextvars.copy_context()
     carriers.run(RUN_ADDUCTS.set, tuple(user_adducts))
 
-    def theoretical(mz, z, structure, composition, end):
-        glycan = structure if structure else composition_to_mass(composition, sample_prep = prep) if isinstance(composition, dict) and composition else None
+    def theoretical(mz, z, structure, composition, end, group = None):
+        # (a side product of another reducing end, at its observed m/z: the free glycan plus its group)
+        glycan = structure if structure and group is None else composition_to_mass(composition, sample_prep = prep, sialic_derivatization = sialic, adduct = group or None) if (
+            isinstance(composition, dict) and composition) else None
         if glycan is None or not z:
             return np.nan
-        ions = carriers.run(mass_check, mz, glycan, mode = 'negative' if z < 0 else 'positive', modification = end, sample_prep = prep, mass_tag = s.get('mass_tag'),
+        ions = carriers.run(mass_check, mz, glycan, mode = 'negative' if z < 0 else 'positive', modification = end if group is None else None, sample_prep = prep,
+                            mass_tag = s.get('mass_tag') if group is None else None,
                             double_thresh = 0, triple_thresh = 0, quadruple_thresh = 0, mass_tolerance = 1.0, permitted_charges = [abs(z)], sialic_derivatization = sialic)
         return min(ions, key = lambda m: abs(m - mz)) if ions else np.nan
 
@@ -699,7 +716,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
             structure, z = structure if isinstance(structure, str) else '', int(z) if pd.notna(z) else 0
             own = row.get('reducing_end')
             end = own if isinstance(own, str) and own in ends else ends[0]
-            theory = theoretical(float(mz), z, structure, composition, None if end == 'custom' else end)
+            theory = theoretical(float(mz), z, structure, composition, None if end == 'custom' else end, REDUCING_END_GROUPS.get(own) if isinstance(own, str) and own not in ends else None)
             spectra = int(row['num_spectra']) if pd.notna(row.get('num_spectra')) else 0
             support = row.get('supported_by')
             # (the m/z of the row's (de)protonated ion, which CandyCrunch reports at the monoisotopic m/z where survey scans merge the isotopes of a multiply charged

@@ -90,13 +90,13 @@ def main(argv=None):
     args.spectra_filepath = [q for p in args.spectra_filepath for q in (sorted(glob.glob(p)) or [p] if any(c in p for c in '*?[') and not os.path.exists(p) else [p])]
     # A .d or Waters .raw folder is one run (a shell completes it with a trailing separator); any other folder gives its runs, but not the ._ files of
     # metadata macOS writes beside every file it copies to a drive or share
-    filepaths = [f for p in map(os.path.normpath, args.spectra_filepath) for f in ([os.path.join(p, x) for x in sorted(os.listdir(p)) if x.lower().endswith(('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mgf.gz')) and not x.startswith('._')]
+    filepaths = [f for p in map(os.path.normpath, args.spectra_filepath) for f in ([os.path.join(p, x) for x in sorted(os.listdir(p)) if x.lower().endswith(('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mzdata.gz', '.mzdata.xml.gz', '.mgf.gz')) and not x.startswith('._')]
                                                                               if os.path.isdir(p) and not p.lower().endswith(('.d', '.raw')) else [p])]
     # A run given in several files is read once: from its .cc, else from its vendor file rather than a copy converted from it
     from candycrunch.utils import format_composition, one_file_per_run
     filepaths = one_file_per_run(filepaths)
     if not filepaths:
-        parser.error('no .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files (or gzipped .mzML/.mzXML/.mgf) found in --spectra_filepath')
+        parser.error('no .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files (or gzipped .mzML/.mzXML/.mzdata/.mgf) found in --spectra_filepath')
     missing = [f for f in filepaths if not os.path.exists(f)]
     if missing:
         parser.error(f"not found: {', '.join(missing)}")
@@ -111,10 +111,15 @@ def main(argv=None):
             parser.error(f'--internal_standard {error}')
     # One reducing end is that end, several side by side a list (the first being the run's own, which --mass_tag belongs to)
     ends = args.modification or []
+    if 'custom' in ends[1:]:
+        parser.error("--modification custom has to come first, as --mass_tag is the label of the run's own reducing end (glycans with a free reducing end: unreduced)")
     if (args.mass_tag is not None) != (ends[:1] == ['custom']):
         parser.error('--mass_tag and --modification custom go together (glycans with a free reducing end: --modification unreduced)')
     if args.max_charge == 0:
         parser.error('--max_charge has to be at least 1 (the ion mode is set by --mode)')
+    for name in ('ppm_thresh', 'fragment_tolerance', 'fragment_ppm'):
+        if getattr(args, name) is not None and getattr(args, name) <= 0:
+            parser.error(f'--{name} has to be above 0')
     # Each --glycan_database value is a file of glycans or a glycan, read now, so that a glycan it cannot read ends the run before it starts
     if args.glycan_database:
         from candycrunch.utils import read_glycan_database
@@ -145,11 +150,15 @@ def main(argv=None):
     from candycrunch.references import add_references
     if len(filepaths) == 1:
         tables = [(args.output, wrap_inference(filepaths[0], n_jobs=args.n_jobs, **args_dict))]
+        # (the settings the run's checks overrode, with the values it was processed with, for the MIRAGE report)
+        args_dict |= (tables[0][1][0] if isinstance(tables[0][1], tuple) else tables[0][1]).attrs.get('overrides', {})
     else:
         # (a report annotates each glycan's spectrum, so it takes the batch's spectra, which the tables written keep only with --spectra)
         report_spectra = bool(args.report) and not args.spectra
         combined_batch, inference_dfs = wrap_inference_batch(filepaths, intra_cat_thresh=args.intra_cat_thresh, top_n_isomers=args.top_n_isomers, n_jobs=args.n_jobs,
                                                              **(args_dict | ({'spectra': True} if report_spectra else {})))
+        # (the settings the batch's checks overrode, with the values its files were processed with, for the reports)
+        args_dict |= combined_batch.attrs.get('overrides', {})
         stem, ext = os.path.splitext(args.output)
         tables = [(args.output, combined_batch)] + [(f'{stem}_{label}{ext}', df_out[0].drop(columns=['ms3', 'xic', 'confidence_terms'], errors='ignore') if report_spectra else df_out)
                                                     for label, df_out in inference_dfs.items()]
@@ -176,10 +185,12 @@ def main(argv=None):
             df_flat.to_excel(path, index=False, engine='openpyxl')
     if args.report:
         from candycrunch.reporting import glycan_report
-        ends = args.modification if isinstance(args.modification, list) else [args.modification or 'reduced']
-        settings = {'glycan class': ' and '.join(args.glycan_class), 'reducing end': ' and '.join(ends), 'sample preparation': args.sample_prep or 'underivatized', 'LC': args.lc or 'PGC'}
-        glycan_report(combined_batch, inference_dfs, args.report, spectra_filepaths=filepaths, standards=standards, modification=args.modification or 'reduced',
-                      sample_prep=args.sample_prep or 'underivatized', settings=settings)
+        modification, sample_prep, classes = args_dict.get('modification') or 'reduced', args_dict.get('sample_prep') or 'underivatized', args_dict['glycan_class']
+        ends = modification if isinstance(modification, list) else [modification]
+        settings = {'glycan class': ' and '.join(classes if isinstance(classes, list) else [classes]), 'reducing end': ' and '.join(ends), 'sample preparation': sample_prep,
+                    'LC': args.lc or 'PGC'}
+        glycan_report(combined_batch, inference_dfs, args.report, spectra_filepaths=filepaths, standards=standards, modification=modification,
+                      sample_prep=sample_prep, settings=settings, mass_tag=args_dict.get('mass_tag'), sialic_derivatization=args_dict.get('sialic_derivatization'))
     if args.mirage:
         from candycrunch.reporting import mirage_report
         if len(filepaths) == 1:

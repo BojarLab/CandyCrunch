@@ -48,7 +48,7 @@ except ImportError as error:
         ctypes.windll.user32.MessageBoxW(None, message, 'CandyCrunch', 0x10)
     raise ImportError(message) from error
 from candycrunch import __version__, references
-from candycrunch.utils import PALETTE, acidic_count, format_composition, one_file_per_run, read_glycan_database, read_transition_list, rt_drift, vc
+from candycrunch.utils import PALETTE, acidic_count, format_composition, one_file_per_run, read_glycan_database, read_transition_list, rt_drift, run_labels, vc
 from viscose.qt import DPI, Canvas, ChartEvent, ChartView, Target, Toolbar
 
 # Python 3.14.0 to 3.14.4 collect cycles incrementally, and a collection that starts in one of the window's threads while it works (GlycanImages, Annotator)
@@ -463,7 +463,10 @@ def _worker_main(jobs, messages, warm_up = False):
                     tables, features = {os.path.splitext(os.path.basename(files[0]))[0]: (df, spectra)}, None
                 else:
                     features, tables = cp.wrap_inference_batch(files, spectra = True, **kwargs, **{k: settings[k] for k in BATCH_KEYS})
-                results.append({'name': name, 'files': files, 'settings': settings, 'tables': tables, 'features': features})
+                # The results take the settings the run was processed with where its checks overrode those given (reducing end, glycan class, ...), which
+                # the app annotates spectra and computes formulas with and reports name
+                overrides = (df if len(files) == 1 else features).attrs.get('overrides', {})
+                results.append({'name': name, 'files': files, 'settings': {**settings, **overrides}, 'tables': tables, 'features': features})
             except Exception as error:
                 failures.append((name, traceback.format_exc(), _exception_values(error)))
         if results:
@@ -2321,12 +2324,13 @@ class SettingsPanel(QScrollArea):
             f'orbitrap MS2 are annotated at 15 ppm and other MS2 (e.g., TOF) at 0.05 Da, unless Fragment tolerance sets another'))
         # Automatic: the MS2 analyzer's fragment tolerance; else the user's, in Da or ppm
         self.fragment_unit = _combo([('Automatic', None), ('Da', 'Da'), ('ppm', 'ppm')])
-        self.fragment_unit.setToolTip('Fragments (MS2) are matched within this. Automatic: by the MS2 analyzer, orbitrap at 15 ppm, other MS2 (e.g., TOF) at 0.05 Da, and '
+        self.fragment_unit.setToolTip('Fragments (MS2) are matched within this. Automatic: by the MS2 analyzer, orbitrap within 0.02 Da and 15 ppm, other MS2 (e.g., TOF) at 0.05 Da, and '
                                       'ion traps at the mass tolerance above')
         self.fragment_unit.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.fragment_value = _spin(0.001, 1000, 0.01, 3)
         # (3 decimals for Da, 1 for ppm, which keeps the box narrow)
-        self.fragment_unit.currentIndexChanged.connect(lambda: self.fragment_value.setDecimals(1 if self.fragment_unit.currentData() == 'ppm' else 3))
+        self.fragment_unit.currentIndexChanged.connect(lambda: (self.fragment_value.setDecimals(1 if self.fragment_unit.currentData() == 'ppm' else 3),
+                                                                self.fragment_value.setMinimum(0.1 if self.fragment_unit.currentData() == 'ppm' else 0.001)))
         self.fragment_unit.currentIndexChanged.connect(lambda: (self.advanced_form.setRowVisible(self.fragment_value, self.fragment_unit.currentData() is not None), self.fragment_value.setValue(
             {'Da': 0.02, 'ppm': 20.0}.get(self.fragment_unit.currentData(), self.fragment_value.value())), self.fragment_value.setSuffix(f' {self.fragment_unit.currentData()}')))
         self.inputs['pred_thresh'] = _spin(0, 1, 0.005, 3)
@@ -3252,8 +3256,10 @@ class ResultsView(QWidget):
             # here without the fields every scan of the run shares (a SCIEX run's sample and period), all of them copied by the link
             absolute = df['abundance'].iat[row] if 'abundance' in df.columns else None
             xic = df['xic'].iat[row] if 'xic' in df.columns else None
-            ids = [str(s) for x in df['scans'] if isinstance(x, list) for s in x] if 'scans' in df.columns else []
-            shared = set.intersection(*(set(t for t in s.split() if '=' in t) for s in ids)) if len(ids) > 1 else set()
+            if getattr(self, 'shared_scans', (None,))[0] is not df:
+                ids = [str(s) for x in df['scans'] if isinstance(x, list) for s in x] if 'scans' in df.columns else []
+                self.shared_scans = (df, set.intersection(*(set(t for t in s.split() if '=' in t) for s in ids)) if len(ids) > 1 else set())
+            shared = self.shared_scans[1]
             scans = [' '.join(t for t in str(s).split() if t not in shared) for s in df['scans'].iat[row]] if 'scans' in df.columns and isinstance(df['scans'].iat[row], list) else []
             facts += [('Abundance', f'{_fmt(df["rel_abundance"].iat[row], 2)}%' if 'rel_abundance' in df.columns else ''),
                       ('Peak area' if isinstance(xic, list) and xic else 'Intensity', f'{absolute:,.0f}' if isinstance(absolute, (int, float)) and np.isfinite(absolute) else ''),
@@ -3439,7 +3445,7 @@ class ResultsView(QWidget):
         """What a misprediction report sends about the peak shown: its row (for a feature also the feature's, without the other runs' values), its MS2 and
         MS3 spectra, the structure the pipeline gave it and the one shown, and the experiment's settings; not the run's name"""
         table, spectra = self.payload['tables'][self.source[0]]
-        r, run = self.source[1], self.payload['files'][list(self.payload['tables']).index(self.source[0])]
+        r, run = self.source[1], dict(zip(run_labels(self.payload['files']) if len(self.payload['files']) > 1 else list(self.payload['tables'])[:1], self.payload['files'])).get(self.source[0])
         report = {'peak': {k: v for k, v in table.iloc[r].items() if k not in ('ms3', 'xic', 'excluded', '_top1')}, 'predicted': table['_top1'].iat[r],
                   'shown': self.alternative or table['top1_pred'].iat[r], 'ms2': spectra[r], 'ms3': table['ms3'].iat[r] if 'ms3' in table.columns else None,
                   'run_format': os.path.splitext(run)[1].lower() if run is not None else None,
@@ -3918,7 +3924,8 @@ class ResultsView(QWidget):
                 from candycrunch.reporting import glycan_report
                 import candycrunch.prediction, candycrunch.analysis, candycrunch.differential, glycowork.motif.annotate, glycowork.motif.draw
             glycan_report(features, tables, path, spectra_filepaths = payload['files'], standards = standards, modification = settings.get('modification', 'reduced'),
-                          sample_prep = settings.get('sample_prep', 'underivatized'), title = title.text().strip() or 'Glycan profiles', settings = shown)
+                          sample_prep = settings.get('sample_prep', 'underivatized'), title = title.text().strip() or 'Glycan profiles', settings = shown,
+                          mass_tag = settings.get('mass_tag'), sialic_derivatization = settings.get('sialic_derivatization'))
 
         self.status.emit(f'Writing the report of {len(tables)} runs, with an annotated spectrum per glycan…')
         _draw_in_background(self, write, path)
@@ -4186,6 +4193,13 @@ class CrumbsTab(QWidget):
                     structure = canonicalize_iupac(structure)
                 if structure != self.structure.text().strip():
                     self.structure.setText(structure)
+                with IMPORT_LOCK:
+                    from glycowork.motif.tokenization import glycan_to_mass
+                try:
+                    glycan_to_mass(structure)
+                except ValueError as error:
+                    self.spectrum.show_message(str(error).split(';')[0])
+                    return
         settings = {'modification': self.modification.currentData(), 'mass_tag': self.mass_tag.value() if self.modification.currentData() == 'custom' else None,
                     'sample_prep': self.sample_prep.currentData()}
         kwargs = {'max_cleavages': self.cleavages.value()}
@@ -4750,7 +4764,7 @@ class CompareTab(QWidget):
         if absent.any():
             ax.text(0.99, 0.98, f'{"Triangles at the edges" if two else "Diamonds"}: missing from every run of a group, tested on detection', axes_fraction = True,
                     ha = 'right', va = 'top', size = 7, color = 'muted')
-        ax.axhline(-np.log10(self.result['alpha']), color = 'muted', dash = (3.0, 1.3))
+        ax.axhline(-np.log10(self.shown()['alpha']), color = 'muted', dash = (3.0, 1.3))
         if two:
             ax.axvline(0, color = _gray(ax, '#dddddd'), dash = None)
             a, b = self.shown()['groups']
@@ -4841,8 +4855,9 @@ class CompareTab(QWidget):
                     if posthoc is not None:
                         posthoc.to_excel(writer, sheet_name = 'Post-hoc tests', index = False)
                     # (a sheet name holds up to 31 characters, none of []:*?/\)
-                    for name, table in pairwise.items():
-                        table.to_excel(writer, sheet_name = re.sub(r'[][:*?/\\]', '_', name)[:31], index = False)
+                    for k, (name, table) in enumerate(pairwise.items(), 1):
+                        sheet = re.sub(r'[][:*?/\\]', '_', name)[:31]
+                        table.to_excel(writer, sheet_name = sheet if sheet not in writer.sheets else f'{sheet[:29 - len(str(k))]} {k}', index = False)
                     result['values'].rename_axis('Motif' if result['motifs'] else 'Glycan').to_excel(writer, sheet_name = 'Abundances (%)')
                     covariates = result.get('covariates', {})  # comparisons saved before covariates have none
                     pd.DataFrame([(run, g, *(v.get(run) for v in covariates.values())) for g, runs in result['members'].items() for run in runs],
@@ -5748,8 +5763,10 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentWidget(self.results)
         self.save_action.setEnabled(True)
         self.save_as_action.setEnabled(True)
-        # wrap_inference(_batch) processes files as another glycan class or with another reducing end if their predictions say so, which the user has to know
-        notes = [line.removeprefix('WARNING: ') for line in self.log.toPlainText().splitlines() if 'the glycan class' in line or 'the reducing end' in line or 'the main adduct set' in line]
+        # wrap_inference(_batch) processes files as another glycan class or with another reducing end or derivatization if their predictions or spectra say so,
+        # which the user has to know
+        notes = [line.removeprefix('WARNING: ') for line in self.log.toPlainText().splitlines() if 'the glycan class' in line or 'the reducing end' in line or 'the main adduct set' in line
+                 or 'the derivatization' in line]
         if notes:
             QMessageBox.warning(self, 'CandyCrunch', '\n\n'.join(notes))
         QApplication.alert(self)

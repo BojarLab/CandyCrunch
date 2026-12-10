@@ -71,7 +71,7 @@ footer a, header a { color: var(--accent); }
   <h2>1. Spectra</h2>
   <div class="row">
     <label class="button" for="pick-files">Choose files</label>
-    <input type="file" id="pick-files" multiple accept=".raw,.mzML,.mzml,.mzXML,.mzxml,.mzdata,.xml,.wiff,.scan,.mgf,.cc,.xlsx">
+    <input type="file" id="pick-files" multiple accept=".raw,.mzML,.mzml,.mzXML,.mzxml,.mzdata,.xml,.wiff,.scan,.mgf,.cc,.xlsx,.gz">
     <label class="button" for="pick-folder">Choose a folder</label>
     <input type="file" id="pick-folder" webkitdirectory>
     <button id="example" type="button" disabled>Try the example run</button>
@@ -122,7 +122,7 @@ const PRIMARY = ['glycan_class', 'mode', 'modification', 'sample_prep', 'lc', 't
 const $ = (id) => document.getElementById(id);
 const log = (text) => { $('log').textContent += text + '\n'; $('log').scrollTop = $('log').scrollHeight; };
 const status = (text, kind = '') => { $('status').textContent = text; $('status').className = kind; };
-let runs = [], files = [], params = [], ready = false, busy = false;
+let runs = [], files = [], params = [], ready = false, busy = false, ticks = 0;
 
 // The worker, with one promise per request
 const worker = new Worker('worker.js', {type: 'module'});
@@ -137,7 +137,16 @@ worker.onmessage = (e) => {
   m.type === 'done' ? p.resolve(m.result) : p.reject(new Error(m.text));
 };
 // A worker that cannot start (e.g. Pyodide or onnxruntime-web not loading) sends no message, only this
-worker.onerror = (e) => status('Loading failed: ' + (e.message || 'the worker did not start (see the browser console)'), 'bad');
+worker.onerror = (e) => {
+  const text = e.message || 'the worker did not start (see the browser console)';
+  // (a request still waiting ends with the error: a run stops its timer and the page is no longer busy)
+  const waiting = Object.keys(pending);
+  for (const id of waiting) {
+    pending[id].reject(new Error(text));
+    delete pending[id];
+  }
+  if (!waiting.length) status('Loading failed: ' + text, 'bad');
+};
 const call = (msg) => new Promise((resolve, reject) => { const id = nextId++; pending[id] = {resolve, reject}; worker.postMessage({id, ...msg}); });
 
 // Settings form from the CLI's options (candycrunch.web.parameters)
@@ -149,6 +158,8 @@ function field(p) {
   if (p.choices && (p.nargs === '+' || p.nargs === '*')) {
     input = document.createElement('div');
     input.className = 'checks';
+    // (values in the order their boxes were ticked: the first --modification is the run's own)
+    input.onchange = (e) => { e.target.dataset.order = ++ticks; };
     for (const c of p.nargs === '*' ? [...p.choices, 'none'] : p.choices) {
       const l = document.createElement('label');
       l.innerHTML = `<input type="checkbox" value="${c}"> ${c}`;
@@ -180,7 +191,7 @@ function argv() {
   for (const p of params) {
     const el = $('opt-' + p.name);
     let values;
-    if (el.classList.contains('checks')) values = [...el.querySelectorAll('input:checked')].map((i) => i.value);
+    if (el.classList.contains('checks')) values = [...el.querySelectorAll('input:checked')].sort((a, b) => (a.dataset.order || 0) - (b.dataset.order || 0)).map((i) => i.value);
     else if (p.nargs === '*' || p.nargs === '+') values = el.value.trim() ? el.value.trim().split(/\s+/) : [];
     else values = el.value.trim() ? [el.value.trim()] : [];
     if (p.required && !values.length) throw new Error(`Choose ${p.name.replace(/_/g, ' ')}`);
@@ -204,7 +215,7 @@ function setFiles(list) {
       const run = parts.slice(0, d + 1).join('/');
       found.set(run, (found.get(run) || 0) + file.size);
       files.push({path, file});
-    } else if (/\.(raw|wiff|mzml|mzxml|mzdata|mzdata\.xml|mgf|cc|xlsx)$/i.test(path)) {
+    } else if (/\.(raw|wiff|mzml|mzxml|mzdata|mzdata\.xml|mgf|cc|xlsx|mzml\.gz|mzxml\.gz|mgf\.gz)$/i.test(path)) {
       found.set(path, file.size);
       files.push({path, file});
     } else if (/\.wiff\.scan$/i.test(path)) {
@@ -228,7 +239,7 @@ async function run() {
   } catch (e) {
     return status(e.message, 'bad');
   }
-  const stem = runs.length === 1 ? runs[0].split('/').pop().replace(/\.[^.]+$/, '') : 'batch';
+  const stem = runs.length === 1 ? runs[0].split('/').pop().replace(/\.gz$/i, '').replace(/\.[^.]+$/, '') : 'batch';
   // Several runs need the RT tolerance of their harmonization, which the CLI requires; this is the desktop app's default
   if (runs.length > 1 && !options.includes('--intra_cat_thresh')) options.push('--intra_cat_thresh', '1.0');
   const args = ['--spectra_filepath', ...runs.map((r) => '/data/' + r), '--output', `/out/${stem}_candycrunch.csv`, ...options];
@@ -255,7 +266,9 @@ async function run() {
 
 function show(out) {
   const link = (data, name, type) => `<a href="${URL.createObjectURL(new Blob([data], {type}))}" download="${name}">${name}</a>`;
-  $('downloads').innerHTML = out.map((o) => link(o.data, o.name, 'text/csv') + (o.xlsx ? link(o.xlsx, o.name.replace(/\.csv$/, '.xlsx'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') : '')).join(' ');
+  // (a table's .xlsx copy only where the CLI wrote no .xlsx of that name, as --plot_glycans does with its SNFG drawings)
+  const names = new Set(out.map((o) => o.name));
+  $('downloads').innerHTML = out.map((o) => link(o.data, o.name, 'text/csv') + (o.xlsx && !names.has(o.name.replace(/\.csv$/, '.xlsx')) ? link(o.xlsx, o.name.replace(/\.csv$/, '.xlsx'), 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet') : '')).join(' ');
   const table = out.find((o) => o.columns);
   const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;');
   $('table').innerHTML = table ? `<thead><tr>${table.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>` +

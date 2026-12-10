@@ -103,6 +103,10 @@ W_SIDE_CHAIN_LOSSES |= {token: W_SIDE_CHAIN_LOSSES['K'] + mass for token, mass i
 # deamidated Asn and Gln are Asp and Glu
 W_SIDE_CHAIN_LOSSES['n'] = W_SIDE_CHAIN_LOSSES['D']
 W_SIDE_CHAIN_LOSSES['q'] = W_SIDE_CHAIN_LOSSES['E']
+# the radical lost by oxidized Trp, AEBS-Tyr and carbamyl-Lys keeps its modification, as for Met sulfoxide
+W_SIDE_CHAIN_LOSSES['w'] = W_SIDE_CHAIN_LOSSES['W'] + 15.994915
+W_SIDE_CHAIN_LOSSES['y'] = W_SIDE_CHAIN_LOSSES['Y'] + 183.035399
+W_SIDE_CHAIN_LOSSES['r'] = W_SIDE_CHAIN_LOSSES['K'] + 43.005814
 cut_type_dict = {'bond': 'Y', 'no_bond': 'Z', 'red_bond': 'C', 'red_no_bond': 'B',
                  '13A': '13A', '14A': '14A', '15A': '15A', '24A': '24A', '04A': '04A', '35A': '35A', '03A': '03A',
                  '25A': '25A', '02A': '02A',
@@ -2990,7 +2994,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
                              disable_X_cross_rings = None, sample_prep = 'underivatized',
                              peptide_seq = None, glycosites = None, glycan_class = None,
                              fragmentation_method = None, max_global_mods = 1, mass_threshold_ppm = None, hydrogen_shifts = False, metal_cations = True,
-                             n_term_modification = None, disable_A_cross_rings = False):
+                             n_term_modification = None, disable_A_cross_rings = False, fragment_charges = None, alternatives = 0):
     """Calculates all possible fragment masses from a monosaccharide composition, optionally on a peptide\n
     | Arguments:
     | :-
@@ -3017,7 +3021,9 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
     |                                        N-terminal ion and the intact peptide carry; default:None
     | disable_A_cross_rings (bool or string): for a free glycan, whether to strip out any A-type cross-rings, or 'non_reducing' to keep them only with a
     |                                         metal cation (the A_R ions of CandyCrumbs, as a composition does not tell the reducing-terminal residue's
-    |                                         pieces from the others); a glycan on a peptide keeps its glycan-only A cross-rings of single residues; default:False\n
+    |                                         pieces from the others); a glycan on a peptide keeps its glycan-only A cross-rings of single residues; default:False
+    | fragment_charges (dict): observed mass : the charge its isotope spacing shows, to which that mass's fragments are then held; default:None
+    | alternatives (int): with simplify, how many other fragments of each mass to list after the one picked; default:0\n
     | Returns:
     | :-
     | Returns a dict keyed by observed mass, each pointing to an annotation dict or None
@@ -3268,7 +3274,8 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
     hit_dict = {}
     for observed_mass in fragment_masses:
         matches = []
-        for z in range(1, abs(charge) + 1):
+        seen = (fragment_charges or {}).get(observed_mass)
+        for z in [z for z in range(1, abs(charge) + 1) if seen in (None, z)]:
             charged_mass = (observed_mass * z) - (z - 1) * PROTON_MASS * modifier
             lo = bisect.bisect_left(sorted_frag_keys, charged_mass - mass_threshold)
             hi = bisect.bisect_right(sorted_frag_keys, charged_mass + mass_threshold)
@@ -3310,7 +3317,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
             matches.sort(key = lambda x: (x[4], -_gp_label_prior(tuple(map(tuple, x[1])), charge), x[3])
                          if is_glycopeptide else (x[4], x[1][0][:2].isdigit(), x[3]))
             matches = small_hits + matches
-            matches = matches[:1] if simplify else matches[:5]
+            matches = matches[:1 + alternatives] if simplify else matches[:5]
             hit_dict[observed_mass] = {
                 'Theoretical fragment masses': [float(m[0]) for m in matches],
                 'Domon-Costello nomenclatures': [m[1] for m in matches],
@@ -3480,7 +3487,8 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
                     max_global_mods = max_global_mods, mass_threshold_ppm = mass_threshold_ppm,
                     peptide_seq = input_string['peptide'],
                     glycosites = list(input_string['glycosites']) if input_string.get('glycosites') is not None and len(input_string['glycosites']) else None,
-                    glycan_class = glycan_class, metal_cations = metal_cations, n_term_modification = n_term_modification)
+                    glycan_class = glycan_class, metal_cations = metal_cations, n_term_modification = n_term_modification,
+                    fragment_charges = fragment_charges, alternatives = alternatives)
             else:
                 glycans = input_string.get('glycans', [])
                 if not glycans:
@@ -3508,7 +3516,8 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
                                         disable_X_cross_rings = disable_X_cross_rings,
                                         sample_prep = sample_prep, glycan_class = glycan_class,
                                         max_global_mods = max_global_mods, mass_threshold_ppm = mass_threshold_ppm, hydrogen_shifts = hydrogen_shifts,
-                                        metal_cations = metal_cations, disable_A_cross_rings = disable_A_cross_rings)
+                                        metal_cations = metal_cations, disable_A_cross_rings = disable_A_cross_rings,
+                                        fragment_charges = fragment_charges, alternatives = alternatives)
     hit_dict = {}
     input_dict = glycopeptide_string_to_input(input_string)
     if input_dict['peptide'] and input_dict['glycans']:
@@ -3534,7 +3543,8 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
                 sample_prep = sample_prep, fragmentation_method = fragmentation_method,
                 max_global_mods = max_global_mods, mass_threshold_ppm = mass_threshold_ppm,
                 peptide_seq = input_dict['peptide'],
-                glycosites = list(input_dict['glycosites']), glycan_class = glycan_class, metal_cations = metal_cations, n_term_modification = n_term_modification)
+                glycosites = list(input_dict['glycosites']), glycan_class = glycan_class, metal_cations = metal_cations, n_term_modification = n_term_modification,
+                fragment_charges = fragment_charges, alternatives = alternatives)
     if n_term_modification is not None:
         raise ValueError(f"n_term_modification is read for glycopeptides with glycan compositions (e.g., 'PEPN*H5N4F1*TIDE'), not for {input_string!r}")
     if intensities is not None:
@@ -3727,7 +3737,7 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
     for i, frag_dc_names in enumerate(filtered_dc_names):
         if frag_dc_names:
             filtered_properties = list(zip(*downstream_values[i]))
-            final_hits = [next(y for y in filtered_properties if y[5] == x) for x in frag_dc_names[:max(5, alternatives + 1)]]
+            final_hits = [next(y for y in filtered_properties if y[5] == x) for x in frag_dc_names[:max(5, alternatives + 1) if simplify else 5]]
             final_hits = [list(x) for x in zip(*final_hits)]
             hit_dict[fragment_masses[i]] = {'Theoretical fragment masses': [float(x) for x in final_hits[1]],
                                             'Domon-Costello nomenclatures': final_hits[5],

@@ -3,9 +3,11 @@ the example run. Run by .github/workflows/pages.yml; locally, e.g. python packag
 import argparse
 import json
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser(description = 'Build the in-browser CandyCrunch site')
@@ -25,7 +27,20 @@ subprocess.run([sys.executable, '-m', 'pip', 'wheel', '--no-deps', '--wheel-dir'
 names = sorted((p.name for p in wheels.glob('*.whl')), key = lambda n: n.startswith('candycrunch'))
 if len(names) != 2:
     sys.exit(f'expected the candycrunch and glycowork wheels, got {names}')
-(wheels / 'manifest.json').write_text(json.dumps({'wheels': names}))
+# micropip does not backtrack: it takes the newest release of each requirement as it meets it, which fails where that release needs a version of another
+# package an earlier requirement excluded (viscose 0.4.2 needs glycorender>=0.7.0, which glycowork 1.12.1's glycorender~=0.6.1 excludes). pip resolves the
+# wheels' dependencies here for Pyodide's Python, and the page's micropip takes the pure-Python packages that come from PyPI, not Pyodide, at pip's versions
+# (as constraints, which apply only to the packages it reaches with the browser's markers: none of torch's, which pip resolves on this platform)
+pyodide = re.search(r'pyodide/(v[\d.]+)/full/', (ROOT / 'web' / 'worker.js').read_text(encoding = 'utf-8')).group(1)
+with urllib.request.urlopen(f'https://cdn.jsdelivr.net/pyodide/{pyodide}/full/pyodide-lock.json') as response:
+    lock = json.load(response)
+report = out / 'report.json'
+subprocess.run([sys.executable, '-m', 'pip', 'install', '--dry-run', '--ignore-installed', '--quiet', '--only-binary', ':all:', '--python-version',
+                '.'.join(lock['info']['python'].split('.')[:2]), '--report', str(report)] + [str(wheels / n) for n in names], check = True)
+resolved = [(re.sub(r'[-_.]+', '-', p['metadata']['name']).lower(), p['metadata']['version'], p['download_info']['url']) for p in json.loads(report.read_text(encoding = 'utf-8'))['install']]
+report.unlink()
+constraints = sorted(f'{n}=={v}' for n, v, url in resolved if n not in lock['packages'] and n not in ('candycrunch', 'glycowork') and url.endswith('-none-any.whl'))
+(wheels / 'manifest.json').write_text(json.dumps({'wheels': names, 'constraints': constraints}))
 (out / 'example').mkdir()
 shutil.copy(ROOT / 'packaging' / 'self_test.mzML', out / 'example')
-print(f'built {out}: {", ".join(names)}')
+print(f'built {out}: {", ".join(names)}; from PyPI {", ".join(constraints)}')

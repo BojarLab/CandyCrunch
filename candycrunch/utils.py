@@ -195,7 +195,8 @@ def one_file_per_run(paths):
    | Returns the paths kept
    """
     runs = [os.path.normpath(p).lower() for p in paths]
-    runs = [r + os.sep if not r.endswith(('.d', '.raw')) and os.path.isdir(r) else os.path.splitext(r.removesuffix('.gz').removesuffix('.xml'))[0] for r in runs]
+    runs = [r + os.sep if not r.endswith(('.d', '.raw')) and os.path.isdir(r) else os.path.splitext(r.removesuffix('.gz').removesuffix('.xml'))[0].removesuffix('.mzdata')
+            for r in runs]
     ranks = [0 if p.lower().endswith('.cc') else 1 if os.path.normpath(p).lower().endswith(('.raw', '.wiff', '.d')) else 2 for p in paths]
     best = {}
     for i, run in enumerate(runs):
@@ -215,8 +216,10 @@ def run_labels(paths):
    | Returns the run names in the same order
    """
     labels = [os.path.splitext(os.path.basename(os.path.normpath(p)))[0] for p in paths]
-    while len(set(labels)) < len(labels):
-        labels = [label if labels.count(label) == 1 else f"{label}_{i}" for i, label in enumerate(labels)]
+    # (compared without case, as Windows and macOS file systems compare the files named after them)
+    while len({label.lower() for label in labels}) < len(labels):
+        lowered = [label.lower() for label in labels]
+        labels = [label if lowered.count(label.lower()) == 1 else f"{label}_{i}" for i, label in enumerate(labels)]
     return labels
 
 
@@ -330,7 +333,7 @@ def read_mzml(filepath, centroid_levels = ()):
             rt = float(rt.get('value'))
             rt = rt * 60.0 if unit == 'hour' else rt / {'minute': 1, 'second': 60.0, 'millisecond': 60000.0}[unit]
         precursor = {key: conv(first[acc].get('value')) for key, acc, conv in (('mz', 'MS:1000744', float), ('charge', 'MS:1000041', int),
-                                                                               ('i', 'MS:1000042', float)) if acc in first} if 'MS:1000744' in first else None
+                                                                               ('i', 'MS:1000042', float)) if first.get(acc, {}).get('value')} if first.get('MS:1000744', {}).get('value') else None
         spectrum = {'element': el, 'ms_level': ms_level, 'rt': rt, 'peaks': peaks, 'precursor': precursor,
                     'instrument': instrument, 'ion_mobility': mobility}
         # One spectrum per ion mobility scan (native ID frame=f scan=s, from msconvert without combining them): its scans of one frame, MS level, and
@@ -501,7 +504,7 @@ def read_mgf(filepath):
                 params, mzs, ints, started = dict(header), [], [], True
             elif params is None:
                 if not started and len(parts := line.split('=')) == 2:
-                    header[parts[0].lower()] = parts[1].strip()
+                    header[parts[0].strip().lower()] = parts[1].strip()
             elif sline == 'END IONS':
                 if 'pepmass' in params:
                     pepmass = params['pepmass'].split()
@@ -510,7 +513,7 @@ def read_mgf(filepath):
                         params['charge'] = pepmass[2]
                 if isinstance(params.get('charge'), str):
                     # e.g., 2+, 3+ and 4+; their sign is the ion mode if every charge carries the same one (a bare number tells neither)
-                    charges = [c for c in re.split(r',\s*|\s*and\s*', params['charge'].strip()) if c]
+                    charges = [c for c in re.split(r',\s*|\s*and\s*', params['charge'].strip()) if c.strip('+-').isdigit()]
                     params['polarity'] = charges[0][-1] if charges and charges[0][-1] in '+-' and all(c[-1] == charges[0][-1] for c in charges) else None
                     params['charge'] = [int(c[-1] + c[:-1]) if c[-1:] in ('+', '-') else int(c) for c in charges]
                 if 'rtinseconds' in params:
@@ -535,10 +538,11 @@ def read_mgf(filepath):
                 continue
             elif '=' in sline:
                 key, value = sline.split('=', 1)
-                params[key.lower()] = value.strip()
-            elif len(parts := sline.split()) > 1:
+                params[key.strip().lower()] = value.strip()
+            elif len(parts := sline.split()) > 1 and np.isfinite(intensity := float(parts[1])):
+                # (a peak whose intensity is nan or inf, as some writers give a peak without one, is no peak: binned, it made the spectrum NaN)
                 mzs.append(float(parts[0]))
-                ints.append(float(parts[1]))
+                ints.append(intensity)
 
 
 def read_raw_scan_table(filepath):
@@ -1324,7 +1328,8 @@ def format_composition(composition, style = 'names'):
         return composition
     from glycowork.glycan_data.loader import stringify_dict
     from glycowork.motif.processing import canonicalize_composition
-    return canonicalize_composition(composition, as_string = True) if style == 'letters' or any('_a2-' in k for k in composition) else stringify_dict(composition)
+    return canonicalize_composition(composition, as_string = True) if style == 'letters' or any('_a2-' in k for k in composition) else stringify_dict(
+        {(f'({k})' if k[:1] in '+-' else k): v for k, v in composition.items()})
 
 
 # Glycan databases already read (read_glycan_database), by their file and its time of change or by their entries: every pass over a run and every file of
@@ -1357,14 +1362,25 @@ def read_glycan_database(source):
         key = (os.path.abspath(path), os.path.getmtime(path))
         if key in _GLYCAN_DATABASES:
             return _GLYCAN_DATABASES[key]
-        if path.lower().endswith(('.csv', '.tsv', '.xlsx', '.xls')):
-            table = pd.read_excel(path, header = None, dtype = str) if path.lower().endswith(('.xlsx', '.xls')) else pd.read_csv(
-                path, header = None, dtype = str, sep = '\t' if path.lower().endswith('.tsv') else ',', skip_blank_lines = True)
-            named = [k for k, x in table.iloc[0].items() if isinstance(x, str) and x.strip().lower() in ('glycan', 'glycans', 'structure', 'structures', 'composition', 'compositions', 'iupac')] if len(table) else []
+        if path.lower().endswith('.xls'):
+            raise ValueError(f'The glycan database {os.path.basename(path)} is an Excel 97-2003 workbook (.xls); save it as .xlsx, .csv, or .txt.')
+        if path.lower().endswith(('.csv', '.tsv', '.xlsx')):
+            if path.lower().endswith('.xlsx'):
+                table = pd.read_excel(path, header = None, dtype = str)
+            else:
+                # (Excel writes ;-separated CSV where the decimal separator is a comma)
+                with open(path, encoding = 'utf-8-sig') as file:
+                    head = file.readline()
+                table = pd.read_csv(path, header = None, dtype = str, sep = '\t' if path.lower().endswith('.tsv') or '\t' in head else ';' if head.count(';') > head.count(',') else ',',
+                                    skip_blank_lines = True, encoding = 'utf-8-sig')
+            named = [k for k, x in table.iloc[0].items() if isinstance(x, str) and re.sub(r'[^a-z]', '', x.lower()) in ('glycan', 'glycans', 'structure', 'structures', 'composition',
+                     'compositions', 'iupac', 'iupaccondensed', 'glycanstructure', 'glycancomposition', 'glytoucanid', 'glytoucan', 'wurcs', 'glycoct')] if len(table) else []
             entries = table[named[0]].iloc[1:].tolist() if named else table[table.columns[0]].tolist() if len(table.columns) else []
         else:
-            with open(path, encoding = 'utf-8-sig') as file:
-                entries = file.read().splitlines()
+            with open(path, 'rb') as file:
+                raw = file.read()
+            # (Excel's Unicode Text is UTF-16)
+            entries = raw.decode('utf-16' if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig').splitlines()
     else:
         path, key = None, tuple(str(x) for x in source)
         if key in _GLYCAN_DATABASES:
@@ -1446,17 +1462,25 @@ def read_transition_list(source):
         path = os.fspath(source)
         if not os.path.isfile(path):
             raise ValueError(f'The transition list {path} does not exist.')
-        if path.lower().endswith(('.xlsx', '.xls')):
+        if path.lower().endswith('.xls'):
+            raise ValueError(f'The transition list {os.path.basename(path)} is an Excel 97-2003 workbook (.xls); save it as .xlsx or .csv.')
+        if path.lower().endswith('.xlsx'):
             table = pd.read_excel(path, dtype = str)
         else:
             # Skyline writes comma- or tab-separated text whatever the file is called
             with open(path, encoding = 'utf-8-sig') as file:
                 head = file.readline()
-            table = pd.read_csv(path, dtype = str, sep = '\t' if path.lower().endswith('.tsv') or head.count('\t') > head.count(',') else ',', encoding = 'utf-8-sig')
+            sep = '\t' if path.lower().endswith('.tsv') or head.count('\t') > head.count(',') else ';' if head.count(';') > head.count(',') else ','
+            table = pd.read_csv(path, dtype = str, sep = sep, encoding = 'utf-8-sig')
+            if sep == ';':
+                # (where Excel writes ;-separated CSV, numbers have a decimal comma)
+                table = table.replace(r'^\s*(-?\d+),(\d+)\s*$', r'\1.\2', regex = True)
         name = os.path.basename(path)
     else:
         table, name = pd.DataFrame(list(source), dtype = object), None
     # each field's columns in the order of its names (a list of dicts may name a field in several ways)
+    # (rows Excel writes without values, as ',,,', are no entries)
+    table = table.dropna(how = 'all')
     keys = [(re.sub(r'[^a-z0-9]', '', str(c).lower()), c) for c in table.columns]
     columns = {field: [c for a in aliases for k, c in keys if k == a] for field, aliases in TRANSITION_COLUMNS.items()}
     if not columns['rt'] or not (columns['glycan'] or columns['mz'] or columns['name']):
@@ -1504,8 +1528,9 @@ def read_transition_list(source):
             # [M-2H]2-, [M+H+Na]2+, or Skyline's [M-2H]: the charge written after it, else its charge carriers counted
             ion = re.fullmatch(r'\s*\[M([^\]]*)\](\d*)([+-]?)\s*', str(adduct))
             if ion:
-                carriers = re.findall(r'[+-](\d*)(?:H|Na|K|Li|NH4|Cl|HCOO|CH3COO|HCO3|Formate|Acetate)(?![a-z])', ion.group(1))
-                charge = int(ion.group(2)) if ion.group(2) else sum(int(k or 1) for k in carriers) or None
+                carriers = re.findall(r'([+-])(\d*)(HCOO|HCO3|CH3COO|Formate|Acetate|NH4|Na|Li|Cl|K|H)(?![a-z\d])', ion.group(1))
+                # (the net charge: a gained cation or a lost proton counts with its sign, a gained anion against it)
+                charge = int(ion.group(2)) if ion.group(2) else abs(sum((1 if s == '+' else -1) * int(k or 1) * (1 if c in ('NH4', 'Na', 'Li', 'K', 'H') else -1) for s, k, c in carriers)) or None
         if (given is not None and glycan is None) or (glycan is None and (mz is None or charge is None)) or charge == 0 or window <= 0 or not np.isfinite(rt):
             unreadable.append(str(label or given or f'row {n + 1}'))
             continue
