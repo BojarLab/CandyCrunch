@@ -818,6 +818,8 @@ def test_dimethyl_labels():
     assert peptide_to_glycowork('SAPo') == ('SAPK[Dimethyl:2H(4)]' if 'Dimethyl:2H(4)' in PEPTIDE_MODIFICATIONS else 'SAPK[+32.056407]') and MODIFICATION_TOKENS['Dimethyl:2H(4)']['K'] == 'o'
     assert build_glycopeptide_input('VTGGIFSVTK', 'S7(HexNAc(1));K10(Dimethyl:2H(4))')['peptide'] == 'VTGGIFSVTo'
     assert build_glycopeptide_input('VTGGIFSVTK', 'K10(TMT6plex)')['peptide'] == 'VTGGIFSVTk'
+    assert build_glycopeptide_input('VTGGIFSVTK', 'K10(TMTpro)')['peptide'] == 'VTGGIFSVTg' and peptide_to_glycowork('SAPg') == 'SAPK[TMTpro]'
+    assert abs(AA_masses['g'] - AA_masses['K'] - 304.207146) < 1e-5
     assert abs(composition_to_mass({'HexNAc': 1}, peptide = peptide_to_glycowork('VTGGIFSVTo')) - composition_to_mass({'HexNAc': 1}, peptide = 'VTGGIFSVTK') - light['o']) < 1e-6
     # every y ion holds the C-terminal Lys and its label, and with a labeled N-terminus every b ion holds that label
     seq, nterm = 'VTGGIFSVTo', peptide_modification_mass('Dimethyl:2H(4)')

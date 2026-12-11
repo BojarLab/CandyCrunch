@@ -94,10 +94,11 @@ W_SIDE_CHAIN_LOSSES = {'C': 32.979896, 'D': 44.997655, 'E': 59.013305, 'F': 77.0
                        'W': 116.050024, 'Y': 93.034040}
 W_SIDE_CHAIN_LOSSES['c'] = 90.001360  # Carbamidomethyl Cys, cleaved at Cbeta-Sgamma
 W_SIDE_CHAIN_LOSSES['m'] = W_SIDE_CHAIN_LOSSES['M'] + 15.994915  # Met sulfoxide, the lost radical keeps the oxygen
-# the radical lost by a labeled Lys keeps the label on its Nepsilon (j: guanidinyl CH2N2, k: TMT, b, o, u, z: dimethyl light, 2H(4), 2H(4)13C(2), 2H(6)13C(2), e, h:
-# diethyl light, 13C(4))
+# the radical lost by a labeled Lys keeps the label on its Nepsilon (j: guanidinyl CH2N2, k: TMT, g: TMTpro, b, o, u, z: dimethyl light, 2H(4), 2H(4)13C(2), 2H(6)13C(2),
+# e, h: diethyl light, 13C(4))
 W_SIDE_CHAIN_LOSSES['j'] = W_SIDE_CHAIN_LOSSES['K'] + 42.02180
 W_SIDE_CHAIN_LOSSES['k'] = W_SIDE_CHAIN_LOSSES['K'] + 229.16293
+W_SIDE_CHAIN_LOSSES['g'] = W_SIDE_CHAIN_LOSSES['K'] + 304.207146
 W_SIDE_CHAIN_LOSSES |= {token: W_SIDE_CHAIN_LOSSES['K'] + mass for token, mass in (('b', 28.0313), ('o', 32.056407), ('u', 34.063117), ('z', 36.07567),
                                                                                    ('e', 56.0626), ('h', 60.076021))}
 # deamidated Asn and Gln are Asp and Glu
@@ -117,7 +118,7 @@ X_cross_rings = {c for c in cut_type_dict if c[-1] == 'X'}
 ranks = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta', 'Iota', 'Kappa', 'Lambda', 'Mu']
 # Residue masses from glycowork's formulas (the old 4-decimal table was up to 0.1 mDa off), plus the modified residues CandyCrumbs encodes
 AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items()}
-# the tokens of the modified residues, by residue and the modification's Unimod name in glycowork's PEPTIDE_MODIFICATIONS (TMT-labeled Lys, Carbamidomethyl Cys,
+# the tokens of the modified residues, by residue and the modification's Unimod name in glycowork's PEPTIDE_MODIFICATIONS (TMT- and TMTpro-labeled Lys, Carbamidomethyl Cys,
 # Guanidinyl Lys, Met sulfoxide, the variable modification of nearly every glycoproteomics search, deamidated Asn and Gln, which PNGase F leaves at
 # released N-glycosites, carbamidomethylated Met, the sulfonium iodoacetamide makes beside every Cys, the Lys of stable-isotope dimethyl labeling, light,
 # 2H(4), 2H(4)13C(2), and 2H(6)13C(2), and of diethyl labeling, light (Unimod 518) and 13C(4) (no Unimod entry; named after its pattern), whose letters are no amino
@@ -126,7 +127,7 @@ AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items
 TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j': ('K', 'Guanidinyl'), 'm': ('M', 'Oxidation'), 'n': ('N', 'Deamidated'),
                        'q': ('Q', 'Deamidated'), 'x': ('M', 'Carbamidomethyl'), 'b': ('K', 'Dimethyl'), 'o': ('K', 'Dimethyl:2H(4)'), 'u': ('K', 'Dimethyl:2H(4)13C(2)'),
                        'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)'), 'p': ('Q', 'Gln->pyro-Glu'),
-                       'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl')}
+                       'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl'), 'g': ('K', 'TMTpro')}
 # The isotope-coded dimethyl labels, the diethyl labels, pyro-carbamidomethyl Cys, and AEBS by their masses, for a glycowork that does not name them in PEPTIDE_MODIFICATIONS
 # yet (1.12.1)
 LABEL_MASSES = {'Dimethyl:2H(4)': '+32.056407', 'Dimethyl:2H(4)13C(2)': '+34.063117', 'Dimethyl:2H(6)13C(2)': '+36.07567', 'Diethyl': '+56.0626',
@@ -148,6 +149,7 @@ MODIFICATION_TOKENS = {
     'Carbamidomethyl': {'C': 'c', 'M': 'x'},
     'Guanidinyl': {'K': 'j'},
     'TMT6plex': {'K': 'k'},
+    'TMTpro': {'K': 'g'},
     'Dimethyl': {'K': 'b'},
     'Dimethyl:2H(4)': {'K': 'o'},
     'Dimethyl:2H(4)13C(2)': {'K': 'u'},
@@ -1203,7 +1205,7 @@ def is_metal_cut(cut):
 # identified glycopeptides (HCD, EThcD, ETD) only these were annotated more often than in the same spectra shifted out of tolerance; metal adducts, CH2O,
 # CO2, C3H8O4 and H2O + NH3 never were, nor NH3 or two waters on backbone ions; a Met sulfoxide's CH3SOH leaves the intact peptide and backbone ions keeping it
 GLYCOPEPTIDE_GLOBAL_MODS = {'No Peptide': {'H2O', '2H2O', 'C2H4O2'}, 'Peptide': {'H2O', '2H2O', 'NH3', '2NH3', 'C2H2O', 'C2H4O2', 'CH3SOH'}, 'backbone': {'H2O', 'CH3SOH'}}
-BASIC_RESIDUES = {'H', 'K', 'R', 'j', 'k'}
+BASIC_RESIDUES = {'H', 'K', 'R', 'j', 'k', 'g'}
 # radical activation (electrons or UV photons) gives free glycans fragments one hydrogen atom off their even-electron mass (odd-electron ions) or two
 # (hydrogen-shifted ions), written as global modifications (M_+H, M_2-H|H2O) that are no cleavage
 RADICAL_METHODS = {'ETD', 'ECD', 'EThcD', 'ETciD', 'EED', 'EDD', 'NETD', 'UVPD'}
@@ -2614,7 +2616,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
 
 
 def peptide_to_glycowork(peptide):
-    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, h, j, k, m, n, o, p, q, r, u, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
+    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, g, h, j, k, m, n, o, p, q, r, u, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
     and formulas; a label the installed glycowork does not name (LABEL_MASSES) is written as its signed mass, which glycowork reads too\n
     | Arguments:
     | :-
