@@ -2724,6 +2724,20 @@ def test_mass_spec_helpers_from_glycopeptide_search():
     paired = pair_spectra(df).set_index('scan')
     assert paired.index.tolist() == [2, 3, 4] and paired.loc[3, 'stepped_scan'] == 1 and paired.loc[3, 'stepped_collision_energy'] == 20.0
     assert paired.loc[[2, 4], 'stepped_scan'].isna().all()
+    # A precursor fragmented three times within a minute is one averaged spectrum, at the columns of its most intense spectrum: a fragment all three hold keeps its mean, one
+    # that one spectrum holds a third of its scaled intensity; another charge, a later elution, and another collision energy stay apart
+    from candycrunch.prediction import consensus_spectra
+    df = pd.DataFrame({'scan': [1, 2, 3, 4, 5, 6], 'm/z': [500.0, 500.002, 499.999, 500.0, 500.0, 500.0], 'precursor_charge': [2, 2, 2, 3, 2, 2],
+                       'RT': [10.0, 10.4, 10.9, 10.2, 13.0, 10.1], 'activation': ['HCD'] * 6, 'analyzer': ['orbitrap'] * 6, 'collision_energy': [30.0] * 5 + [20.0],
+                       'intensity': [1.0, 3.0, 2.0, 1.0, 1.0, 1.0],
+                       'peak_d': [{204.0867: 100.0, 300.0: 50.0}, {204.0868: 200.0, 400.0: 200.0}, {204.0866: 50.0}, {204.0867: 1.0}, {204.0867: 1.0}, {204.0867: 1.0}]})
+    found = consensus_spectra(df)
+    assert len(found) == 1 and found['consensus_scans'].iat[0] == '1;2;3' and found['scan'].iat[0] == 2 and np.isclose(found['m/z'].iat[0], 500.0)
+    assert np.isclose(found['RT'].iat[0], 10.4)
+    peaks = found['peak_d'].iat[0]
+    near = lambda mz: peaks[min(peaks, key = lambda m: abs(m - mz))]
+    assert len(peaks) == 3 and np.isclose(near(204.0867), 350 / 3) and np.isclose(near(300.0), 350 / 18) and np.isclose(near(400.0), 350 / 9)
+    assert consensus_spectra(df.iloc[3:]).empty
 
 
 def test_core_fucose_ratio():

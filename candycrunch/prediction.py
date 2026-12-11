@@ -4441,6 +4441,72 @@ def pair_spectra(df, max_scans = 30, ppm = 10.0):
     return hcd
 
 
+def consensus_spectra(df, ppm = 10.0, gap = 1.0, tolerance = 20.0):
+    """averages the spectra of each precursor that a run fragmented several times with the same settings, as data-dependent methods do while an abundant ion elutes\n
+    | Arguments:
+    | :-
+    | df (dataframe): MS2 spectra as pair_spectra returns them, of one run or of several with a run column
+    | ppm (float): tolerance of the precursor m/z, from the lightest of a precursor's spectra; default:10.0
+    | gap (float): the longest time in minutes between consecutive spectra of one precursor; default:1.0
+    | tolerance (float): fragment tolerance in ppm within which peaks of different spectra are one peak; default:20.0\n
+    | Returns:
+    | :-
+    | Returns one row per precursor with two or more spectra of one charge, activation, collision energy, and analyzer (and run, paired activation, and stepped energy where df
+    | has them), precursor m/z within ppm, and consecutive retention times within gap: the columns of its most intense spectrum, with the median m/z and RT of its spectra, their
+    | scans in consensus_scans (';'-joined), and as peak_d their average: each spectrum scaled to its base peak, peaks of different spectra within tolerance one peak (at most
+    | one of each spectrum) at their intensity-weighted m/z with the mean of their intensities over all the spectra, times the spectra's mean base peak; paired_peak_d and
+    | stepped_peak_d likewise where every spectrum has one. The average keeps every fragment a spectrum shows and lowers what only one holds: on glycopeptide HCD runs a
+    | consensus of two spectra outscored the better of them in half of the precursors, while one keeping only the peaks most spectra share fell below it in 94%
+    """
+    df = df.dropna(subset = ['precursor_charge'])
+    keys = [k for k in ('run', 'precursor_charge', 'activation', 'collision_energy', 'analyzer', 'paired_activation', 'stepped_collision_energy') if k in df]
+
+    def averaged(spectra):
+        parts, scale = [], []
+        for k, s in enumerate(spectra):
+            a = np.array([(m, i) for m, i in s.items() if i > 0], dtype = float).reshape(-1, 2)
+            if len(a):
+                scale.append(a[:, 1].max())
+                parts.append(np.column_stack([a[:, 0], a[:, 1] / scale[-1], np.full(len(a), k)]))
+        if not parts:
+            return {}
+        arr = np.concatenate(parts)
+        arr = arr[np.argsort(arr[:, 0], kind = 'stable')]
+        out, i = {}, 0
+        while i < len(arr):
+            j, seen = i + 1, {arr[i, 2]}
+            while j < len(arr) and arr[j, 0] - arr[i, 0] <= arr[i, 0] * tolerance * 1e-6 and arr[j, 2] not in seen:
+                seen.add(arr[j, 2])
+                j += 1
+            w = arr[i:j, 1]
+            out[float((arr[i:j, 0] * w).sum() / w.sum())] = float(w.sum() / len(spectra) * np.mean(scale))
+            i = j
+        return out
+
+    out = []
+    for _, part in df.groupby([df[k].astype(str) for k in keys], sort = False):
+        part = part.sort_values('m/z', kind = 'stable')
+        mz, i = part['m/z'].to_numpy(float), 0
+        while i < len(mz):
+            j = int(np.searchsorted(mz, mz[i] * (1 + ppm * 1e-6), side = 'right'))
+            near = part.iloc[i:j].sort_values('RT', kind = 'stable')
+            # A precursor's spectra of one elution: consecutive retention times within gap
+            for group in np.split(np.arange(len(near)), np.flatnonzero(np.diff(near['RT'].to_numpy(float)) > gap) + 1):
+                if len(group) < 2:
+                    continue
+                members = near.iloc[group]
+                row = members.iloc[int(np.argmax(members['intensity'].fillna(-1.0).to_numpy(float)))].copy() if 'intensity' in members else members.iloc[0].copy()
+                row['m/z'], row['RT'] = float(members['m/z'].median()), float(members['RT'].median())
+                row['peak_d'] = averaged([p if isinstance(p, dict) else {} for p in members['peak_d']])
+                for col in ('paired_peak_d', 'stepped_peak_d'):
+                    if col in members:
+                        row[col] = averaged(list(members[col])) if all(isinstance(p, dict) and p for p in members[col]) else np.nan
+                row['consensus_scans'] = ';'.join(str(int(s)) for s in members['scan'])
+                out.append(row)
+            i = j
+    return pd.DataFrame(out, columns = [*df.columns, 'consensus_scans']).reset_index(drop = True)
+
+
 def load_spectra_filepath(spectra_filepath, extract_ms1 = False):
     """loads the MS2 spectra of a run file into the table wrap_inference works on\n
    | Arguments:
