@@ -285,7 +285,7 @@ def test_build_glycopeptide_input_modifications():
     assert peptide_to_glycowork('NcSmkj') == 'NC[Carbamidomethyl]SM[Oxidation]K[TMT6plex]K[Guanidinyl]'
     assert abs(composition_to_mass('H5N4', peptide = peptide_to_glycowork('EmNcSK')) - composition_to_mass('H5N4') - sum(AA_masses[aa] for aa in 'EmNcSK')) < 1e-9
     # N-X-C (also as c) and an N-X ending the peptide are sites too, after the canonical N-X-S/T
-    assert infer_glycosites('NGcK', 'N') == [0] and infer_glycosites('NGTKNGcR', 'N') == [0, 4] and infer_glycosites('AANK', 'N') == [2] and infer_glycosites('ANPK', 'N') == []
+    assert infer_glycosites('NGcK', 'N') == [0] and infer_glycosites('NGTKNGcR', 'N') == [0, 4] and infer_glycosites('AANK', 'N') == [2] and infer_glycosites('ANPK', 'N') == [] and infer_glycosites('VDKYN', 'N') == [4]
     # deamidated Asn and Gln (PNGase F leaves released N-glycosites as Asp) are n and q, which weigh Asp and Glu and are no N-glycosite
     gp = build_glycopeptide_input('ITANTTDEP', 'N4(Deamidated);T5(HexNAc(1)Hex(1))')
     assert gp['peptide'] == 'ITAnTTDEP' and peptide_to_glycowork('nq') == 'N[Deamidated]Q[Deamidated]' and infer_glycosites('GLnSTK', 'N') == []

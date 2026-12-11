@@ -30,6 +30,8 @@ def read_standard(text):
     parts = [p.strip() for p in text.split(',')]
     try:
         composition = canonicalize_composition(parts[0])
+        if not composition:
+            raise ValueError
         composition_to_mass(composition)
         return {'composition': composition, 'charge': int(parts[1]) if len(parts) > 1 and parts[1] else None, 'rt': float(parts[2]) if len(parts) > 2 and parts[2] else None}
     except (ValueError, KeyError):
@@ -252,7 +254,8 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
         e = evidence.get(g)
         support = runs[e[1]]['supported_by'].iat[e[2]] if structure and e and 'supported_by' in runs[e[1]].columns else ''
         rows.append({'Structure': structure, 'Composition': format_composition(comp, 'names'),
-                     'Class': get_class(structure) if structure else '', 'Formula': formula(comp, end_of), 'Mass': mass(comp, end_of),
+                     'Class': get_class(structure) if structure else '', 'Formula': formula(comp, end_of) + (f' + {mass_tag:g} Da label' if mass_tag and not other(end_of) else ''),
+                     'Mass': mass(comp, end_of),
                      'm/z (theoretical)': ion_mz(comp, z, end_of), 'Charge': z, 'RT (min)': ', '.join(f'{x:.1f}' for x in sorted(f['RT'])),
                      'GlyTouCan ID': next((x for x in f.get('GlyTouCan_ID', []) if isinstance(x, str) and x), ''), 'Best confidence': confidence.get(structure, np.nan),
                      # (the residues placed and the readings, without the count of residues before them)
@@ -566,7 +569,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
    | runs (dict): result tables of wrap_inference by run (a table, or a tuple of table and spectra; m/z as index or column); rows excluded in curation (column
    |              excluded) are left out
    | filepath (string): .xlsx file to write the report to; default:None (only the tables are returned)
-   | features (dataframe): the feature table of wrap_inference_batch, for the quantification across runs; default:None
+   | features (dataframe): the feature table of wrap_inference_batch, for the quantification across runs; features excluded in curation are left out; default:None
    | settings (dict): the keyword arguments the runs were made with (wrap_inference's or wrap_inference_batch's); default:None (wrap_inference's defaults)
    | files (list): the runs' spectra files, whose formats the report names; default:None
    | title (string): title of the report; default:'Glycomics results'\n
@@ -614,7 +617,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
     rows = [
         ('Sample preparation', 'Defined sample', 'Sample name', '; '.join(MIRAGE_SAMPLES[c] for c in classes if c in MIRAGE_SAMPLES)),
         ('Sample preparation', 'Sample Processing – Modification', 'Type of modification', '; '.join(
-            [MIRAGE_ENDS.get(e, str(e)) for e in ends if e] + ([MIRAGE_PREPS[prep]] if prep in MIRAGE_PREPS else []) + (
+            [f"Label of {s['mass_tag']:g} Da" if e == 'custom' and s.get('mass_tag') else MIRAGE_ENDS.get(e, str(e)) for e in ends if e] + ([MIRAGE_PREPS[prep]] if prep in MIRAGE_PREPS else []) + (
                 [f'Sialic acid {SIALIC_NAMES.get(sialic, str(sialic))}'] if sialic else []))),
         ('Liquid chromatography', 'Column details & characteristics', 'Separation Mode', MIRAGE_LC.get(s['lc'], '')),
         ('Peak list generation', 'MS raw data processing software', 'Software name', 'CandyCrunch'),
@@ -651,7 +654,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
         ('Glycomic search', 'Glycomic Search', 'Glycan fragmentation', 'A; B; C; X; Y; Z'),
         ('Glycomic search', 'Precursor-ion and fragment-ion mass tolerance for tandem MS', 'Precursor-ion mass tolerance',
          f"{s['ppm_thresh']:g} ppm of m/z {MZ_REF:g} ({tolerance:.2f} Da)" + (
-             f"; with Orbitrap or TOF survey scans each run's own calibrated window, {min(c[1] for c in calibrations):.1f}-{max(c[1] for c in calibrations):.1f} ppm"
+             f"; with Orbitrap or TOF survey scans each run's own calibrated window, {'-'.join(dict.fromkeys(f'{f(c[1] for c in calibrations):.1f}' for f in (min, max)))} ppm"
              if calibrations else '')),
         ('Glycomic search', 'Precursor-ion and fragment-ion mass tolerance for tandem MS', 'Fragment-ion mass tolerance',
          ', '.join(fragment_tolerances) or {'orbitrap': '0.02 Da', 'other': '0.05 Da'}.get(s['trap'], f'{tolerance:.2f} Da')),
@@ -737,6 +740,8 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
         annotation = annotation.drop(columns = 'Curation')
     # Per feature of the batch its abundance in every run, and over the runs that show it its variance and outliers
     quantification = pd.DataFrame()
+    # (features excluded in curation are left out, as their rows of the runs are)
+    features = features[~features['excluded'].astype(bool)] if features is not None and 'excluded' in features.columns else features
     if features is not None and len(features):
         run_cols = [r for r in runs if r in features.columns]
         shown = features[run_cols].astype(float).reset_index(drop = True)

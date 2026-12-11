@@ -588,10 +588,10 @@ def install_caches(cp, cache_dir, enabled, captured, model = None, vocab = None)
             return hit
         wrapped.__name__ = name
         return wrapped
-    def get_topk(batches, run_model, glycans, k = 25, temp = False, temperature = cp.temperature):
+    def get_topk(batches, run_model, glycans, k = 25, temp = False, temperature = cp.temperature, encoded = None):
         if run_model is not model or glycans is not vocab:
             # A model the cache was not keyed on: no cache
-            out = orig['get_topk'](batches, run_model, glycans, k = k, temp = temp, temperature = temperature)
+            out = orig['get_topk'](batches, run_model, glycans, k = k, temp = temp, temperature = temperature, encoded = encoded)
             first('topk', out)
             return out
         start = time.perf_counter()
@@ -602,7 +602,7 @@ def install_caches(cp, cache_dir, enabled, captured, model = None, vocab = None)
         missing = [i for i, f in enumerate(found) if f is None]
         if missing:
             preds, conf = orig['get_topk']([[np.stack([rows[i][c] for i in missing[j:j + 256]]) for c in range(len(rows[0]))] for j in range(0, len(missing), 256)], run_model,
-                                           glycans, k = k, temp = temp, temperature = temperature)
+                                           glycans, k = k, temp = temp, temperature = temperature, encoded = encoded)
             for i, p, c in zip(missing, preds, conf):
                 found[i] = (p, c)
                 caches['topk'].put(keys[i], (p, c))

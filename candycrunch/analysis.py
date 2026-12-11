@@ -2598,7 +2598,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
     | glycan_class (string): 'N', 'O', or None (both); default:None\n
     | Returns:
     | :-
-    | Returns a list of 0-indexed positions: N-X-S/T (X not P) and S/T in sequence order, then N-X-C and an N-X ending the peptide
+    | Returns a list of 0-indexed positions: N-X-S/T (X not P) and S/T in sequence order, then N-X-C and an N-X or N ending the peptide
     """
     sites, other_n = [], []
     for i, aa in enumerate(peptide_seq):
@@ -2606,9 +2606,9 @@ def infer_glycosites(peptide_seq, glycan_class = None):
             sites.append(i)
         elif glycan_class != 'N' and aa in 'ST':
             sites.append(i)
-        # N-X-C sequons (also with Carbamidomethyl Cys, c) and an N-X at the C-terminus, whose S/T lies past the cleavage, come after these sites, so that callers
-        # taking the first ones still pick a canonical site where there is one
-        elif glycan_class != 'O' and aa == 'N' and peptide_seq[i + 1:i + 2] not in ('', 'P') and (peptide_seq[i + 2:i + 3] in ('', 'C', 'c')):
+        # N-X-C sequons (also with Carbamidomethyl Cys, c) and an N-X or N at the C-terminus, whose S/T lies past the cleavage, come after these sites, so that
+        # callers taking the first ones still pick a canonical site where there is one
+        elif glycan_class != 'O' and aa == 'N' and (i == len(peptide_seq) - 1 or (peptide_seq[i + 1] != 'P' and peptide_seq[i + 2:i + 3] in ('', 'C', 'c'))):
             other_n.append(i)
     return sites + other_n
 
@@ -3080,8 +3080,10 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
             return dict.fromkeys(fragment_masses)
         glycan_totals = [total for total, _, _ in glycan_parts]
         total_glycan = sum(glycan_totals)
-        # Peptide masses
-        pep_res = [fragment_residue_mass(aa) if aa in AA_masses else 0 for aa in peptide_seq]
+        # Peptide masses; a residue without one (a letter no token names, a modification in brackets) would leave every ion holding it that much light
+        if unknown := sorted(set(peptide_seq) - AA_masses.keys()):
+            raise ValueError(f"No residue mass for {unknown} in {peptide_seq}; write modified residues as CandyCrunch's tokens (TOKEN_MODIFICATIONS), e.g., 'c' for Carbamidomethyl Cys")
+        pep_res = [fragment_residue_mass(aa) for aa in peptide_seq]
         # what the precursor carries beyond its fragments: the side chains collisional activation strips (LABILE_SIDE_CHAINS)
         labile = sum(LABILE_SIDE_CHAINS.get(aa, 0.0) for aa in peptide_seq)
         # an N-terminal modification (e.g., the carbamidomethylated amine of an over-alkylated peptide) rides on the first residue, so every N-terminal ion and the intact
@@ -3425,7 +3427,7 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
         else:
             input_string = derivatize_carboxyls(input_string, sialic_derivatization)
     # Glycans in the order of their sites, as a peptide*glycan* string numbers them
-    if isinstance(input_string, dict) and input_string.get('peptide') and None not in (input_string.get('glycosites') or [None]) and len(input_string['glycosites']) == len(input_string.get('glycans', [])) > 1:
+    if isinstance(input_string, dict) and input_string.get('peptide') and input_string.get('glycosites') is not None and None not in list(input_string['glycosites']) and len(input_string['glycosites']) == len(input_string.get('glycans', [])) > 1:
         sites, glycans = zip(*sorted(zip(input_string['glycosites'], input_string['glycans']), key = lambda x: x[0]))
         input_string = input_string | {'glycosites': list(sites), 'glycans': list(glycans)}
     if isinstance(input_string, dict) and 'peptide' in input_string and not input_string['peptide'] and len(input_string.get('glycans', [])) == 1:
@@ -4810,8 +4812,8 @@ def get_unique_subgraphs(nx_mono1, nx_mono2):
     nm = categorical_node_match("string_labels", None)
     all_unique_graphs1 = []
     all_unique_graphs2 = []
-    # Only compare subgraphs of the same size
-    for i in range(1, min(len(nx_mono1.nodes()), len(nx_mono2.nodes()))):
+    # Only compare subgraphs of the same size, up to the proper subgraphs of the larger graph (those of a size the other lacks are all unique)
+    for i in range(1, max(len(nx_mono1.nodes()), len(nx_mono2.nodes()))):
         graphs1 = set()
         graphs2 = set()
         first_graphs = enumerate_k_graphs(nx_mono1, i)

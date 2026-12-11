@@ -43,7 +43,8 @@ def compare_groups(features, groups, pairs = None, motifs = False, transform = N
     """differential abundance between groups of runs of one batch: glycowork's get_differential_expression for two groups (moderated Welch's t-test,
     or paired, on log-ratio transformed abundances, with Benjamini-Hochberg correction at a sample-size adjusted alpha) and get_glycanova for three or
     more (moderated one-way ANOVA with Tukey's post-hoc test), or with covariates a linear model of group plus covariates (ANCOVA for three or more
-    groups); glycowork tests a glycan or motif not found in any run of a group on its detection (Fisher's exact test) instead\n
+    groups); glycowork tests a glycan or motif not found in any run of a group on its detection (Fisher's exact test, or for paired runs the exact McNemar
+    test) instead\n
    | Arguments:
    | :-
    | features (dataframe): feature table of wrap_inference_batch (see abundance_table)

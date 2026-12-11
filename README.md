@@ -268,6 +268,8 @@ allow_internal_peptide_fragments, type=bool: whether to allow peptide fragments 
 max_global_mods, type=int: how many global modifications may co-occur on one fragment; default:None (chosen from the glycan) <br />
 metal_cations, type=bool or set: whether fragments can carry metal cations (positive mode; True: Na+ and K+), or the ones they can carry (e.g., {'+Li'} for a lithiated precursor); default:True <br />
 n_term_modification, type=string or float: a modification of a glycopeptide's N-terminal amine, by Unimod name (e.g., 'Carbamidomethyl' of an over-alkylated peptide) or mass, which every N-terminal ion and the intact peptide carry; default:None <br />
+fragment_charges, type=dict: observed mass : the charge its isotope spacing shows (e.g., from deisotope_ms2's return_charges), to which that mass's fragments are then held; default:None (any charge up to the precursor's) <br />
+alternatives, type=int: with simplify, how many other fragments within tolerance of each mass to list after the one picked, most likely first; default:0 <br />
 </pre>
 </details>
 

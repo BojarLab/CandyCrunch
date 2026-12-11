@@ -300,3 +300,11 @@ def test_cli_report_options(tmp_path, capsys):
         with pytest.raises(SystemExit):
             cli.main(['--spectra_filepath', *files, '--glycan_class', 'O', '--output', str(tmp_path / 'out.csv')] + argv)
         assert message in capsys.readouterr().err
+    # a report it cannot write (open in Excel, read-only) ends the run before it starts, not after
+    locked = tmp_path / 'locked.xlsx'
+    locked.touch()
+    os.chmod(locked, 0o444)
+    with pytest.raises(SystemExit):
+        cli.main(['--spectra_filepath', a, '--glycan_class', 'O', '--output', str(tmp_path / 'out.csv'), '--mirage', str(locked)])
+    assert '--mirage' in capsys.readouterr().err and not os.path.exists(tmp_path / 'out.csv')
+    os.chmod(locked, 0o644)

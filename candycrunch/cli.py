@@ -68,14 +68,6 @@ def main(argv=None):
         parser.error('--output has to end with .csv or .xlsx')
     if not os.path.isdir(os.path.dirname(os.path.abspath(args.output))):
         parser.error(f'the folder of --output {args.output} does not exist')
-    # A table open in Excel or a folder without write access is found now, not when the finished results are written
-    existed = os.path.exists(args.output)
-    try:
-        open(args.output, 'a').close()
-    except OSError as e:
-        parser.error(f'--output {args.output} cannot be written ({e.strerror}); close it if another program has it open, or choose another path')
-    if not existed:
-        os.remove(args.output)
     if args.report and not args.report.endswith('.xlsx'):
         parser.error('--report has to end with .xlsx')
     if args.report and not os.path.isdir(os.path.dirname(os.path.abspath(args.report))):
@@ -86,6 +78,18 @@ def main(argv=None):
         parser.error('--mirage has to end with .xlsx')
     if args.mirage and not os.path.isdir(os.path.dirname(os.path.abspath(args.mirage))):
         parser.error(f'the folder of --mirage {args.mirage} does not exist')
+    # A table or report open in Excel or a folder without write access is found now, not when the finished results are written
+    for name in ('output', 'report', 'mirage'):
+        path = getattr(args, name)
+        if path is None:
+            continue
+        existed = os.path.exists(path)
+        try:
+            open(path, 'a').close()
+        except OSError as e:
+            parser.error(f'--{name} {path} cannot be written ({e.strerror}); close it if another program has it open, or choose another path')
+        if not existed:
+            os.remove(path)
     # Windows shells pass wildcards (data\*.mzML) on as typed; they are expanded here, as other shells do
     args.spectra_filepath = [q for p in args.spectra_filepath for q in (sorted(glob.glob(p)) or [p] if any(c in p for c in '*?[') and not os.path.exists(p) else [p])]
     # A .d or Waters .raw folder is one run (a shell completes it with a trailing separator); any other folder gives its runs, but not the ._ files of
@@ -186,7 +190,7 @@ def main(argv=None):
     if args.report:
         from candycrunch.reporting import glycan_report
         modification, sample_prep, classes = args_dict.get('modification') or 'reduced', args_dict.get('sample_prep') or 'underivatized', args_dict['glycan_class']
-        ends = modification if isinstance(modification, list) else [modification]
+        ends = [(f"label of {args_dict['mass_tag']:g} Da" if args_dict.get('mass_tag') else 'unreduced') if e == 'custom' else e for e in (modification if isinstance(modification, list) else [modification])]
         settings = {'glycan class': ' and '.join(classes if isinstance(classes, list) else [classes]), 'reducing end': ' and '.join(ends), 'sample preparation': sample_prep,
                     'LC': args.lc or 'PGC'}
         glycan_report(combined_batch, inference_dfs, args.report, spectra_filepaths=filepaths, standards=standards, modification=modification,

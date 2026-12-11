@@ -134,7 +134,7 @@ FRAGMENT_TYPES = [('Automatic', None), ('Glycosidic only', 'glycosidic'), ('All 
 TAXONOMY_LEVELS = ['Species', 'Genus', 'Family', 'Order', 'Class', 'Phylum', 'Kingdom', 'Domain']
 FRAGMENTATIONS = [('Any', None), ('CID', 'CID'), ('HCD', 'HCD'), ('ETD', 'ETD'), ('ECD', 'ECD'), ('EThcD', 'EThcD'), ('ETciD', 'ETciD'), ('EED', 'EED'),
                   ('EDD', 'EDD'), ('NETD', 'NETD'), ('UVPD', 'UVPD')]
-SPECTRA_SUFFIXES = ('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mgf.gz')
+SPECTRA_SUFFIXES = ('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mzdata.gz', '.mzdata.xml.gz', '.mgf.gz')
 # What can be wrong with a peak's prediction, for misprediction reports from the spectrum view; the value tags the report
 MISPREDICTIONS = [('Choose what is wrong…', None), ('Wrong structure (the composition is right)', 'structure'), ('Wrong composition', 'composition'),
                   ('No structure, though it is a glycan', 'missing'), ('Not a glycan (noise, contaminant, adduct, or isotope)', 'not_glycan'),
@@ -1333,6 +1333,10 @@ def _draw_in_background(owner, write, path):
     """Runs write, an export that draws every glycan of a table into Excel, in a thread: on the window's thread it froze the window for seconds to minutes
     (116 N-glycans 7-10 s, 90 glycans of a comparison 5 s), long enough for Windows to call it not responding; owner's exported signal then gives the path
     and the error, if any"""
+    # openpyxl is imported here first, whole: two exports importing it at once in two threads (a report writing while a table is saved) both failed with
+    # "cannot import name 'Workbook' from partially initialized module"
+    with IMPORT_LOCK:
+        import openpyxl  # noqa: F401
 
     def work():
         try:
@@ -5540,7 +5544,7 @@ class MainWindow(QMainWindow):
 
     def choose_files(self):
         paths, opened = choose_runs(self, 'Add LC-MS/MS runs', self.store.value('folder', os.path.expanduser('~')),
-                                    'Spectra (*.raw *.RAW *.wiff *.mzML *.mzXML *.mzdata *.mzdata.xml *.mgf *.cc *.xlsx *.mzML.gz *.mzXML.gz *.mgf.gz);;All files (*)')
+                                    'Spectra (*.raw *.RAW *.wiff *.mzML *.mzXML *.mzdata *.mzdata.xml *.mgf *.cc *.xlsx *.mzML.gz *.mzXML.gz *.mzdata.gz *.mzdata.xml.gz *.mgf.gz);;All files (*)')
         if opened:
             self.statusBar().showMessage(f'{os.path.basename(paths[0])} added. Add folder… adds every .d or Waters .raw run of a folder at once, as does dropping them here', 10000)
         if paths:
