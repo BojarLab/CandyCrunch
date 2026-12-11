@@ -4484,7 +4484,7 @@ def consensus_spectra(df, ppm = 10.0, gap = 1.0, tolerance = 20.0):
         return out
 
     out = []
-    for _, part in df.groupby([df[k].astype(str) for k in keys], sort = False):
+    for _, part in df.groupby([df[k].astype(str) for k in keys], sort = False, dropna = False):
         part = part.sort_values('m/z', kind = 'stable')
         mz, i = part['m/z'].to_numpy(float), 0
         while i < len(mz):
