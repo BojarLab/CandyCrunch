@@ -925,6 +925,35 @@ def get_terminals(neighbor_dict, subg):
     return [x for x in subg if not neighbor_dict[x] <= subg_nodes]
 
 
+@lru_cache(maxsize = 4096)
+def linkage_positions(bond_label, parent_label, taken = ()):
+    """The ring positions of the parent residue a child's bond can sit at: its own (a1-3), the ones it lists (b1-3/4), or for an unknown position (?)
+    every hydroxyl of the parent (the peracetylation sites of its base residue, less the positions its own substituents take; on a residue without
+    such a table 3, 6, 2, 4 and 5, as far as it has them), less the positions taken by its other bonds at a known position (taken)"""
+    position = bond_label.split('-')[-1]
+    if position.isdigit():
+        return (int(position),)
+    positions = [int(p) for p in position.split('/') if p.isdigit()]
+    if not positions:
+        core = map_to_basic(get_core(parent_label), obfuscate_ptm = False)
+        if core in derivatization_sites['peracetylated']:
+            substituted = {int(p) for p in re.findall(r'(?<![\d/])(\d)(?=[A-Z])', get_modification(parent_label))}
+            positions = [p for p in derivatization_sites['peracetylated'][core] if p not in substituted]
+        else:
+            basic = map_to_basic(parent_label, obfuscate_ptm = False)
+            positions = [p for p in (3, 6, 2, 4, 5) if p in mono_attributes[basic]['atoms'][basic]]
+    return tuple(p for p in positions if p not in taken) or tuple(positions)
+
+
+def child_positions(graph, node, labels = None):
+    """linkage_positions of each child of a residue in a graph (MonoGraph), as a dict child : positions; labels: string label by node, if not the
+    graph's own"""
+    bonds = {child: d['bond_label'] for child, d in graph._pred[node].items() if d['bond_label'] not in ('glycosite', 'peptide')}
+    taken = tuple(sorted({int(b.split('-')[-1]) for b in bonds.values() if b.split('-')[-1].isdigit()}))
+    parent_label = graph._node[node]['string_labels'] if labels is None else labels[node]
+    return {child: linkage_positions(b, parent_label, taken = taken) for child, b in bonds.items()}
+
+
 def atom_mods_init(subg, present_breakages, terminals, terminal_labels):
     """Creates the initial nested dict of each terminal node with floating bonds labeled 1 and the reducing end floating bond labeled 2\n
     | Arguments:
@@ -935,14 +964,20 @@ def atom_mods_init(subg, present_breakages, terminals, terminal_labels):
     | terminal_labels (list): string labels of nodes in terminals\n
     | Returns:
     | :-
-    | Returns a dict of each node label keying a dict of atoms in that node
+    | (1) a dict of each node label keying a dict of atoms in that node
+    | (2) a dict of each node label keying its children with an ambiguous (3/4) or unknown (?) linkage, as (positions it can take, whether it is in the
+    |     subgraph), which generate_mod_permutations places
     """
-    atomic_mod_dict = {}
+    atomic_mod_dict, ambiguous = {}, {}
     for terminal, terminal_label in zip(terminals, terminal_labels):
         terminal_label = map_to_basic(terminal_label, obfuscate_ptm = False)
         atomic_mod_dict[terminal] = dict.fromkeys(mono_attributes[terminal_label]['atoms'][terminal_label], 0)
-    # bonds at a known position come first, so that an ambiguous (3/4) or unknown (?) linkage cannot take an atom another bond is at
-    for bond, bond_label in sorted(present_breakages.items(), key = lambda x: not x[1].split('-')[-1].isdigit()):
+        # every bond of the terminal to a child, in the subgraph or cut, for the positions a child at an ambiguous one can take
+        bonds = [(d['bond_label'], True) for d in subg._pred[terminal].values() if d['bond_label'] not in ('glycosite', 'peptide')] + [
+            (label, False) for bond, label in present_breakages.items() if bond[1] == terminal and bond[0] not in subg and label not in ('glycosite', 'peptide')]
+        taken = tuple(sorted({int(b.split('-')[-1]) for b, _ in bonds if b.split('-')[-1].isdigit()}))
+        ambiguous[terminal] = [(linkage_positions(b, terminal_label, taken = taken), kept) for b, kept in bonds if not b.split('-')[-1].isdigit()]
+    for bond, bond_label in present_breakages.items():
         if bond_label == 'glycosite':
             if bond[0] in subg.nodes():
                 atomic_mod_dict[bond[0]][3] = 1
@@ -959,14 +994,9 @@ def atom_mods_init(subg, present_breakages, terminals, terminal_labels):
             # the child's own carbon in the bond, with or without an anomeric letter (a2-3, or 1-5 in teichoic acids)
             red_breakage = int(bond_label.split('-')[0][-1])
             atomic_mod_dict[bond[0]][red_breakage] = 2
-        else:
-            # an ambiguous linkage takes the last free position it lists (3/4: 4, else 3), a '?' linkage the first free position, most common
-            # linkage first, so that two such linkages on one residue (Lewis a/x: Fuc(a1-3/4)[Gal(b1-3/4)]GlcNAc) cannot collapse onto one atom
-            free = atomic_mod_dict[bond[1]]
-            positions = [int(p) for p in bond_label.split('-')[-1].split('/') if p.isdigit()][::-1] or [3, 6, 2, 4, 5]
-            breakage = next((a for a in positions if a in free and not free[a]), positions[0])
-            atomic_mod_dict[bond[1]][breakage] = 1
-    return atomic_mod_dict
+        elif bond_label.split('-')[-1].isdigit():
+            atomic_mod_dict[bond[1]][int(bond_label.split('-')[-1])] = 1
+    return atomic_mod_dict, ambiguous
 
 
 def get_mono_mods_list(root_node, subg, terminals, terminal_labels, nx_edge_dict, allowed_X_cleavages,
@@ -995,9 +1025,8 @@ def get_mono_mods_list(root_node, subg, terminals, terminal_labels, nx_edge_dict
             terminal_mods.append(valid_A_frags)
         else:
             # an X cross-ring keeps C1 and has to keep the positions of the children still in the fragment (0,4X of a branching Man keeps its 3-arm and
-            # loses its 6-arm); a child at an unknown position cannot be placed on the ring part, so it is not kept
-            kept = {int(p) if (p := nx_edge_dict[bond]['bond_label'][-1]).isdigit() else None for bond in subg.in_edges(node)
-                    if nx_edge_dict[bond]['bond_label'] not in ('glycosite', 'peptide')}
+            # loses its 6-arm); one at an ambiguous (3/4) or unknown (?) position is placed by generate_mod_permutations
+            kept = {int(p) for bond in subg.in_edges(node) if (p := nx_edge_dict[bond]['bond_label'].split('-')[-1]).isdigit()}
             terminal_mods.append([x for x in mono_attributes[basic_label]['mass'] if x == basic_label or (
                 x in allowed_X_cleavages and kept <= set(mono_attributes[basic_label]['atoms'][x]))])
     return terminal_mods
@@ -1017,15 +1046,43 @@ def get_valid_A_frags(subg, node, label, nx_edge_dict):
     """
     idx_label = map_to_basic(label, obfuscate_ptm = False)
     A_mods_list = [x for x in mono_attributes[idx_label]['mass'] if x in A_cross_rings or x == label]
-    bond_numbers = set(int(nx_edge_dict[bond]['bond_label'][-1])
-                       for bond in subg.in_edges(node)
-                       if nx_edge_dict[bond]['bond_label'][-1].isdigit())
+    # (a child at an ambiguous (3/4) or unknown (?) position is placed by generate_mod_permutations)
+    bond_numbers = set(int(p) for bond in subg.in_edges(node) if (p := nx_edge_dict[bond]['bond_label'].split('-')[-1]).isdigit())
     valid_A_mods_list = [mod for mod in A_mods_list
                          if bond_numbers <= set(mono_attributes[idx_label]['atoms'][mod])]
     return valid_A_mods_list
 
 
-def generate_mod_permutations(terminals, terminal_labels, mono_mods_list, atomic_mod_dict_subg, peptide_ion_types = None):
+def place_ambiguous(atom_dict, ambiguous):
+    """The atom dictionaries of a terminal's ring part (atom_dict, of the atoms a cross-ring retains) for every placement of its children at an ambiguous
+    (3/4) or unknown (?) position (ambiguous, from atom_mods_init): a child in the fragment sits on a retained atom, a cut one either on a retained atom
+    (a bond, labeled 1) or off the ring part (lost with the other part). Placements differing only in which free retained atoms the cut children take
+    have one mass and name, so each set of cut children on the ring part comes once; none if no placement fits"""
+    if not ambiguous:
+        return [atom_dict]
+    outcomes, dicts = {}, []
+
+    def place(i, used, on_ring):
+        if i == len(ambiguous):
+            outcomes.setdefault(frozenset(c for c, _ in on_ring), on_ring)
+            return
+        positions, kept = ambiguous[i]
+        for p in positions:
+            if p in used or atom_dict.get(p):
+                continue
+            if p in atom_dict:
+                place(i + 1, used | {p}, on_ring if kept else on_ring + ((i, p),))
+            elif not kept:
+                place(i + 1, used | {p}, on_ring)
+
+    place(0, frozenset(), ())
+    for _, placed in sorted(outcomes.items(), key = lambda x: sorted(x[0])):
+        if (d := {**atom_dict, **{p: 1 for _, p in placed}}) not in dicts:
+            dicts.append(d)
+    return dicts
+
+
+def generate_mod_permutations(terminals, terminal_labels, mono_mods_list, atomic_mod_dict_subg, peptide_ion_types = None, ambiguous = None):
     """Determines all possible monosaccharide modifications and their respective atom level representations\n
     | Arguments:
     | :-
@@ -1033,7 +1090,8 @@ def generate_mod_permutations(terminals, terminal_labels, mono_mods_list, atomic
     | terminal_labels (list): string labels of nodes in terminals
     | mono_mods_list (list): a nested list with one list of modifications per terminal node
     | atomic_mod_dict_subg (dict): nested dict of each terminal node with floating bonds labeled at each atom
-    | peptide_ion_types (set): the peptide backbone ion types a cut peptide bond may give; default:None (all)\n
+    | peptide_ion_types (set): the peptide backbone ion types a cut peptide bond may give; default:None (all)
+    | ambiguous (dict): the children of each terminal node at an ambiguous (3/4) or unknown (?) position, from atom_mods_init; default:None (none)\n
     | Returns:
     | :-
     | (1) a nested list of all possible cross ring level fragmentations for each terminal node
@@ -1042,11 +1100,12 @@ def generate_mod_permutations(terminals, terminal_labels, mono_mods_list, atomic
     all_terminal_perms, all_mono_mods = [], []
     for node, label, mono_mods in zip(terminals, terminal_labels, mono_mods_list):
         label = map_to_basic(label, obfuscate_ptm = False)
-        possible_node_atoms = [{k: v for k, v in atomic_mod_dict_subg[node].items() if
-                                k in mono_attributes[label]['atoms'][map_to_basic(mod, obfuscate_ptm = False)]} for mod
-                               in mono_mods]
+        # (one atom dictionary per placement of the children at an ambiguous position, as each cross-ring retains its own atoms)
+        possible_node_atoms = [(mod, d) for mod in mono_mods for d in place_ambiguous({k: v for k, v in atomic_mod_dict_subg[node].items() if
+                                k in mono_attributes[label]['atoms'][map_to_basic(mod, obfuscate_ptm = False)]}, (ambiguous or {}).get(node))]
+        mono_mods = [mod for mod, _ in possible_node_atoms]
         all_atom_dict_perms, all_mono_mod_perms = [], []
-        for i, atom_dict in enumerate(possible_node_atoms):
+        for i, (_, atom_dict) in enumerate(possible_node_atoms):
             # every bond permutation of the atoms with floating bonds
             modded_atoms = [k for k, v in atom_dict.items() if v in bond_type_helper]
             dict_perms = [{**atom_dict, **dict(zip(modded_atoms, perm))} for perm in product(*(bond_type_helper[atom_dict[y]] for y in modded_atoms))]
@@ -1607,8 +1666,9 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
                     breaks = {b: l for b, l in get_broken_bonds(view, nx_edge_dict).items() if (b[0] if b[0] in rep else b[1]) == v}
                     mods = get_mono_mods_list(root, view, [v], [node_dict_basic[v]], nx_edge_dict, allowed_X_cleavages, disable_A_cross_rings = not red_ends.get(v, False)
                                               if disable_A_cross_rings == 'non_reducing' else disable_A_cross_rings)
-                    mono_perms, atom_perms = generate_mod_permutations([v], [node_dict_basic[v]], mods, atom_mods_init(view, breaks, [v], [node_dict_basic[v]]),
-                                                                       peptide_ion_types = peptide_ion_types)
+                    atom_mods, ambiguous = atom_mods_init(view, breaks, [v], [node_dict_basic[v]])
+                    mono_perms, atom_perms = generate_mod_permutations([v], [node_dict_basic[v]], mods, atom_mods, peptide_ion_types = peptide_ion_types,
+                                                                       ambiguous = ambiguous)
                     mono_m, atom_m, _ = precalculate_mod_masses(mono_perms, atom_perms, [node_dict_basic[v]], [None], sample_prep = sample_prep, charge = charge)
                     bonus = red_ends.get(v, False)
                     vals = np.array(
@@ -1789,11 +1849,11 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
             # glycopeptide subgraphs have two sinks (C-terminal residue, glycan reducing end); pick in parent graph order
             # like true_root_node, as the subgraph view iterates string node labels in hash-randomized set order
             root_node = next(v for v in nx_mono if v in subg and subg.out_degree(v) == 0)
-            atomic_mod_dict_subg = atom_mods_init(subg, present_breakages, terminals, terminal_labels)
+            atomic_mod_dict_subg, ambiguous = atom_mods_init(subg, present_breakages, terminals, terminal_labels)
             mono_mods_list = get_mono_mods_list(root_node, subg, terminals, terminal_labels, nx_edge_dict, allowed_X_cleavages,
                                                 not (bonus_root_mass and root_node == bonus_root_node) if disable_A_cross_rings == 'non_reducing' else disable_A_cross_rings)
             mono_mod_perms, atom_dict_perms = generate_mod_permutations(terminals, terminal_labels, mono_mods_list,
-                                                                        atomic_mod_dict_subg, peptide_ion_types = peptide_ion_types)
+                                                                        atomic_mod_dict_subg, peptide_ion_types = peptide_ion_types, ambiguous = ambiguous)
             mono_masses, atom_masses, global_masses = precalculate_mod_masses(mono_mod_perms, atom_dict_perms,
                                                                               terminal_labels, subg_global_mods,
                                                                               sample_prep = sample_prep, charge = charge)
@@ -1934,15 +1994,17 @@ def domon_costello_to_node_labels(fragment, chain_rank):
     | (1) a dict keyed by integer node label with each pointing to a cleavage type
     | (2) an integer node label at which the B or C type cleavage occurred, otherwise None
     | (3) a string describing the global mass change to the glycan, otherwise None
+    | (4) a set of the integer node labels of children a cross-ring loses at an ambiguous (3/4) or unknown (?) position (its name's last part)
     """
     skelly_dict = {}
     global_mod = None
     post_mono = None
+    lost = set()
     for cut in fragment:
         if cut.startswith('M'):
             global_mod = cut.partition('_')[2] or None
             continue
-        cut_type, cut_num, chain_label = cut.split('_')
+        cut_type, cut_num, chain_label, *lost_chains = cut.split('_')
         cut_type_last_char = cut_type[-1]
         cut_num = int(cut_num)
         chain = chain_rank[chain_label]
@@ -1956,7 +2018,9 @@ def domon_costello_to_node_labels(fragment, chain_rank):
         elif cut_type_last_char == 'A':
             mono = chain[cut_num - 1]
         skelly_dict[mono] = cut_type
-    return skelly_dict, post_mono, global_mod
+        # each lost child is named by its chain, which runs through the cross-ring's residue right after it
+        lost.update(chain_rank[c][chain_rank[c].index(mono) - 1] for x in lost_chains for c in x.split('-'))
+    return skelly_dict, post_mono, global_mod, lost
 
 
 def node_labels_to_domon_costello(cuts, chain_rank, global_mods = {}):
@@ -1968,7 +2032,8 @@ def node_labels_to_domon_costello(cuts, chain_rank, global_mods = {}):
     | global_mods (dict): the output of get_node_attributes(subg, 'global_mod') a dict containing integer node labels each pointing to a global mass change\n
     | Returns:
     | :-
-    | Returns a list containing all of the cleavages making up the fragment in Domon-Costello form
+    | Returns a list containing all of the cleavages making up the fragment in Domon-Costello form; a cross-ring that loses children at an ambiguous (3/4)
+    | or unknown (?) position that it could keep (a cut (cross-ring, node, lost nodes)) names their chains last, '03A_2_Alpha_Beta-Gamma'
     """
     dc_cuts = []
     for cut in cuts:
@@ -1980,7 +2045,12 @@ def node_labels_to_domon_costello(cuts, chain_rank, global_mods = {}):
             cut_number = cut_chain[::-1].index(cut[2]) + 1
         elif cut_type[-1] in {'X'}:
             cut_number = cut_chain[::-1].index(cut[1]) + 1
-        dc_cuts.append(f"{cut_type}_{cut_number}_{cut_rank}")
+        suffix = ''
+        if cut_type[-1] in {'A', 'X'} and len(cut) > 2:
+            # each lost child by the first chain through it, in rank order
+            lost = {next(rank for rank, chain in chain_rank if c in chain) for c in cut[2]}
+            suffix = '_' + '-'.join(rank for rank, _ in chain_rank if rank in lost)
+        dc_cuts.append(f"{cut_type}_{cut_number}_{cut_rank}{suffix}")
     if global_mods:
         dc_cuts.append(f"M_{next(iter(global_mods.values()))[0]}")
     return dc_cuts or ['M']
@@ -2090,24 +2160,20 @@ def domon_costello_to_fragIUPAC(glycan_string, fragment):
     mono_graph = glycan_to_graph_monos(glycan_string)
     nx_mono = mono_graph_to_nx(mono_graph, directed = True)
     chain_rank = dict(rank_chains(nx_mono))
-    skelly_dict, post_mono, global_mod = domon_costello_to_node_labels(fragment, chain_rank)
+    skelly_dict, post_mono, global_mod, lost = domon_costello_to_node_labels(fragment, chain_rank)
     excluded_nodes = set()
     for k, v in skelly_dict.items():
-        if v[-1] == 'A':
-            excluded_nodes.update(nodes_outside(nx_mono, ancestors(nx_mono, k) | {k}))
-            # as in get_fragment_mass, an A-type cross-ring takes any branch attached to a ring atom it does not retain
-            retained_atoms = mono_attributes[map_to_basic(nx_mono.nodes[k]['string_labels'], obfuscate_ptm = False)]['atoms'][v]
-            for child, _ in nx_mono.in_edges(k):
-                if (pos := nx_mono.edges[child, k]['bond_label'][-1]).isdigit() and int(pos) not in retained_atoms:
+        if v[-1] in {'A', 'X'}:
+            if v[-1] == 'A':
+                excluded_nodes.update(nodes_outside(nx_mono, ancestors(nx_mono, k) | {k}))
+            # as in get_fragment_mass, a cross-ring keeps the children on the ring atoms it retains (one at an ambiguous position: if it may sit on one,
+            # and its name does not list it as lost), unless a cleavage of their own takes them
+            retained_atoms = set(mono_attributes[map_to_basic(nx_mono.nodes[k]['string_labels'], obfuscate_ptm = False)]['atoms'][v])
+            for child, positions in child_positions(nx_mono, k).items():
+                if child in lost or not retained_atoms & set(positions):
                     excluded_nodes.update(ancestors(nx_mono, child) | {child})
         elif v[-1] in {'B', 'C'}:
             excluded_nodes.update(nodes_outside(nx_mono, ancestors(nx_mono, post_mono) | {post_mono, k}))
-        elif v[-1] == 'X':
-            # an X cross-ring keeps the children on the ring atoms it retains, unless a cleavage of their own takes them
-            retained_atoms = mono_attributes[map_to_basic(nx_mono.nodes[k]['string_labels'], obfuscate_ptm = False)]['atoms'][v]
-            for child, _ in nx_mono.in_edges(k):
-                if not ((pos := nx_mono.edges[child, k]['bond_label'][-1]).isdigit() and int(pos) in retained_atoms):
-                    excluded_nodes.update(ancestors(nx_mono, child) | {child})
         elif v[-1] in {'Y', 'Z'}:
             excluded_nodes.update(ancestors(nx_mono, k))
     frag_subg = nx_mono.subgraph(set(nx_mono.nodes()) ^ set(excluded_nodes))
@@ -2159,6 +2225,13 @@ def domon_costello_to_html(dc_name):
     for nom in dc_name:
         html_nom = nom
         html_nom_parts = html_nom.split('_')
+        if len(html_nom_parts) == 4 and html_nom_parts[0][-1:] in ('A', 'X'):
+            # a cross-ring that loses children at an ambiguous position, as in domon_costello_to_label
+            lost = html_nom_parts.pop()
+            html_nom = html_nom[:-len(lost) - 1]
+            lost = f"(&minus;{','.join('&' + c[0].lower() + c[1:] + ';' for c in lost.split('-'))})"
+        else:
+            lost = ''
         if len(html_nom_parts) == 3:
             branch = html_nom_parts[2]
             branch_symbol = branch[0].lower() + branch[1:]
@@ -2167,7 +2240,7 @@ def domon_costello_to_html(dc_name):
             html_nom = html_nom.replace(f'_{branch_number}', f"<sub>{branch_number}</sub>")
             frag_type = html_nom_parts[0]
             if len(frag_type) > 1:
-                html_nom = html_nom.replace(f'{frag_type}', f"<sup>{frag_type[0]},{frag_type[1]}</sup>{frag_type[2]}")
+                html_nom = html_nom.replace(f'{frag_type}', f"<sup>{frag_type[0]},{frag_type[1]}</sup>{frag_type[2]}") + lost
         if len(html_nom_parts) == 2 and html_nom_parts[0] in N_TERM_IONS | C_TERM_IONS:
             html_nom = f"{radical_ion(html_nom_parts[0]).replace(chr(0x2022), '&bull;')}<sub>{html_nom_parts[1]}</sub>"
         elif len(html_nom_parts) == 2 and html_nom_parts[0] == 'I':
@@ -2195,9 +2268,27 @@ def subgraphs_to_domon_costello(nx_mono, subgs, chain_rank = None):
     node_dict = {k: map_to_basic(v, obfuscate_ptm = False) for k, v in nx_mono.nodes(data = 'string_labels') if v is not None}
     if chain_rank is None:
         chain_rank = list(rank_chains(nx_mono))
-    in_children = {}
-    for bonding_node, bonded_node, bond_label in nx_mono.edges(data = 'bond_label'):
-        in_children.setdefault(bonded_node, []).append((bonding_node, bond_label.split('-')[-1]))
+    # the positions each child's bond can take on its parent
+    in_children = {node: child_positions(nx_mono, node) for node in nx_mono if any(d['bond_label'] not in ('glycosite', 'peptide') for d in nx_mono._pred[node].values())}
+
+    def node_cuts(node, mod_label, atom_mods, nodes):
+        # The cleavages at a terminal: each cut bond names the child it took off (children at an ambiguous (3/4) or unknown (?) position by the first
+        # placement that puts them on the cut atoms), and a cross-ring the children at such a position that it loses though it could keep them
+        children = {c: p for c, p in in_children.get(node, {}).items() if c not in nodes}
+        cut_atoms = [a for a, v in atom_mods.items() if v in {'bond', 'no_bond'}]
+        named = {a: c for a in cut_atoms if (c := next((c for c, p in children.items() if p == (a,)), None)) is not None}
+        rest = [a for a in cut_atoms if a not in named]
+        if rest:
+            others = [c for c in children if c not in named.values()]
+            named |= dict(zip(rest, next((x for x in permutations(others, min(len(rest), len(others))) if all(a in children[c] for a, c in zip(rest, x))),
+                                         others[:len(rest)])))
+        cuts = [(v, named[a], node) if v in {'bond', 'no_bond'} else (v, node) for a, v in atom_mods.items() if a in named or v in {'red_bond', 'red_no_bond'}]
+        if node_dict.get(node) != mod_label:
+            retained = set(mono_attributes[node_dict[node]]['atoms'][map_to_basic(mod_label, obfuscate_ptm = False)])
+            lost = tuple(c for c, p in children.items() if c not in named.values() and len(p) > 1 and retained & set(p))
+            cuts.append((mod_label, node, lost) if lost else (mod_label, node))
+        return cuts
+
     # a Fragment's cleavages are named per terminal, once for each of its options (the atom dictionary of an option tells which bonds of the terminal are
     # cut, and so which children the fragment lacks)
     pieces = {}
@@ -2208,18 +2299,7 @@ def subgraphs_to_domon_costello(nx_mono, subgs, chain_rank = None):
                 key = (node, mod_label, id(atom_mods))
                 piece = pieces.get(key)
                 if piece is None:
-                    cuts, cut_children = [], set()
-                    for atom, atom_mod in atom_mods.items():
-                        if atom_mod in {'bond', 'no_bond'}:
-                            children = [(c, pos) for c, pos in in_children.get(node, []) if c not in cut_children and c not in subg.nodes]
-                            cut_node = [c for c, pos in children if pos == str(atom)] or [c for c, pos in children if not pos.isdigit()]
-                            if cut_node:
-                                cut_children.add(cut_node[0])
-                                cuts.append((atom_mod, cut_node[0], node))
-                        if atom_mod in {'red_bond', 'red_no_bond'}:
-                            cuts.append((atom_mod, node))
-                    if node_dict.get(node) != mod_label:
-                        cuts.append((mod_label, node))
+                    cuts = node_cuts(node, mod_label, atom_mods, subg.nodes)
                     piece = pieces[key] = node_labels_to_domon_costello(cuts, chain_rank) if cuts else []
                 dc_cuts.extend(piece)
             ion_names.append(sorted(dc_cuts or ['M']))
@@ -2234,19 +2314,7 @@ def subgraphs_to_domon_costello(nx_mono, subgs, chain_rank = None):
             if 'atomic_mod_dict' in d:
                 atomic_mod_dict[n] = d['atomic_mod_dict']
         for node, atom_mods in atomic_mod_dict.items():
-            cut_children = set()
-            for atom, atom_mod in atom_mods.items():
-                if atom_mod in {'bond', 'no_bond'}:
-                    # only children outside the fragment were cut off; one at an ambiguous (3/4) or unknown (?) position sits wherever atom_mods_init put it
-                    children = [(c, pos) for c, pos in in_children.get(node, []) if c not in cut_children and c not in subg]
-                    cut_node = [c for c, pos in children if pos == str(atom)] or [c for c, pos in children if not pos.isdigit()]
-                    if cut_node:
-                        cut_children.add(cut_node[0])
-                        cuts.append((atom_mod, cut_node[0], node))
-                if atom_mod in {'red_bond', 'red_no_bond'}:
-                    cuts.append((atom_mod, node))
-        cross_rings = [(v, k) for k, v in mono_mod_dict.items() if (k, v) not in node_dict.items()]
-        cuts.extend(cross_rings)
+            cuts.extend(node_cuts(node, mono_mod_dict.get(node, node_dict.get(node)), atom_mods, subg))
         dc_cuts = node_labels_to_domon_costello(cuts, chain_rank, global_mods = global_mods)
         ion_names.append(sorted(dc_cuts))
     return ion_names
@@ -3654,7 +3722,7 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
             for prefix, (sub, n_site) in enumerate(zip(name[1:], n_sites), 1):
                 pieces = [x for x in sub if not x.startswith('M_') and x != 'M' and not x.startswith('loss of')]
                 if kind == 'Peptide':
-                    if any(re.match(r'\d\dX', x) for x in pieces) and not (n_site and len(pieces) == 1 and re.fullmatch(r'\d\dX_1_[A-Za-z]+', pieces[0])):
+                    if any(re.match(r'\d\dX', x) for x in pieces) and not (n_site and len(pieces) == 1 and re.fullmatch(r'\d\dX_1_[A-Za-z]+(_[A-Za-z-]+)?', pieces[0])):
                         return False
                 elif pieces and not all(re.fullmatch(r'[YZ]_0_[A-Za-z]+', x) for x in pieces) and not (n_site and all(re.fullmatch(r'Y_1_[A-Za-z]+', x) for x in pieces) and
                                                                                                         sum(x.split('-')[0] == str(prefix) for x in frag) == 1):
@@ -4727,15 +4795,19 @@ def get_fragment_mass(glycan, fragment, charge = -1, mass_tag = None, sample_pre
                 if mod:
                     cuts.append(f"M_{mod}")
                 continue
-            m = re.fullmatch(r'(\d),?(\d)?([ABCXYZabcxyz])_?(\d+)_?([A-Za-z]+)', part) if part[0].isdigit() else re.fullmatch(r'()()([ABCXYZabcxyz])_?(\d+)_?([A-Za-z]+)', part)
+            # (a cross-ring may end in the chains of the children it loses, '0,3A2a_b' or '03A_2_Alpha_Beta-Gamma')
+            m = re.fullmatch(r'(\d),?(\d)?([ABCXYZabcxyz])_?(\d+)_?([A-Za-z]+)(?:_([A-Za-z]+(?:-[A-Za-z]+)*))?', part) if part[0].isdigit() else re.fullmatch(r'()()([ABCXYZabcxyz])_?(\d+)_?([A-Za-z]+)()', part)
             if not m:
                 raise ValueError(f"Could not parse fragment name '{part}'")
-            ring_1, ring_2, cut_type, cut_num, chain = m.groups()
-            chain = chain.capitalize()
-            chain_idx = ord(chain.lower()) - 97 if len(chain) == 1 else -1
-            if chain not in ranks and not 0 <= chain_idx < len(ranks):
-                raise ValueError(f"Could not parse fragment name '{part}'")
-            cuts.append(f"{ring_1}{ring_2 or ''}{cut_type.upper()}_{cut_num}_{chain if chain in ranks else ranks[chain_idx]}")
+            ring_1, ring_2, cut_type, cut_num, *chains = m.groups()
+            named = []
+            for chain in [chains[0]] + (chains[1].split('-') if chains[1] else []):
+                chain = chain.capitalize()
+                chain_idx = ord(chain.lower()) - 97 if len(chain) == 1 else -1
+                if chain not in ranks and not 0 <= chain_idx < len(ranks):
+                    raise ValueError(f"Could not parse fragment name '{part}'")
+                named.append(chain if chain in ranks else ranks[chain_idx])
+            cuts.append(f"{ring_1}{ring_2 or ''}{cut_type.upper()}_{cut_num}_{named[0]}" + (f"_{'-'.join(named[1:])}" if named[1:] else ''))
         fragment = cuts or ['M']
     fragment = sorted(fragment)
     nx_mono = mono_graph_to_nx(glycan_to_graph_monos(glycan), directed = True)
@@ -4746,33 +4818,26 @@ def get_fragment_mass(glycan, fragment, charge = -1, mass_tag = None, sample_pre
         return (small_ions(labels.values(), charge, mass_tag) | chain_ions(root_label, charge, mass_tag, sample_prep)).get(fragment[0]) if len(fragment) == 1 else None
     chain_rank = list(rank_chains(nx_mono))
     try:
-        skelly_dict, post_mono, global_mod = domon_costello_to_node_labels(fragment, dict(chain_rank))
+        skelly_dict, post_mono, global_mod, lost = domon_costello_to_node_labels(fragment, dict(chain_rank))
     except (IndexError, KeyError):
         return None
     node_dict = node_attributes(nx_mono, 'string_labels')
-    bond_labels = edge_attributes(nx_mono, 'bond_label')
     keep = set(nx_mono.nodes())
     for node, cut_type in skelly_dict.items():
-        if cut_type[-1] == 'A':
-            keep &= ancestors(nx_mono, node) | {node}
-            # an A-type cross-ring silently takes any branch attached to a ring atom it does not retain
+        if cut_type[-1] in {'A', 'X'}:
+            if cut_type[-1] == 'A':
+                keep &= ancestors(nx_mono, node) | {node}
             retained_atoms = mono_attributes[map_to_basic(node_dict[node], obfuscate_ptm = False)]['atoms'].get(cut_type)
             # a cross-ring this residue has no table entry for (0,4A of Fuc) cannot exist on it
             if retained_atoms is None:
                 return None
-            for child, _ in nx_mono.in_edges(node):
-                if (pos := bond_labels[(child, node)][-1]).isdigit() and int(pos) not in retained_atoms:
+            # a cross-ring keeps the children on the ring atoms it retains, unless a cleavage of their own takes them, and silently loses the others; a
+            # child at an ambiguous (3/4) or unknown (?) position stays if it may sit on a retained atom, unless the name lists it as lost
+            for child, positions in child_positions(nx_mono, node).items():
+                if child in lost or not set(retained_atoms) & set(positions):
                     keep -= ancestors(nx_mono, child) | {child}
         elif cut_type[-1] in {'B', 'C'}:
             keep &= ancestors(nx_mono, post_mono) | {post_mono}
-        elif cut_type[-1] == 'X':
-            retained_atoms = mono_attributes[map_to_basic(node_dict[node], obfuscate_ptm = False)]['atoms'].get(cut_type)
-            if retained_atoms is None:
-                return None
-            # an X cross-ring keeps the children on the ring atoms it retains, unless a cleavage of their own takes them
-            for child, _ in nx_mono.in_edges(node):
-                if not ((pos := bond_labels[(child, node)][-1]).isdigit() and int(pos) in retained_atoms):
-                    keep -= ancestors(nx_mono, child) | {child}
         else:
             keep -= ancestors(nx_mono, node) | {node}
     if not keep:
@@ -5056,7 +5121,8 @@ def domon_costello_to_label(dc_name):
     | dc_name (list): a list of Domon-Costello cleavage names\n
     | Returns:
     | :-
-    | Returns a string that viscose draws with correct superscript/subscript formatting
+    | Returns a string that viscose draws with correct superscript/subscript formatting; a cross-ring that loses children at an ambiguous position
+    | names their chains after a minus, ^{0,3}A_{2\u03b1}(\u2212\u03b2)
     """
     greek = {'Alpha': '\u03b1', 'Beta': '\u03b2', 'Gamma': '\u03b3',
              'Delta': '\u03b4', 'Epsilon': '\u03b5', 'Zeta': '\u03b6',
@@ -5065,11 +5131,12 @@ def domon_costello_to_label(dc_name):
     label_parts = []
     for nom in dc_name:
         parts = nom.split('_')
-        if len(parts) == 3:
-            frag_type, number, chain = parts
+        if len(parts) == 3 or (len(parts) == 4 and parts[0][-1:] in ('A', 'X')):
+            frag_type, number, chain = parts[:3]
             chain_greek = greek.get(chain, chain)
+            lost = f"(\u2212{','.join(greek.get(c, c) for c in parts[3].split('-'))})" if len(parts) == 4 else ''
             if len(frag_type) > 1:
-                label_parts.append(f"^{{{frag_type[0]},{frag_type[1]}}}{frag_type[2]}_{{{number}{chain_greek}}}")
+                label_parts.append(f"^{{{frag_type[0]},{frag_type[1]}}}{frag_type[2]}_{{{number}{chain_greek}}}{lost}")
             else:
                 label_parts.append(f"{frag_type}_{{{number}{chain_greek}}}")
         elif len(parts) == 2 and parts[0] in N_TERM_IONS | C_TERM_IONS:
@@ -5212,7 +5279,7 @@ def fragment_to_fragIUPAC(glycan_string, dc_name):
     cuts = []
     for cut in flat:
         parts = str(cut).split('_')
-        if len(parts) != 3 or parts[2] not in ranks:
+        if len(parts) not in (3, 4) or parts[2] not in ranks:
             continue
         # A cleavage at or beyond the end of a chain is the bond to the peptide, which the glycan alone lacks
         limit = chain_lengths.get(parts[2], 0)

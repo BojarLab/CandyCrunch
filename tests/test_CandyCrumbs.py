@@ -642,6 +642,23 @@ def test_candycrumbs_alditol_cross_ring_alone():
         assert not out or not any(a_ring in x for x in out['Domon-Costello nomenclatures'])
 
 
+@pytest.mark.parametrize('glycan', ['Gal(b1-?)GlcNAc', 'Fuc(a1-3/4)[Gal(b1-3/4)]GlcNAc(b1-3)Gal(b1-4)Glc', 'Gal(?1-?)[Fuc(a1-?)]GlcNAc(b1-6)GalNAc'])
+def test_candycrumbs_ambiguous_linkage_names(glycan):
+    # A child at an ambiguous (3/4) or unknown (?) position is made at every position, and a cross-ring that loses such a child though it could keep it
+    # names the child's chain, so each name stands for one mass, the one get_fragment_mass gives (Lewis a/x: 0,3A of the GlcNAc keeps the Gal or the Fuc)
+    nx_mono, _ = input_to_graph(glycopeptide_string_to_input(glycan))
+    global_mods, special_residues = get_initial_global_mods(nx_mono, -1, disable_global_mods = True)
+    frags = generate_atomic_frags(nx_mono, global_mods, special_residues, X_cross_rings, max_cleavages = 1)
+    graphs = [g for gs in frags.values() for g in gs]
+    masses = {}
+    for mass, name in zip([m for m, gs in frags.items() for _ in gs], subgraphs_to_domon_costello(nx_mono, graphs)):
+        masses.setdefault(tuple(name), set()).add(round(mass, 4))
+    assert all(len(m) == 1 for m in masses.values())
+    assert all(abs(get_fragment_mass(glycan, list(name)) - m.pop()) < 1e-4 for name, m in masses.items() if name[0][:1].isdigit())
+    if glycan.startswith('Fuc'):
+        assert {('03A_2_Alpha_Beta',), ('03A_2_Alpha_Alpha',)} <= set(masses) and ('03A_2_Alpha',) not in masses
+
+
 @pytest.mark.parametrize('modification', ['reduced', 'unreduced', '2AA', '2AB', 'procainamide', 'PA'])
 def test_candycrumbs_label_chain_ions(modification):
     # A reductively aminated reducing end gives X cross-rings of its open chain in negative mode (2AB N-glycans, GPST000651: 173.07 = 2AB + C3H2O - H+,
