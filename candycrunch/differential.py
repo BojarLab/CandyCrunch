@@ -153,12 +153,13 @@ def compare_groups(features, groups, pairs = None, motifs = False, transform = N
             'log': log.getvalue()}
 
 
-def save_volcano(result, path):
+def save_volcano(result, path, interactive = False):
     """saves glycowork's volcano plot of a two-group comparison, with SNFG drawings of the significant glycans or motifs\n
    | Arguments:
    | :-
    | result (dict): output of compare_groups for two groups
-   | path (string): .svg, .pdf or .png file to write
+   | path (string): file to write, in any format viscose writes (.png, .pdf, .svg, .tif, .eps, .pptx)
+   | interactive (bool): an SVG answers the mouse, with each point's glycan and values; default:False
    """
     from glycowork.motif.analysis import get_volcano
-    get_volcano(result['table'], y_thresh = result['alpha'], filepath = path, title = f'{result["groups"][1]} vs {result["groups"][0]}')
+    get_volcano(result['table'], y_thresh = result['alpha'], filepath = path, title = f'{result["groups"][1]} vs {result["groups"][0]}', interactive = interactive)

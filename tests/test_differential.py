@@ -139,7 +139,7 @@ def test_compare_three_groups_and_errors():
                        covariates = {'a0': 'x', 'a1': 'y', 'b0': 'x', 'b1': 'y'})
 
 
-def test_gui_compare_groups():
+def test_gui_compare_groups(tmp_path, monkeypatch):
     QtWidgets = pytest.importorskip('PySide6.QtWidgets')
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     from candycrunch import gui
@@ -167,6 +167,33 @@ def test_gui_compare_groups():
     assert result is not None and tab.model.rowCount() == len(result['table']) and 'differ significantly' in tab.summary.text()
     # the most significant glycans are drawn as SNFG glyphs beside their points
     assert [a for a in tab.volcano.figure.axes[0].artists if a['kind'] == 'text' and a.get('glyph')]
+    # Export saves the volcano plot as drawn in any format viscose writes, or edits it in viscose's figure editor first; a right click on it does the same
+    import viscose as vc
+    from viscose.qt import FigureEditor
+    from candycrunch.differential import save_volcano
+    assert [a.text() for a in tab.export.menu().actions() if a.text()] == ['Save comparison…', 'Save volcano plot…', 'Edit volcano plot…', 'Save volcano plot (glycowork)…']
+    tab.save_plot(str(tmp_path / 'volcano.eps'))
+    assert (tmp_path / 'volcano.eps').read_bytes().startswith(b'%!PS')
+    monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args: (str(tmp_path / 'hover'), 'SVG with hover text (*.svg)'))
+    tab.save_plot()
+    assert 'data-h' in (tmp_path / 'hover.svg').read_text(encoding = 'utf-8')
+
+    def edit(figure, parent, done):
+        editor = FigureEditor(figure)
+        editor.change('title', 'Edited volcano')
+        return editor.figure
+
+    monkeypatch.setattr(gui, 'edit_figure', edit)
+    monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args: (str(tmp_path / 'edited.pdf'), 'PDF (*.pdf)'))
+    tab.save_plot(edit = True)
+    assert vc.open(str(tmp_path / 'edited.pdf'))._title == 'Edited volcano'
+    monkeypatch.setattr(gui, 'edit_figure', lambda figure, parent, done: None)
+    monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args: (str(tmp_path / 'closed.pdf'), 'PDF (*.pdf)'))
+    tab.save_plot(edit = True)
+    assert not (tmp_path / 'closed.pdf').exists()
+    assert tab.volcano.save(str(tmp_path / 'right.tif')) and (tmp_path / 'right.tif').read_bytes()[:4] in (b'II*\x00', b'MM\x00*')
+    save_volcano(result, str(tmp_path / 'glycowork.svg'), interactive = True)
+    assert 'data-h' in (tmp_path / 'glycowork.svg').read_text(encoding = 'utf-8')
     tab.tabs.setCurrentWidget(tab.by_group)
     tab.select_row(0)
     assert not tab.tabs.isTabVisible(2) and tab.row == 0

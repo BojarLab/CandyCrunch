@@ -415,6 +415,10 @@ def test_gui_quantification(app):
     assert view.map_chromatogram is None and len(view.map.canvas.rings) == 1
     view.dataset.setCurrentIndex(view.dataset.findData(gui.FEATURES))
     assert "at its own retention times; the map's features on the clock of a" in ' '.join(getattr(ax, 'title_text', None) or '' for ax in view.map.figure.axes)
+    # The chromatogram over the map shares its time axis, the two plots lined up whatever the map's color bar takes
+    view.map.figure.layout()
+    top, ax = view.map.figure.axes
+    assert top.get_xlim() == ax.get_xlim() and (top.rect[0], top.rect[2]) == (ax.rect[0], ax.rect[2]) and top.rect[3] < ax.rect[3]
 
 
 def test_gui_experiments(app):
@@ -769,6 +773,23 @@ def test_gui_save_image(app, tmp_path, monkeypatch):
     monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args: (str(tmp_path / 'spectrum'), 'PNG image, 300 dpi (*.png)'))
     panel.save_image()
     assert gui.QImage(str(tmp_path / 'spectrum.png')).width() > 3000
+    # Edited in viscose's figure editor first: the file holds what the editor gives back, and nothing is written when it is closed
+    import viscose as vc
+    from viscose.qt import FigureEditor
+
+    def edit(figure, parent, done):
+        editor = FigureEditor(figure)
+        editor.change('title', 'Edited spectrum')
+        return editor.figure
+
+    monkeypatch.setattr(gui, 'edit_figure', edit)
+    monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args: (str(tmp_path / 'edited.pdf'), 'PDF (*.pdf)'))
+    panel.save_image(edit = True)
+    assert vc.open(str(tmp_path / 'edited.pdf'))._title == 'Edited spectrum'
+    monkeypatch.setattr(gui, 'edit_figure', lambda figure, parent, done: None)
+    monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args: (str(tmp_path / 'closed.pdf'), 'PDF (*.pdf)'))
+    panel.save_image(edit = True)
+    assert not (tmp_path / 'closed.pdf').exists()
     # Its labels give the observed m/z of annotated peaks, and an unannotated peak gets its m/z in gray
     _, ax = plot_annotated_spectrum(g, mzs, ints, charge = -1, mass_tag = 2.0156, mz_labels = True)
     texts = [label['text'] for label in ax.peak_labels]

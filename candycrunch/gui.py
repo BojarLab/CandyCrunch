@@ -49,7 +49,7 @@ except ImportError as error:
     raise ImportError(message) from error
 from candycrunch import __version__, references
 from candycrunch.utils import PALETTE, acidic_count, format_composition, one_file_per_run, read_glycan_database, read_transition_list, rt_drift, run_labels, vc
-from viscose.qt import DPI, Canvas, ChartEvent, ChartView, Target, Toolbar
+from viscose.qt import DPI, Canvas, ChartEvent, ChartView, Target, Toolbar, edit as edit_figure, save_dialog
 
 # Python 3.14.0 to 3.14.4 collect cycles incrementally, and a collection that starts in one of the window's threads while it works (GlycanImages, Annotator)
 # can crash the process inside the collector (an access violation); 3.14.5 brought back the generational collector. There, a thread of its own collects at
@@ -1861,19 +1861,12 @@ class SpectrumPanel(QWidget):
         # Once laid out; the press that asked for this spectrum took the tooltip away, and a new canvas has no cursor yet
         QTimer.singleShot(0, self.hover_again)
 
-    def save_image(self, clipboard = False):
-        """Draws the spectrum shown again at print size, with the m/z of every labeled peak, as PNG (300 dpi), SVG, or PDF; clipboard: as a 300 dpi image
-        on the clipboard instead"""
+    def save_image(self, clipboard = False, edit = False):
+        """Draws the spectrum shown again at print size, with the m/z of every labeled peak, in any format viscose writes (PNG at 300 dpi, PDF, SVG with or
+        without hover text, TIFF, EPS, PowerPoint); clipboard: as a 300 dpi image
+        on the clipboard instead; edit: changed in viscose's figure editor first, then saved as it gives it back"""
         if self.drawn is None:
             return
-        path = None
-        if not clipboard:
-            path, chosen = QFileDialog.getSaveFileName(self, 'Save annotated spectrum', os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'annotated_spectrum.png'),
-                                                       'PNG image, 300 dpi (*.png);;SVG vector graphic (*.svg);;PDF (*.pdf)')
-            if not path:
-                return
-            if not os.path.splitext(path)[1]:
-                path += re.search(r'\*(\.\w+)', chosen).group(1)
         request, hit_dict, diagnostic, mirror = self.drawn
         # a mirror takes the room of a second spectrum below the axis
         figure = vc.Figure(12.0, (6.0 if request['cartoons'] else 4.6) + (2.6 if mirror is not None else 0.0), self.palette)
@@ -1889,21 +1882,36 @@ class SpectrumPanel(QWidget):
             if clipboard:
                 QApplication.clipboard().setImage(QImage.fromData(figure.to_png(300)))
                 QToolTip.showText(QCursor.pos(), 'Spectrum copied as an image', self.canvas)
-            else:
-                figure.save(path)
+                return
         except Exception as error:
-            QMessageBox.critical(self, 'Save image', f'Could not write {path}:\n{error}' if path else f'Could not copy the spectrum:\n{error}')
+            QMessageBox.critical(self, 'Save image', f'Could not copy the spectrum:\n{error}' if clipboard else f'Could not draw the spectrum:\n{error}')
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        figure = edit_figure(figure, self, 'Save…') if edit else figure
+        if figure is None:
+            return
+        path, how = save_dialog(self, 'Save annotated spectrum', os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'annotated_spectrum.png'))
+        if not path:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            figure.save(path, **how)
+        except Exception as error:
+            QMessageBox.critical(self, 'Save image', f'Could not write {path}:\n{error}')
         finally:
             QApplication.restoreOverrideCursor()
 
     def canvas_menu(self, position):
-        """Right-click on the spectrum: copy it as an image (at print size), save it, or show all of it again after zooming"""
+        """Right-click on the spectrum: copy it as an image (at print size), save it, edit it in viscose's figure editor and save that, or show all of it again
+        after zooming"""
         # In pan mode the right button zooms
         if self.toolbar.mode or self.drawn is None:
             return
         menu = QMenu(self)
         menu.addAction('Copy image', lambda: self.save_image(clipboard = True))
         menu.addAction('Save image…', lambda: self.save_image())
+        menu.addAction('Edit image…', lambda: self.save_image(edit = True))
         menu.addAction('Export fragment table…', self.export_fragments)
         menu.addAction('Show the whole spectrum', self.toolbar.home)
         if self.toggles:
@@ -2071,6 +2079,8 @@ class QuantPanel(QWidget):
         self.message = _label('', 'hint')
         self.message.setAlignment(Qt.AlignCenter)
         self.chart = ChartView(palette = PALETTE)
+        # a right click saves or edits the chart, in any format viscose writes
+        self.chart.file = lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'integration.png')
         self.stack = QStackedWidget()
         self.stack.addWidget(self.message)
         self.stack.addWidget(self.chart)
@@ -2936,6 +2946,8 @@ class ResultsView(QWidget):
         self.ms3_tab.addWidget(self.ms3_panel.fragments)
         self.ms3_tab.setSizes([320, 120])
         self.map, self.across, self.quant = ChartView(palette = PALETTE), ChartView(palette = PALETTE), QuantPanel()
+        # a right click saves or edits either chart, in any format viscose writes
+        self.map.file, self.across.file = lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'glycan_map.png'), lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'across_runs.png')
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self.spectrum, 'MS2 spectrum')
@@ -3592,7 +3604,10 @@ class ResultsView(QWidget):
 
         runs = [(run, table) for run, (table, _) in self.payload['tables'].items()] if features else [(None, df)]
         traces = [(run, *c) for run, c in ((run, chromatogram(table)) for run, table in runs) if c is not None]
-        ax = figure.add_axes([0.08, 0.14, 0.78, 0.5 if traces else 0.8])
+        # Laid out as a file is: each label takes exactly its room, and the chromatogram over the map shares its time axis, the two plots lined up
+        # whatever the map's color bar takes (fixed fractions ran long names and a narrow window's labels off the page)
+        top = figure.add_subplot(2, 1, 1, height_ratios = [1, 2]) if traces else None
+        ax = figure.add_subplot(2, 1, 2, sharex = top) if traces else figure.add_subplot()
         if features:
             color, color_label = df['n_files_ms2'].astype(float).values, 'Runs with MS2'
             size = df[[run for run in self.payload['tables'] if run in df.columns]].fillna(0).mean(axis = 1).values
@@ -3616,11 +3631,14 @@ class ResultsView(QWidget):
             # names the run whose clock the features' RTs are on (the batch aligned the others to it), a long name elided in the middle
             reference = self.payload['features'].attrs.get('rt_reference') if features else None
             reference = f'{reference[:29]}…{reference[-30:]}' if reference and len(reference) > 60 else reference
-            top = figure.add_axes([0.08, 0.7, 0.78, 0.22])
             named = len(traces) <= 4
+            # A run by what tells it from the others ('10 Replicate2' for 10_NGlycan_StandardTransfection_Lysis treated_Replicate2 and its replicates)
+            parts = [re.split(r'[_\s]+', str(run)) for run, _, _ in traces]
+            shared = set.intersection(*map(set, parts)) if len(parts) > 1 else set()
+            short = {run: ' '.join(p for p in words if p not in shared) or run for (run, _, _), words in zip(traces, parts)}
             for (run, grid, total), shade in zip(traces, ['a1', 'b1', 'a3', 'b3'] if named else ['a2'] * len(traces)):
                 if features:
-                    top.plot(grid, total / (total.max() or 1) * 100, color = shade, lw = 0.8, alpha = 1.0 if named else 0.5, label = run if named else None)
+                    top.plot(grid, total / (total.max() or 1) * 100, color = shade, lw = 0.8, alpha = 1.0 if named else 0.5, label = short[run] if named else None)
                 else:
                     top.fill_between(grid, total, 0.0, color = 'a1', alpha = 0.35)
                     top.plot(grid, total, color = 'ink', lw = 0.8)
@@ -3628,14 +3646,12 @@ class ResultsView(QWidget):
             lo, hi = np.nanmin(rts), np.nanmax(rts)
             pad = 0.02 * (hi - lo) or 0.5
             ax.set_xlim(lo - pad, hi + pad)
-            top.set_xlim(lo - pad, hi + pad)
             top.set_ylim(0.0, 108.0 if features else max(total.max() for _, _, total in traces) * 1.08 or 1.0)
-            top.tick_params('x', labels = False)
             top.set_ylabel('% of run maximum' if features else 'Intensity')
             top.set_title(('Glycan chromatogram of each run, at its own retention times' + (f"; the map's features on the clock of {reference}" if reference else '')) if features else
                           'Glycan chromatogram: the integrated peaks of all glycans, summed', size = 8)
             if features and named:
-                top.legend('upper right')
+                top.legend('right')
             if not features:
                 self.map_chromatogram = (top, traces[0][1], traces[0][2])
         self.map.canvas.draw_idle()
@@ -3658,7 +3674,7 @@ class ResultsView(QWidget):
         if self.dataset.currentData() != FEATURES or not self.across.isVisible():
             return
         figure = self.across.new_figure()
-        ax = figure.add_axes([0.25, 0.15, 0.7, 0.8])
+        ax = figure.add_subplot()
         runs = [run for run in self.payload['tables'] if run in df.columns]
         values = [0 if pd.isna(df[run].iat[row]) else df[run].iat[row] for run in runs]
         evidence = [df[f'evidence_{run}'].iat[row] if f'evidence_{run}' in df.columns else None for run in runs]
@@ -4356,6 +4372,9 @@ class CompareTab(QWidget):
         self.table.horizontalHeader().setResizeContentsPrecision(200)
         self.table.setItemDelegateForColumn(0, StructureDelegate(images, self.table))
         self.volcano, self.by_group, self.posthoc = ChartView(palette = PALETTE), ChartView(palette = PALETTE), QTableWidget(0, 6)
+        # a right click saves or edits either chart, in any format viscose writes, the volcano plot as Export draws it
+        self.volcano.export, self.volcano.file = self.volcano_figure, lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'volcano.png')
+        self.by_group.file = lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'by_group.png')
         self.posthoc.setHorizontalHeaderLabels(['Group', 'vs group', 'Difference', 'p (adjusted)', '95% interval', 'Significant'])
         self.posthoc.verticalHeader().setVisible(False)
         self.posthoc.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -4699,6 +4718,7 @@ class CompareTab(QWidget):
         menu.addAction('Save comparison…', self.export_results)
         menu.addSeparator()
         menu.addAction('Save volcano plot…', self.save_plot)
+        menu.addAction('Edit volcano plot…', lambda: self.save_plot(edit = True))
         self.glycowork_volcano = menu.addAction('Save volcano plot (glycowork)…', self.save_volcano)
         self.glycowork_volcano.setVisible(two or self.pair.count() > 1)
         self.glycowork_volcano.setEnabled(len(self.shown()['groups']) == 2)
@@ -4755,7 +4775,7 @@ class CompareTab(QWidget):
                 return
 
     def draw_volcano(self, figure, small = True):
-        ax = figure.add_axes([0.09, 0.14, 0.86, 0.8] if small else [0.12, 0.12, 0.83, 0.82])
+        ax = figure.add_subplot()
         x, y, colors, two, absent, table_rows = self.volcano_axes()
         colors = np.where(colors == '#cccccc', _gray(ax, '#cccccc'), colors)
         # those tested on detection as triangles pointing to the group they were found in
@@ -4766,8 +4786,8 @@ class CompareTab(QWidget):
                            edge = ('paper', 0.5), legend = None)
                 rows_at[Target(ax, x[rows], y[rows], radius = 4.0)] = table_rows[rows]
         if absent.any():
-            ax.text(0.99, 0.98, f'{"Triangles at the edges" if two else "Diamonds"}: missing from every run of a group, tested on detection', axes_fraction = True,
-                    ha = 'right', va = 'top', size = 7, color = 'muted')
+            ax.text(0.0, 1.03, f'{"Triangles at the edges" if two else "Diamonds"}: missing from every run of a group, tested on detection', axes_fraction = True,
+                    va = 'bottom', size = 7, color = 'muted')
         ax.axhline(-np.log10(self.shown()['alpha']), color = 'muted', dash = (3.0, 1.3))
         if two:
             ax.axvline(0, color = _gray(ax, '#dddddd'), dash = None)
@@ -4804,7 +4824,7 @@ class CompareTab(QWidget):
         label = self.result['table']['Glycan'].iat[self.row]
         if self.by_group.isVisible():
             figure = self.by_group.new_figure()
-            ax = figure.add_axes([0.1, 0.14, 0.86, 0.78])
+            ax = figure.add_subplot()
             values = self.result['values'].loc[label] if label in self.result['values'].index else None
             # Every run over its group's box, spread so that close values lie apart, and named by its run
             ax.boxplot({g: [0.0 if values is None or pd.isna(values.get(run)) else float(values.get(run)) for run in self.result['members'][g]]
@@ -4872,27 +4892,34 @@ class CompareTab(QWidget):
         finally:
             QApplication.restoreOverrideCursor()
 
-    def save_plot(self):
-        path, _ = QFileDialog.getSaveFileName(self, 'Save volcano plot', os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'volcano.png'),
-                                              'PNG image (*.png);;SVG image (*.svg);;PDF (*.pdf)')
-        if path:
-            figure = vc.Figure(self.volcano.figure.width / 72, self.volcano.figure.height / 72, PALETTE)
-            self.draw_volcano(figure, small = False)
+    def volcano_figure(self):
+        """The volcano plot drawn as a file draws it, at the size the Compare tab shows it"""
+        figure = vc.Figure(self.volcano.figure.width / 72, self.volcano.figure.height / 72, PALETTE)
+        self.draw_volcano(figure, small = False)
+        return figure
+
+    def save_plot(self, path = None, edit = False):
+        """The volcano plot in any format viscose writes (PNG, PDF, SVG with or without hover text, TIFF, EPS, PowerPoint), drawn as the Compare tab shows
+        it; edit: changed in viscose's figure editor first, then saved as it gives it back"""
+        figure, how = self.volcano_figure(), {}
+        figure = edit_figure(figure, self, 'Save…') if edit else figure
+        if figure is not None and path is None:
+            path, how = save_dialog(self, 'Save volcano plot', self.volcano.file())
+        if figure is not None and path:
             try:
-                figure.save(path)
+                figure.save(path, **how)
             except Exception as error:
                 QMessageBox.critical(self, 'Export', f'Could not write {path}:\n{error}')
 
     def save_volcano(self):
-        path, _ = QFileDialog.getSaveFileName(self, 'Save volcano plot (glycowork)', os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'volcano.svg'),
-                                              'SVG image (*.svg);;PDF (*.pdf);;PNG image (*.png)')
+        path, how = save_dialog(self, 'Save volcano plot (glycowork)', os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'volcano.svg'))
         if not path:
             return
         from candycrunch.differential import save_volcano
         if self.pool is None or getattr(self.pool, '_broken', False):
             self.pool = ProcessPoolExecutor(1, mp_context = mp.get_context('spawn'))
         self.status.emit('Drawing the volcano plot…')
-        self.pool.submit(save_volcano, self.shown(), path).add_done_callback(
+        self.pool.submit(save_volcano, self.shown(), path, how.get('interactive', False)).add_done_callback(
             lambda future: self.status.emit(f'Could not save the volcano plot: {future.exception()}' if future.exception() else f'Saved {os.path.basename(path)}'))
 
 
@@ -5251,8 +5278,7 @@ class MainWindow(QMainWindow):
         """Draws again in the theme what was drawn in the other: charts and spectra in their palette's dark or light version, glycan drawings (stickers on
         the dark page), and the HTML of tables, details, and fragment tables"""
         for view in self.findChildren(ChartView):
-            view.palette = _themed(view.palette)
-            view.new_figure()
+            view.set_palette(_themed(view.palette))
         for panel in self.findChildren(SpectrumPanel):
             panel.resubmit()
         if self.results.payload is not None:

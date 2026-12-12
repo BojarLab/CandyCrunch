@@ -40,7 +40,7 @@ dependencies = [
     "pandas>=2.2.2",
     "zstandard; python_version < '3.14'",
     "openpyxl",
-    "viscose>=0.4.1",
+    "viscose>=0.4.3",
     "glycorender",
 ]
 
