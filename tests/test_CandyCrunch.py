@@ -2876,6 +2876,30 @@ def test_rescore_psms():
     assert np.array_equal(rescore_psms(noise, decoy, held = held)[~held], with_held[~held])
     # held true targets score like the true targets that trained
     assert abs(np.median(with_held[held[:1500].nonzero()[0]]) - np.median(with_held[:1500][~held[:1500]])) < 0.5
+    # a share held by the 100 weakest true targets, by none of the targets at 1% by the score, and by one decoy far out on it: free of bounds a small weight lifts that decoy
+    # past most true targets into the 1%; with signs the share is bounded at what the confident targets hold, and the decoy stays with the decoys
+    combined = X[:, 0] + X[:, 1]
+    share = np.zeros(len(X))
+    share[np.argsort(combined[:1500])[:100]] = rng.uniform(0.5, 1.0, 100)
+    share[3000] = 30.0
+    unbounded = rescore_psms(np.c_[combined, share], decoy, signs = [0, 0])
+    bounded = rescore_psms(np.c_[combined, share], decoy, signs = [1, 1])
+    assert _qvalues_of(unbounded, decoy)[3000] <= 0.01 and (unbounded[3000] > unbounded[:1500]).mean() > 0.5
+    assert _qvalues_of(bounded, decoy)[3000] > 0.1 and targets(bounded) >= targets(unbounded)
+    # folds dealt by keys (one per spectrum, e.g., run and scan): one hit added in front re-deals every fold by row position and swaps targets at 1%; by keys, every other hit
+    # keeps its fold, its score moves only by what one hit more changes in its folds' models, the targets at 1% stay, and the row order does not matter
+    keys = [('run', scan) for scan in range(len(X))]
+    found = lambda v: set(np.flatnonzero((_qvalues_of(v, decoy) <= 0.01) & ~decoy))
+    added, with_added = np.r_[[[0.5, 0.3, -0.2]], X], np.r_[False, decoy]
+    moved = rescore_psms(added, with_added)[1:]
+    assert np.abs(moved - learned).max() > 0.1 and found(moved) != found(learned)
+    by_key = rescore_psms(X, decoy, keys = keys)
+    kept = rescore_psms(added, with_added, keys = [('run', len(X))] + keys)[1:]
+    assert np.abs(kept - by_key).max() < 1e-4 and found(kept) == found(by_key)
+    order = rng.permutation(len(X))
+    shuffled = np.empty(len(X))
+    shuffled[order] = rescore_psms(X[order], decoy[order], keys = [keys[i] for i in order])
+    assert np.allclose(shuffled, by_key, rtol = 0, atol = 1e-9)
 
 
 

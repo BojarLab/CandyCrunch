@@ -104,8 +104,9 @@ W_SIDE_CHAIN_LOSSES |= {token: W_SIDE_CHAIN_LOSSES['K'] + mass for token, mass i
 # deamidated Asn and Gln are Asp and Glu
 W_SIDE_CHAIN_LOSSES['n'] = W_SIDE_CHAIN_LOSSES['D']
 W_SIDE_CHAIN_LOSSES['q'] = W_SIDE_CHAIN_LOSSES['E']
-# the radical lost by oxidized Trp, AEBS-Tyr and carbamyl-Lys keeps its modification, as for Met sulfoxide
+# the radical lost by oxidized Trp, N-formylkynurenine, AEBS-Tyr and carbamyl-Lys keeps its modification, as for Met sulfoxide
 W_SIDE_CHAIN_LOSSES['w'] = W_SIDE_CHAIN_LOSSES['W'] + 15.994915
+W_SIDE_CHAIN_LOSSES['f'] = W_SIDE_CHAIN_LOSSES['W'] + 31.989829
 W_SIDE_CHAIN_LOSSES['y'] = W_SIDE_CHAIN_LOSSES['Y'] + 183.035399
 W_SIDE_CHAIN_LOSSES['r'] = W_SIDE_CHAIN_LOSSES['K'] + 43.005814
 cut_type_dict = {'bond': 'Y', 'no_bond': 'Z', 'red_bond': 'C', 'red_no_bond': 'B',
@@ -127,11 +128,12 @@ AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items
 TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j': ('K', 'Guanidinyl'), 'm': ('M', 'Oxidation'), 'n': ('N', 'Deamidated'),
                        'q': ('Q', 'Deamidated'), 'x': ('M', 'Carbamidomethyl'), 'b': ('K', 'Dimethyl'), 'o': ('K', 'Dimethyl:2H(4)'), 'u': ('K', 'Dimethyl:2H(4)13C(2)'),
                        'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)'), 'p': ('Q', 'Gln->pyro-Glu'),
-                       'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl'), 'g': ('K', 'TMTpro')}
-# The isotope-coded dimethyl labels, the diethyl labels, pyro-carbamidomethyl Cys, and AEBS by their masses, for a glycowork that does not name them in PEPTIDE_MODIFICATIONS
-# yet (1.12.1)
+                       'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'f': ('W', 'Dioxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl'),
+                       'g': ('K', 'TMTpro')}
+# The isotope-coded dimethyl labels, the diethyl labels, pyro-carbamidomethyl Cys, and AEBS by their masses, and Dioxidation (N-formylkynurenine on Trp) by its formula, for
+# a glycowork that does not name them in PEPTIDE_MODIFICATIONS yet (1.12.1)
 LABEL_MASSES = {'Dimethyl:2H(4)': '+32.056407', 'Dimethyl:2H(4)13C(2)': '+34.063117', 'Dimethyl:2H(6)13C(2)': '+36.07567', 'Diethyl': '+56.0626',
-                'Diethyl:13C(4)': '+60.076021', 'Pyro-carbamidomethyl': '+39.994915', 'AEBS': '+183.035399'}
+                'Diethyl:13C(4)': '+60.076021', 'Pyro-carbamidomethyl': '+39.994915', 'AEBS': '+183.035399', 'Dioxidation': '+O2'}
 
 
 def peptide_modification_mass(modification):
@@ -162,6 +164,7 @@ MODIFICATION_TOKENS = {
     'Pyro-carbamidomethyl': {'C': 'a'},
     'AEBS': {'Y': 'y'},
     'Carbamyl': {'K': 'r'},
+    'Dioxidation': {'W': 'f'},
 }
 # Relative abundance of the backbone ion types within a fragmentation method; the method already gates
 # which types can occur, so these only rank the allowed types against each other
@@ -2684,7 +2687,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
 
 
 def peptide_to_glycowork(peptide):
-    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, g, h, j, k, m, n, o, p, q, r, u, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
+    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, f, g, h, j, k, m, n, o, p, q, r, u, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
     and formulas; a label the installed glycowork does not name (LABEL_MASSES) is written as its signed mass, which glycowork reads too\n
     | Arguments:
     | :-
@@ -5675,10 +5678,19 @@ def _linear_svm(X, positive, c_pos, c_ratio, signs = None):
     return v[:-1], v[-1]
 
 
-def _semi_supervised_svm(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs = None):
+def _deal(hashes, n, seed):
+    """hits dealt into n folds by their key hashes (splitmix64 of each hash offset by the seed): a hit's fold depends on its key and the seed alone"""
+    z = hashes + np.uint64(seed * 0x9E3779B97F4A7C15 % 2**64)
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    return ((z ^ (z >> np.uint64(31))) % np.uint64(n)).astype(int)
+
+
+def _semi_supervised_svm(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs = None, hashes = None):
     """Percolator's model on standardized features Z: from the single feature that finds the most targets at fdr, SVMs of the targets at fdr against all decoys, each
-    iteration's class weights chosen by an inner 3-fold cross-validation counting the targets found at fdr; signs as in _linear_svm, the starting feature taken with its sign"""
-    inner = np.random.default_rng(seed).integers(0, 3, len(Z))
+    iteration's class weights chosen by an inner 3-fold cross-validation counting the targets found at fdr; signs as in _linear_svm, the starting feature taken with its sign;
+    with hashes (of the hits' keys, rescore_psms), the inner folds are dealt by them, with the complement of the seed, which no outer dealing takes"""
+    inner = np.random.default_rng(seed).integers(0, 3, len(Z)) if hashes is None else _deal(hashes, 3, ~seed)
     allowed = [0] * Z.shape[1] if signs is None else list(signs)
     _, j, sign = max((_targets_at(sign * Z[:, j], decoy, fdr), j, sign) for j in range(Z.shape[1]) for sign in (1, -1) if allowed[j] in (0, sign))
     scores, w, b = sign * Z[:, j], np.eye(Z.shape[1])[j] * sign, 0.0
@@ -5708,15 +5720,15 @@ def _semi_supervised_svm(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs
     return w, b
 
 
-def _fold_model(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs):
+def _fold_model(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs, hashes = None):
     """_semi_supervised_svm of one fold, in this process or a pool's, BLAS on one thread: the products of rescoring are small, so its threads cost more than they save
     (the results are the same)"""
     with threadpool_limits(1):
-        return _semi_supervised_svm(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs)
+        return _semi_supervised_svm(Z, decoy, fdr, iterations, c_pos, c_ratios, seed, signs, hashes)
 
 
 def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iterations = 10, c_pos = (0.1, 1.0, 10.0), c_ratios = (1.0, 3.0, 10.0), min_decoys = 100, seed = 1,
-                 details = None, signs = None, pool_map = None, held = None):
+                 details = None, signs = None, pool_map = None, held = None, keys = None):
     """Percolator-style semi-supervised rescoring of top hits (one per spectrum; Kall et al., Nat Methods 2007): a linear SVM learns from the targets at fdr and all decoys
     which combination of features separates them, cross-validated so that no hit is scored by a model that saw it\n
     | Arguments:
@@ -5733,11 +5745,16 @@ def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iteration
     | seed (int): seed of the fold assignment; default:1
     | details (list): if a list, receives one dict per fold: 'weights' (on standardized features), 'intercept', 'kept' (False where the fallback column was kept)
     | signs (list): per feature, 1 if it may only raise a score (evidence), -1 if it may only lower it (e.g., a mass error), 0 if free; without it every weight is free. A free
-    |             feature that overlaps others (a count the score already holds) can take an inverted weight and reward a hit for missing evidence; default:None
+    |             feature that overlaps others (a count the score already holds) can take an inverted weight and reward a hit for missing evidence. With signs, each fold
+    |             bounds every signed feature but the fallback column on its evidence side (the top with 1, the bottom with -1) at the most its confident targets (its
+    |             training targets at fdr by the fallback column) reach; default:None
     | pool_map (callable): a map such as a process pool's map or imap, which trains the folds' models side by side, with the same results; default:None (one after the
     |             other in this process)
     | held (array): whether each hit is held out of training (a new kind of candidate): no model learns from it or from its features' scale, each held hit gets the mean of the
-    |             folds' calibrated scores, and every other hit's score is the one it gets without the held hits; default:None (every hit trains)\n
+    |             folds' calibrated scores, and every other hit's score is the one it gets without the held hits; default:None (every hit trains)
+    | keys (list): per hit, what identifies its spectrum (e.g., a (run, scan) tuple): with keys, each hit's fold, outer and inner, is dealt by a hash of its key and the seed,
+    |             so that a hit added or taken elsewhere moves no other hit to another fold; default:None (folds dealt at random by row position, which a hit added or taken
+    |             re-deals for every hit after it)\n
     | Returns:
     | :-
     | Returns an array of scores on one scale across folds (each fold's fdr cut at 0, its decoys' median at -1), or None with fewer than min_decoys decoys among the hits that train
@@ -5751,24 +5768,44 @@ def rescore_psms(features, decoy, fdr = 0.01, fallback = 0, folds = 3, iteration
     X = np.where(np.isfinite(X), X, np.nanmedian(np.where(np.isfinite(X[fit]), X[fit], np.nan), axis = 0))
     sd = X[fit].std(axis = 0)
     Z = (X - X[fit].mean(axis = 0)) / np.where(sd > 0, sd, 1.0)
-    fold = np.random.default_rng(seed).integers(0, folds, int(fit.sum()))
+    # Dealt by row position, one hit added or taken re-deals every fold after it and retrains every model: on a serum run, 49 more hits of a new peptide form moved 87
+    # spectra out of 1% FDR and 35 in, with every search score unchanged. Dealt by their keys' hashes, the other hits keep their folds
+    # (a 64-bit hash of each key, a tuple's parts joined by a unit separator, the same in every process and session)
+    from hashlib import blake2b
+    hashes = None if keys is None else np.array([int.from_bytes(blake2b(('\x1f'.join(map(str, k)) if isinstance(k, tuple) else str(k)).encode(), digest_size = 8).digest(),
+                                                                'little') for k in keys], dtype = np.uint64)[fit]
+    fold = np.random.default_rng(seed).integers(0, folds, int(fit.sum())) if keys is None else _deal(hashes, folds, seed)
     held_scores = np.zeros(int(held.sum()))
     Zh, Z, decoy = Z[held], Z[fit], decoy[fit]
-    jobs = [(_fold_model, (Z[fold != k], decoy[fold != k], fdr, iterations, c_pos, c_ratios, seed + k, signs), {}) for k in range(folds)]
+    # With signs, a weight says nothing beyond the values of the targets it learned from: each fold bounds its signed features (not the fallback column) on their evidence
+    # side at the most its confident targets reach. Unbounded, a sparse feature with a small weight lifted a hit far out on it to the top: on an O-GlcNAc spike-in in yeast
+    # (6,589 hits), a decoy 26 SD out on an explained-intensity share none of the 34 targets at 1% by the search score held ranked 20th among the glycopeptides and put 30
+    # synthetic ones (search scores 13-43) behind it at q 0.022; over fold seeds 1-3, 105, 47, 121 spectra at 1% unbounded against 121, 120, 120 bounded
+    side = np.where(np.arange(Z.shape[1]) == fallback, 0, 0 if signs is None else np.asarray(signs))
+    Zs = []
+    for k in range(folds):
+        confident = (_qvalues_of(Z[fold != k, fallback], decoy[fold != k]) <= fdr) & ~decoy[fold != k]
+        reach = Z[fold != k][confident] if confident.any() else np.zeros((1, Z.shape[1]))
+        lo = np.where((side < 0) & confident.any(), reach.min(axis = 0), -np.inf)
+        hi = np.where((side > 0) & confident.any(), reach.max(axis = 0), np.inf)
+        Zs.append((np.clip(Z, lo, hi), np.clip(Zh, lo, hi)))
+    jobs = [(_fold_model, (Zs[k][0][fold != k], decoy[fold != k], fdr, iterations, c_pos, c_ratios, seed + k, signs, None if keys is None else hashes[fold != k]), {})
+            for k in range(folds)]
     models = list((pool_map or map)(_run_job, jobs))
     out = np.empty(len(Z))
     with threadpool_limits(1):
         for k, (w, b) in enumerate(models):
             train, test = fold != k, fold == k
-            kept = _targets_at(Z[train] @ w + b, decoy[train], fdr) >= _targets_at(Z[train, fallback], decoy[train], fdr)
+            Zk, Zhk = Zs[k]
+            kept = _targets_at(Zk[train] @ w + b, decoy[train], fdr) >= _targets_at(Zk[train, fallback], decoy[train], fdr)
             if not kept:
                 w, b = np.eye(Z.shape[1])[fallback], 0.0
-            trained = Z[train] @ w + b
+            trained = Zk[train] @ w + b
             q = _qvalues_of(trained, decoy[train])
             found = (q <= fdr) & ~decoy[train]
             cut = trained[found].min() if found.any() else np.median(trained[~decoy[train]])
-            out[test] = (Z[test] @ w + b - cut) / max(cut - np.median(trained[decoy[train]]), 1e-9)
-            held_scores += (Zh @ w + b - cut) / max(cut - np.median(trained[decoy[train]]), 1e-9) / folds
+            out[test] = (Zk[test] @ w + b - cut) / max(cut - np.median(trained[decoy[train]]), 1e-9)
+            held_scores += (Zhk @ w + b - cut) / max(cut - np.median(trained[decoy[train]]), 1e-9) / folds
             if details is not None:
                 details.append({'weights': w, 'intercept': b, 'kept': bool(kept)})
     full = np.empty(len(held))

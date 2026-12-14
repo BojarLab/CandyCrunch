@@ -184,7 +184,10 @@ DARK_GRAYS = {'#cccccc': '#4f4857', '#dddddd': '#3a3441', '#b8b0c0': '#6e6578'}
 IMPORT_LOCK = threading.Lock()
 # What's new dates its releases in English whatever the system's language (strftime's %B follows the locale Qt sets on Linux)
 MONTHS = ('January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December')
+# A combo box's list drops down below it with a scrollbar (combobox-popup 0): Fusion opened a long list as a popup as tall as the screen with the current item
+# on the box, which put the first items above the screen's top edge with no scrollbar to reach them
 STYLE = """
+QComboBox {{ combobox-popup: 0; }}
 QWidget#settings {{ background: {wash}; }}
 QLabel[role="heading"] {{ font-weight: 600; color: {ink}; padding-top: 8px; }}
 QLabel[role="hint"] {{ color: {muted}; }}

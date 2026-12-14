@@ -251,6 +251,22 @@ def test_gui_long_choices_keep_forms_narrow(app):
                 assert box.sizeAdjustPolicy() == QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon, box.itemText(0)
 
 
+def test_gui_combo_lists_drop_down_within_the_screen(app):
+    from candycrunch import gui
+    # Fusion opened a long list as a popup as tall as the screen with the current item on the box, its first items above the screen's top edge
+    gui._set_theme(app, False)
+    previous = app.style().name()
+    app.setStyle('Fusion')
+    box = QtWidgets.QComboBox()
+    box.addItems([str(i) for i in range(40)])
+    box.setCurrentIndex(39)
+    box.showPopup()
+    screen, shown, bar = box.screen().availableGeometry(), box.view().window().geometry(), box.view().verticalScrollBar()
+    assert screen.contains(shown) and shown.height() < screen.height() / 2 and bar.maximum() > 0
+    box.hidePopup()
+    app.setStyle(previous)
+
+
 def test_gui_wheel_scrolls_past_settings(app):
     from PySide6.QtCore import QPoint, QPointF
     from PySide6.QtTest import QTest
