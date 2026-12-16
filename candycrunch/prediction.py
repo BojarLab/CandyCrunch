@@ -5161,14 +5161,16 @@ def combine_adduct_species(df_out, rt_diff = 1.0, mode = 'negative', isomers_apa
     return df_out
 
 
-def filter_delayed_rts(df_out, mass_tolerance, ms1 = None):
+def filter_delayed_rts(df_out, mass_tolerance, ms1 = None, anchor = None):
     """drops rows more than 10 min after the first row with the same top1 prediction and m/z, unless they have the group's highest confidence x precursor intensity (x spectra without intensities), or a tenth of it and at least 3 spectra or (with ms1) a survey-scan peak of their own\n
     | Arguments:
     | :-
     | df_out (dataframe): prediction dataframe generated within wrap_inference
     | mass_tolerance (float): m/z window (in Da) within which rows with the same top1 prediction count as one group
     | ms1 (tuple): flat MS1 data from process_mzML_stack of accurate survey scans; if given, a delayed row also stays on a peak of its own (its ion's trace
-    |              falls below half of the row's maximum between the group's previous row and it); default:None\n
+    |              falls below half of the row's maximum between the group's previous row and it); default:None
+    | anchor (array): whether each row's precursor fits its top1 prediction; a row that does not (another ion) cannot be the glycan's main peak, so the
+    |                 group's highest confidence x intensity is taken over the rows that fit, where two or more do; default:None (every row)\n
     | Returns:
     | :-
     | Returns prediction dataframe in which, if possible, fake isomers have been deduplicated
@@ -5195,7 +5197,12 @@ def filter_delayed_rts(df_out, mass_tolerance, ms1 = None):
         for group in groups.values():
             # the first instance (NaN RTs sort last) and the group's highest confidence x intensity (NaN skipped)
             first_rt = np.nanmin(rts[group]) if not np.isnan(rts[group]).all() else np.nan
-            max_cxn = np.nanmax(cxn[group]) if not np.isnan(cxn[group]).all() else np.nan
+            # (a row whose precursor misses the glycan is another ion and cannot be its main peak, which sets the bar: one 11 ppm off a tetra-antennary
+            # composition 24 min before that glycan's own peak, cut by ppm later, made the peak's rows its delayed copies; where two rows or more read the
+            # glycan's mass they confirm its peak, while a lone one among other ions keeps the whole group's bar)
+            fits = [r for r in group if anchor is None or anchor[r]]
+            fits = fits if len(fits) >= 2 else group
+            max_cxn = np.nanmax(cxn[fits]) if not np.isnan(cxn[fits]).all() else np.nan
             # Delayed rows that lose to the group maximum, unless at least 3 spectra and a tenth of it back them: long gradients elute isomers the model names
             # alike more than 10 min apart (GPST000054 893.33 at 27.1 and 34.15, GPST000461 free 859.46, GPST000403 929.48 at 49.68)
             delayed = (rts[group] > first_rt + 10) & (cxn[group] < max_cxn) & ~((cxn[group] >= 0.1 * max_cxn) & (n_spectra[group] >= 3))
@@ -5236,7 +5243,7 @@ def filter_rts(loaded_file, rt_min, rt_max):
 def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_class, df_use, mode, modification,
                         mass_tag, filter_out, mass_tolerance, mass_dic, sample_prep = 'underivatized',
                         max_charge = -3, glycans = glycans, sialic_derivatization = None, trust_header_charge = False, accurate_ms2 = False,
-                        fragment_tolerance = None, fragment_ppm = None, allowed = None, ms1 = None):
+                        fragment_tolerance = None, fragment_ppm = None, allowed = None, ms1 = None, calibration = None):
     """adds and reorders predictions based on possible structures\n
     | Arguments:
     | :-
@@ -5263,7 +5270,9 @@ def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_cl
     | fragment_ppm (float): relative fragment mass tolerance (ppm), as passed to domain_filter; default:None
     | allowed (callable): the structures as which a structure may be reported (a glycan database of the user's in place of glycowork's, listed_glycans'
     |                     reported_as), for the structures added here; default:None (any as it is)
-    | ms1 (tuple): flat MS1 data of accurate survey scans, which keep a delayed row on a peak of its own (filter_delayed_rts); default:None\n
+    | ms1 (tuple): flat MS1 data of accurate survey scans, which keep a delayed row on a peak of its own (filter_delayed_rts); default:None
+    | calibration (tuple): center and half-width (ppm) of the run's precursor errors in accurate survey scans, outside which a row's precursor does not
+    |                      fit its top1 prediction for filter_delayed_rts (beyond twice the half-width); default:None\n
     | Returns:
     | :-
     | Returns a dataframe of predictions
@@ -5293,7 +5302,12 @@ def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_cl
         # by one hedged structure, each fragmented once or twice), no delayed copy of the first. Ion-trap MS2 fragments a precursor along its tails,
         # whose delayed rows stay copies (labelled and reduced ends are not regrouped: PGC tails 10-30 min after their glycan's peak)
         if not (trust_header_charge and modification is None and not mass_tag and fragment_tolerance is not None):
-            df_out = filter_delayed_rts(df_out, mass_tolerance, ms1 = ms1)
+            # With accurate survey scans, a row whose precursor misses every ion of its top1 prediction by more than twice the half-width of the run's
+            # calibration (at least 3 mDa each, as finalise_predictions cuts by ppm, which keeps the run's most intense ions within twice it) is another ion
+            anchor = None if calibration is None else np.array([not p or any(abs((mz - m) / m * 1e6 - calibration[0]) <= 2 * max(calibration[1], 3000 / mz) for m in mass_check(
+                mz, p[0][0], mode = mode, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep, permitted_charges = [abs(int(z))],
+                mass_tolerance = mass_tolerance, sialic_derivatization = sialic_derivatization) or []) for mz, p, z in zip(df_out.index, df_out['predictions'], df_out['charge'])], dtype = bool)
+            df_out = filter_delayed_rts(df_out, mass_tolerance, ms1 = ms1, anchor = anchor)
     except ValueError:
         pass
     if experimental:
@@ -5424,6 +5438,17 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         ab = np.nan_to_num(df_out['rel_abundance'].values.astype(float)) if 'rel_abundance' in df_out.columns else np.zeros(len(df_out))
         loud = (ab >= np.quantile(ab[known], 0.8)) & (ab > 0) if known.any() else np.zeros(len(df_out), dtype = bool)
         keep = keep | (loud & (np.abs(signed - window[0]) <= 2 * half))
+        # ... or, within twice the half-width, where a row of its top structure and ion (adduct and charge) read inside it lies on one MS1 peak with it (the
+        # summed isotope envelopes of the ion for permethylated glycans, as combine_charge_states reads them): condense_dataframe splits the peak of a weak
+        # large ion where its monoisotopic trace drops out, and the part fragmented on the early flank, read 3.5 ppm off, was cut while the later part, read
+        # inside, stood on the tail and went as an orphan
+        if ms1 is not None and len(ms1[0]):
+            tops, theo, rts = [p[0][0] if p else None for p in df_out['predictions']], df_out['theo_mz'].values, df_out['RT'].values
+            inside = np.flatnonzero(keep & df_out['ppm_error'].notna().values)
+            for i in np.flatnonzero(~keep & df_out['ppm_error'].notna().values & (np.abs(signed - window[0]) <= 2 * half)):
+                z = int(round(abs(float(df_out['charge'].iat[i]))))
+                keep[i] = any(tops[j] == tops[i] and abs(theo[j] - theo[i]) < 1e-6 and abs(rts[j] - rts[i]) < rt_diff and one_ms1_peak(
+                    ms1, theo[i], rts[i], rts[j], ions = [(theo[i], z)] if 'permethylated' in sample_prep else None) for j in inside)
     else:
         if len(known_ppm) >= 5:
             med = np.median(known_ppm)
@@ -5815,7 +5840,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                 # every cycle, [M+2Li]2+ readings of high-mannose glycans at RTs their ion is flat)
                 if not accurate_ms1 and adducts[rows[0]] and not set(rows) - orphans:
                     orphans -= set(rows)
-                rows = [i for i in rows if i not in orphans]
+                tails, rows = [i for i in rows if i in orphans], [i for i in rows if i not in orphans]
                 if not rows or (accurate_ms1 and 'permethylated' not in sample_prep):
                     continue
                 apex = {}
@@ -5827,6 +5852,15 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                     # ... and a row reports the RT of that maximum, its peak's: DDA fragments a peak on its flanks, often only there (dynamic exclusion over
                     # a peak of 1-4 min), and the RT of a cluster's most intense spectrum lay up to 1.5 min down the flank
                     climbed[i] = round(float(t[a]), 2)
+                # ... and a row without a maximum of its own whose trace climbs to the maximum of a row of its structure was fragmented on that peak's tail,
+                # whose spectra and abundance count for that row instead of going with it
+                for b in tails:
+                    a = int(np.clip(np.searchsorted(t, rts[b]), 0, len(t) - 1))
+                    while 0 < a < len(sm) - 1 and max(sm[a - 1], sm[a + 1]) > sm[a]:
+                        a += 1 if sm[a + 1] > sm[a - 1] else -1
+                    heads = [i for i in rows if apex[i] == a and df_out['predictions'].iloc[i][0][0] == df_out['predictions'].iloc[b][0][0]]
+                    if heads:
+                        into[b] = max(heads, key = lambda i: df_out.iat[i, ab])
                 # (by the first of its predictions or by the structure it reports, which augment_predictions can make another of them: two rows reporting one
                 # structure on one maximum stayed two rows)
                 top1 = {i: (df_out['predictions'].iloc[i][0][0], df_out['top1_pred'].iat[i]) for i in rows}
@@ -8387,7 +8421,8 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                                  modification, mass_tag, filter_out, mass_tolerance, mass_dic,
                                  sample_prep = sample_prep, max_charge = max_charge, glycans = glycans,
                                  sialic_derivatization = sialic_derivatization, trust_header_charge = accurate_ms1, accurate_ms2 = trap == 'orbitrap',
-                                 fragment_tolerance = fragment_tolerance, fragment_ppm = fragment_ppm, allowed = allowed, ms1 = ms1 if accurate_ms1 else None)
+                                 fragment_tolerance = fragment_tolerance, fragment_ppm = fragment_ppm, allowed = allowed, ms1 = ms1 if accurate_ms1 else None,
+                                 calibration = (pile_calibration[0], max(pile_calibration[1], ms1_ppm_floor)) if accurate_ms1 and pile_calibration is not None else None)
     if len(loaded_file):
         df_out.attrs['late_window'] = (rt_cap, float(loaded_file['RT'].min()), float(loaded_file['RT'].max()))
     df_out.attrs['precursor_calibration'] = precursor_calibration

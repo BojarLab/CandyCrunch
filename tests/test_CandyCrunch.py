@@ -2817,6 +2817,20 @@ def test_antenna_fucose_ratio():
     assert antenna_fucose_ratio({204.0867: 100.0, lacnac: 1.0}) is None and antenna_fucose_ratio({}) is None
 
 
+def test_alpha_gal_ratio():
+    from candycrunch.analysis import OXONIUM_IONS, alpha_gal_ratio
+    lacnac, galactosylated = OXONIUM_IONS['HexHexNAc'], OXONIUM_IONS['Hex2HexNAc']
+    assert np.isclose(lacnac, 366.1395, atol = 1e-3) and np.isclose(galactosylated, 528.1923, atol = 1e-3)
+    # alpha-Gal: the Gal-Gal-GlcNAc B ion holds a large part of the LacNAc B ions
+    epitope = {204.0867: 100.0, lacnac: 30.0, galactosylated: 15.0}
+    assert np.isclose(alpha_gal_ratio(epitope), 15 / 45)
+    # a complex glycan's Gal-GlcNAc-Man arm fragment: a small part
+    arm = {204.0867: 100.0, lacnac: 60.0, galactosylated: 3.0}
+    assert np.isclose(alpha_gal_ratio(arm), 3 / 63)
+    # Too little of either B ion to tell, and no spectrum
+    assert alpha_gal_ratio({204.0867: 100.0, lacnac: 1.0}) is None and alpha_gal_ratio({}) is None
+
+
 def test_sialic_linkage_share():
     from candycrunch.analysis import ALPHA23_SIALIC_SHARE, OXONIUM_IONS, sialic_linkage_share
     hexnac, lacnac, dehydrated, neuac = (OXONIUM_IONS[k] for k in ('HexNAc', 'HexHexNAc', 'Neu5Ac-H2O', 'Neu5Ac'))

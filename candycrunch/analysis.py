@@ -4288,6 +4288,30 @@ def antenna_fucose_ratio(fragment_masses, mass_threshold_ppm = 20, min_share = 0
     return float(fucosylated / (lacnac + fucosylated))
 
 
+def alpha_gal_ratio(fragment_masses, mass_threshold_ppm = 20, min_share = 0.02):
+    """The share of a glycan's LacNAc B ions that carry a second hexose, Hex2HexNAc / (HexHexNAc + Hex2HexNAc) (m/z 528.19 against 366.14), in a collisional MS2 spectrum: the
+    alpha-Gal epitope's (Galalpha1-3Galbeta1-4GlcNAc) ion\n
+    | Arguments:
+    | :-
+    | fragment_masses (dict): a peak dictionary of m/z : intensity such as the peak_d of load_spectra_filepath
+    | mass_threshold_ppm (float): m/z tolerance in ppm; default:20
+    | min_share (float): the two B ions as a share of the base peak below which the spectrum cannot tell; default:0.02\n
+    | Returns:
+    | :-
+    | Returns the ratio, from 0 to 1, or None where the two B ions stay below min_share
+    """
+    # Gal-GlcNAc-Man, the B ion of a complex glycan's arm, has the mass of Gal-Gal-GlcNAc, so the ion alone is no alpha-Gal evidence: the function reads its share of the
+    # LacNAc B ion
+    mzs, ints = np.array(list(fragment_masses), dtype = float), np.array(list(fragment_masses.values()), dtype = float)
+    if not len(ints) or ints.max() <= 0:
+        return None
+    at = lambda mz: ints[np.abs(mzs - mz) <= mz * mass_threshold_ppm * 1e-6].sum()
+    lacnac, galactosylated = at(OXONIUM_IONS['HexHexNAc']), at(OXONIUM_IONS['Hex2HexNAc'])
+    if lacnac + galactosylated < min_share * ints.max():
+        return None
+    return float(galactosylated / (lacnac + galactosylated))
+
+
 # alpha2-3 sialic acid by its oxonium ions: a glycopeptide's share above ALPHA23_SIALIC_SHARE calls an alpha2-3-linked Neu5Ac, on precursors of SIALIC_LINKAGE_MIN_CHARGE
 # and above (at 2+ the classes overlap on glycopeptides). Synthetic H5N4S2 on Asn, fully alpha2-3 against fully alpha2-6 (Reiding lab, MSV000091172; NCE 20-40%): median share
 # at 2+ 0.41-0.43 against 0.17-0.31, per-spectrum AUC 1.000 on an Exploris 480, 0.80-0.87 on a Fusion; egg-yolk sialylglycopeptide (alpha2-6) 0.09-0.21. GLA from engineered
