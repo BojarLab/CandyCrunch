@@ -670,7 +670,7 @@ def read_raw_scan_table(filepath):
         table['ms_level'].append(level)
         table['polarity'].append({0: '-', 1: '+'}.get(stream[s + 4]))
         table['scan_mode'].append({0: 'centroid', 1: 'profile'}.get(stream[s + 5]))
-        table['analyzer'].append({0: 'ITMS', 1: 'TQMS', 2: 'SQMS', 3: 'TOFMS', 4: 'FTMS', 5: 'Sector'}.get(stream[s + 40]))
+        table['analyzer'].append({0: 'ITMS', 1: 'TQMS', 2: 'SQMS', 3: 'TOFMS', 4: 'FTMS', 5: 'Sector', 7: 'ASTMS'}.get(stream[s + 40]))
         # A supplemental activation (EThcD, ETciD) is a further reaction without an m/z of its own or with the stage's m/z
         stages = []
         for mz, _, energy, code in reactions:
@@ -1422,6 +1422,24 @@ def read_glycan_database(source):
         raise ValueError(f"The glycan database{' ' + os.path.basename(path) if path else ''} holds no glycans.")
     _GLYCAN_DATABASES[key] = glycans
     return glycans
+
+
+def write_excel(df, target, sheet_name = 'Sheet1', index = False):
+    """Writes a table into an .xlsx path or an open pd.ExcelWriter with openpyxl (text stays text: xlsxwriter, which pandas takes where installed, turns
+    references into hyperlinks and leaves a cell empty where they are longer than Excel's 255 characters for a link), its header and index cells bold,
+    framed, and centered as pandas wrote them before 3.0, which writes them plain"""
+    import pandas as pd
+    from openpyxl.styles import Alignment, Border, Font, Side
+    if not isinstance(target, pd.ExcelWriter):
+        with pd.ExcelWriter(target, engine = 'openpyxl') as writer:
+            write_excel(df, writer, sheet_name, index)
+        return
+    df.to_excel(target, sheet_name = sheet_name, index = index)
+    ws, side = target.sheets[sheet_name], Side(style = 'thin')
+    # (the corner cell only where the index has a name, as pandas leaves it empty otherwise)
+    cells = [ws.cell(1, j) for j in range(1 + index, df.shape[1] + 1 + index)] + ([ws.cell(1, 1)] if index and df.index.name else []) + ([ws.cell(i, 1) for i in range(2, len(df) + 2)] if index else [])
+    for cell in cells:
+        cell.font, cell.border, cell.alignment = Font(bold = True), Border(left = side, right = side, top = side, bottom = side), Alignment(horizontal = 'center', vertical = 'top')
 
 
 # Column names of a transition list, as people and Skyline's small-molecule transition lists write them, with case, spaces, and punctuation dropped

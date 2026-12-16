@@ -3874,6 +3874,20 @@ def run_jobs(jobs, n_jobs = 1):
         raise
 
 
+def ranked_peaks(peaks, n = None, negated = False):
+    """the n most intense (m/z, intensity) items of a peak dictionary (all with n None), most intense first and equal ones in dictionary order, as
+    sorted(peaks.items(), key = lambda x: x[1], reverse = True)[:n] gives them (negated: as sorted(peaks.items(), key = lambda x: -x[1])[:n], which differs
+    only for NaN intensities)"""
+    items = list(peaks.items())
+    # (numpy's stable sort of the negated intensities orders them alike, as long as float64 holds them exactly; it is faster from about 64 peaks on, and
+    # NaN intensities keep Python's order)
+    if len(items) > 64:
+        ints = np.fromiter(peaks.values(), dtype = float, count = len(items))
+        if not np.isnan(ints).any() and np.abs(ints).max() <= 2 ** 53:
+            return [items[k] for k in np.argsort(-ints, kind = 'stable')[:n].tolist()]
+    return sorted(items, key = lambda x: -x[1])[:n] if negated else sorted(items, key = lambda x: x[1], reverse = True)[:n]
+
+
 def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance = 0.3, top_n_peaks = 20, mass_tag = None, sample_prep = 'underivatized',
                     reference_glycans = None, sialic_derivatization = None):
     """Ties a glycan structure to the MS2 peaks that support it, so a prediction can be checked instead of taken at face value: for each residue, the
@@ -3976,7 +3990,7 @@ def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance 
     # What explains each of the top peaks in every structure: the single glycosidic cleavages (names, IUPAC) and whether any fragment with up to two
     # cleavages (a cross-ring only alone) does. The other structures only matter at peaks the glycan explains by a single cleavage (could they
     # explain it too?) or not at all (do they?), so only those are searched, and the first fragment settles the former
-    top = sorted(peaks.items(), key = lambda x: -x[1])[:top_n_peaks]
+    top = ranked_peaks(peaks, top_n_peaks, negated = True)
     observed, explained, alternatives = [(float(mz), intensity / (top[0][1] or 1)) for mz, intensity in top], {}, {v for _, _, p, _ in residues for v in p}
     for g in [glycan] + sorted(alternatives | {c for c in candidates if isinstance(c, str) and '{' not in c and c != glycan}):
         if glycan not in explained and g != glycan:
@@ -4822,7 +4836,8 @@ def get_fragment_mass(glycan, fragment, charge = -1, mass_tag = None, sample_pre
     chain_rank = list(rank_chains(nx_mono))
     try:
         skelly_dict, post_mono, global_mod, lost = domon_costello_to_node_labels(fragment, dict(chain_rank))
-    except (IndexError, KeyError):
+    # (ValueError: a cross-ring names a lost chain that does not run through its residue)
+    except (IndexError, KeyError, ValueError):
         return None
     node_dict = node_attributes(nx_mono, 'string_labels')
     keep = set(nx_mono.nodes())
@@ -5920,7 +5935,7 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
             charges[mono_mass] = best_charge
         else:
             deisotoped[sorted_peaks[i][0]] = sorted_peaks[i][1]
-    deisotoped = dict(sorted(deisotoped.items(), key = lambda x: x[1], reverse = True))
+    deisotoped = dict(ranked_peaks(deisotoped))
     return (deisotoped, charges) if return_charges else deisotoped
 
 
@@ -6660,13 +6675,15 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     ax.set_ylabel('Relative Intensity (%)')
     stage = f'MS\u00b3 spectrum of m/z {kwargs["ms3_precursor"]:.2f}' if kwargs.get('ms3_precursor') is not None else 'MS\u00b2 spectrum'
     title = f'Annotated {stage}: {peptide + "*" + glycan_string if peptide else input_string}' + (f' (N-terminal {kwargs["n_term_modification"]})' if kwargs.get('n_term_modification') is not None else '')
-    title_size = 9 if len(title) > 90 else 12
     title_ax, title_y = (ladder_ax, 1.0) if ladder_ax is not None else (ax, 1.40 if cartoons_drawn else 1.0)
+    center = title_ax.rect[0] + title_ax.rect[2] / 2
+    room = 2 * min(center, figure.width - center)
+    # A title too wide for one line at 12 points takes 9, as a long one does, before it breaks: two lines at 12 points ran off the top of a window's
+    # spectrum, which the app lays out taller than its pane and shows at the pane's height
+    title_size = 9 if len(title) > 90 or text_width(title, 12) > 0.95 * room else 12
     # A long structure made the title (centered on its axes, which may be an inset) wider than the figure, which cut it off at both ends, so it breaks
     # after a bracket where it would leave the figure; beyond two lines (more ran off the top of the figure) its middle is left out
     title_width = text_width(title, title_size)
-    center = title_ax.rect[0] + title_ax.rect[2] / 2
-    room = 2 * min(center, figure.width - center)
     if title_width > 0.95 * room:
         chars, lines = int(len(title) * 0.95 * room / title_width), ['']
         for part in re.findall(r'[^)\]]*[)\]]|[^)\]]+', title):

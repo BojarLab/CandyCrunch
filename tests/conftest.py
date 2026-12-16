@@ -71,10 +71,12 @@ class ResultCollector:
                 # A regressed score must not become the new baseline, or the regression passes silently on the next run
                 if (dict_name, str(params)) not in self.regressed:
                     scores[str(params)] = np.mean(run_scores)
+            # (an entry whose every score regressed keeps the date its baselines were set on)
+            kept = all((dict_name, str(params)) in self.regressed for params in param_results) and prev.get('timestamp')
             final_results[dict_name] = {
                 'scores': scores,
                 'gt_hash': self.gt_hashes.get(dict_name),
-                'timestamp': datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                'timestamp': kept or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }
         # Save to log file
         with open(self.log_file, 'w') as f:

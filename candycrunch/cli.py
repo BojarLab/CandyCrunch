@@ -97,7 +97,7 @@ def main(argv=None):
     filepaths = [f for p in map(os.path.normpath, args.spectra_filepath) for f in ([os.path.join(p, x) for x in sorted(os.listdir(p)) if x.lower().endswith(('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mzdata.gz', '.mzdata.xml.gz', '.mgf.gz')) and not x.startswith('._')]
                                                                               if os.path.isdir(p) and not p.lower().endswith(('.d', '.raw')) else [p])]
     # A run given in several files is read once: from its .cc, else from its vendor file rather than a copy converted from it
-    from candycrunch.utils import format_composition, one_file_per_run
+    from candycrunch.utils import format_composition, one_file_per_run, write_excel
     filepaths = one_file_per_run(filepaths)
     if not filepaths:
         parser.error('no .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files (or gzipped .mzML/.mzXML/.mzdata/.mgf) found in --spectra_filepath')
@@ -184,9 +184,7 @@ def main(argv=None):
             from glycowork.motif.draw import plot_glycans_excel
             plot_glycans_excel(df_flat, os.path.splitext(path)[0] + '.xlsx', glycan_col_num='top1_pred')
         elif path.endswith('.xlsx'):
-            # (openpyxl, a dependency, writes text as text; xlsxwriter, which pandas takes where installed, turns the references into hyperlinks and
-            # leaves a cell empty where they are longer than Excel's 255 characters for a link)
-            df_flat.to_excel(path, index=False, engine='openpyxl')
+            write_excel(df_flat, path)
     if args.report:
         from candycrunch.reporting import glycan_report
         modification, sample_prep, classes = args_dict.get('modification') or 'reduced', args_dict.get('sample_prep') or 'underivatized', args_dict['glycan_class']

@@ -264,6 +264,19 @@ def test_gui_combo_lists_drop_down_within_the_screen(app):
     screen, shown, bar = box.screen().availableGeometry(), box.view().window().geometry(), box.view().verticalScrollBar()
     assert screen.contains(shown) and shown.height() < screen.height() / 2 and bar.maximum() > 0
     box.hidePopup()
+    # Such a list is only as wide as its box: clicked open, it is as wide as its longest choice
+    from PySide6.QtCore import Qt
+    from PySide6.QtTest import QTest
+    guard = gui._WheelGuard()
+    app.installEventFilter(guard)
+    box.addItem('Oxidative release (glycolic acid on Ser, lactic acid on Thr)')
+    box.setFixedWidth(120)
+    box.show()
+    QTest.mouseClick(box, Qt.LeftButton)
+    assert box.view().isVisible() and box.view().viewport().width() >= box.view().sizeHintForColumn(0) > 120
+    box.hidePopup()
+    box.hide()
+    app.removeEventFilter(guard)
     app.setStyle(previous)
 
 
@@ -289,7 +302,7 @@ def test_gui_wheel_scrolls_past_settings(app):
     app.removeEventFilter(guard)
 
 
-def test_gui_results_curation(app, tmp_path):
+def test_gui_results_curation(app, tmp_path, monkeypatch):
     from candycrunch import gui
     df = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc', 'Fuc(a1-2)Gal(b1-3)GalNAc'],
                        'predictions': [[('Gal(b1-3)GalNAc', 0.9), ('Gal(b1-4)GlcNAc', 0.05)], [('Fuc(a1-2)Gal(b1-3)GalNAc', 0.8)]],
@@ -308,6 +321,13 @@ def test_gui_results_curation(app, tmp_path):
     view.show_row(1)
     view.show_row(0)
     view.curate('Gal(b1-4)GlcNAc', 'reassigned')
+    # Enter structure… refuses one whose parentheses do not pair up, which glycowork before 1.12.2 hands back unchanged ('Gal(b1-4' went into the table and its exports)
+    warned = []
+    monkeypatch.setattr(gui.QInputDialog, 'getText', lambda *args, **kwargs: ('Gal(b1-4', True))
+    monkeypatch.setattr(gui.QMessageBox, 'warning', lambda parent, title, text: warned.append(text))
+    monkeypatch.setattr(gui.QMessageBox, 'question', lambda *args: gui.QMessageBox.Yes)
+    view.enter_structure()
+    assert view.frame['top1_pred'].iat[0] == 'Gal(b1-4)GlcNAc' and warned and ('do not pair up' in warned[0] or 'Mismatching parentheses' in warned[0]), warned
     view.select_row(1)
     view.toggle_excluded()
     out = view.export_frame(view.current_frame())
@@ -369,6 +389,7 @@ def test_gui_ms3(app):
 
 
 def test_gui_quantification(app):
+    import re
     from candycrunch import gui
     import numpy as np
     times = np.arange(10, 14, 0.05, dtype = np.float32)
@@ -402,6 +423,17 @@ def test_gui_quantification(app):
     assert view.frame['top1_pred'].iat[view.row] == 'Fuc(a1-2)Gal(b1-3)GalNAc'
     assert [view.quant.run.itemText(i) for i in range(view.quant.run.count())] == ['a', 'b (MS1 signal only)'] and view.quant_source == ('a', 0)
     assert view.quant.ion.count() == 2 and view.quant.ion.isVisibleTo(view.quant) and '75%' in view.quant.summary.text()
+    # A short chart (108 pt, as a short pane gives) keeps its axis names and titles on the page, on screen and in its files (fixed fractions ran the names off its
+    # foot and the titles off its head)
+    figure = view.quant.draw(gui.vc.Figure(6.4, 1.5, gui.PALETTE))
+    texts = [o for o in figure.display_list() if o.get('kind') == 'text']
+    names = [o for o in texts if o['text'] in ('Retention time (min)', 'm/z (shaded: isotope windows summed)')]
+    titles = [o for o in texts if o['text'].startswith(('Extracted ion chromatogram', 'Survey scan'))]
+    assert len(names) == 2 and all(o['ctm'][5] + o['y'] > 0 for o in names), [(o['ctm'][5], o['y']) for o in names]
+    assert titles and all(o['ctm'][5] + o['y'] + 0.72 * o['size'] < figure.height for o in titles), [(o['ctm'][5] + o['y'], figure.height) for o in titles]
+    # and its legend, inside the chromatogram, names what the axes hold rather than running over the tick labels
+    legend = [o for o in texts if o['text'] in ('Integrated', 'Baseline', 'Peak RT', "CandyCrunch's range") or re.match(r'(m/z \d|z = )', o['text'])]
+    assert legend and all(o['ctm'][5] + o['y'] - 0.2 * o['size'] > figure.axes[0].rect[1] for o in legend), [(o['text'], o['ctm'][5] + o['y'], figure.axes[0].rect[1]) for o in legend]
     a, before = tables['a'][0], tables['a'][0]['rel_abundance'].copy()
     # Half the peak's range: the run's abundances stay percentages, and the feature table's column of the run follows
     view.quant.select(0, 11.6, 12.0)
@@ -429,6 +461,16 @@ def test_gui_quantification(app):
     # A run without records (run b) has none, and the feature table draws the runs that have one
     view.dataset.setCurrentIndex(view.dataset.findData('b'))
     assert view.map_chromatogram is None and len(view.map.canvas.rings) == 1
+    # A dark window's map is saved as a file draws it, on a light page with the light page's grays (its points without a confidence), the window's unchanged
+    fills = lambda figure: sorted(tuple(round(v * 255) for v in o['fill_rgb']) for o in figure.display_list() if o.get('fill_rgb'))
+    light = fills(view.map.figure)
+    gui._set_theme(app, True)
+    view.map.set_palette(gui._themed(view.map.palette))
+    view.draw_map()
+    shown, points, saved = view.map.figure, view.map_points, view.map.export()
+    assert fills(saved) == light != fills(shown) and view.map.figure is shown and view.map_points is points and points.ax in shown.axes
+    gui._set_theme(app, False)
+    view.map.set_palette(gui._themed(view.map.palette))
     view.dataset.setCurrentIndex(view.dataset.findData(gui.FEATURES))
     assert "at its own retention times; the map's features on the clock of a" in ' '.join(getattr(ax, 'title_text', None) or '' for ax in view.map.figure.axes)
     # The chromatogram over the map shares its time axis, the two plots lined up whatever the map's color bar takes
@@ -518,6 +560,30 @@ def test_gui_supporting_ions(app):
     text = panel.fragments.toPlainText()
     assert 'Fuc(a1-2) on Gal(b1-4)GlcNAc' in text and '510.19' in text and 'vs Fuc(a1-2)Gal(b1-3)' in text and 'Observed m/z' in text, panel.message.text() or panel.summary.text()
     assert 'residues placed by diagnostic fragments' in panel.summary.text()
+
+
+def test_gui_spectrum_in_a_short_pane(app):
+    import time
+    from candycrunch import gui
+    # At the pane's height of a 1359 x 702 window, a title too wide for one line at 12 points takes 9 and stays on the page (two lines at 12 points ran off
+    # its top); a pane far shorter than the spectrum was laid out for scrolls rather than squeezing its axis name off the foot
+    g = 'GlcNAc(b1-2)Man(a1-3/6)[Man(a1-3/6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    panel = gui.SpectrumPanel()
+    panel.resize(637, 300)
+    panel.show()
+    panel.annotate(g, [204.09, 366.14, 528.19, 690.24, 731.27, 893.32, 1055.37], [40.0, 100.0, 60.0, 30.0, 50.0, 20.0, 10.0], 1, None, 'underivatized')
+    end = time.time() + 120
+    while panel.drawn is None and time.time() < end:
+        app.processEvents()
+        time.sleep(0.05)
+    figure = panel.canvas.figure
+    titles = [o for o in figure.display_list() if o.get('kind') == 'text' and o['size'] >= 9 and o['ctm'][5] + o['y'] > figure.axes[0].rect[1] + figure.axes[0].rect[3]]
+    assert titles and all(o['size'] == 9 and o['ctm'][5] + o['y'] + 0.72 * o['size'] < figure.height for o in titles), [(o['text'], o['size'], o['ctm'][5] + o['y'], figure.height) for o in titles]
+    panel.resize(637, 200)
+    for _ in range(10):
+        app.processEvents()
+    assert panel.canvas.height() >= 210 and panel.scroll.verticalScrollBar().maximum() > 0
+    panel.close()
 
 
 def test_gui_support_hover(app):

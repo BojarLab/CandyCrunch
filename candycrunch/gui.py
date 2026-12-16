@@ -48,7 +48,7 @@ except ImportError as error:
         ctypes.windll.user32.MessageBoxW(None, message, 'CandyCrunch', 0x10)
     raise ImportError(message) from error
 from candycrunch import __version__, references
-from candycrunch.utils import PALETTE, acidic_count, format_composition, one_file_per_run, read_glycan_database, read_transition_list, rt_drift, run_labels, vc
+from candycrunch.utils import PALETTE, acidic_count, format_composition, one_file_per_run, read_glycan_database, read_transition_list, rt_drift, run_labels, vc, write_excel
 from viscose.qt import DPI, Canvas, ChartEvent, ChartView, Target, Toolbar, edit as edit_figure, save_dialog
 
 # Python 3.14.0 to 3.14.4 collect cycles incrementally, and a collection that starts in one of the window's threads while it works (GlycanImages, Annotator)
@@ -402,6 +402,16 @@ class _SessionUnpickler(pickle.Unpickler):
             raise pickle.UnpicklingError(f'it names {module}.{name}, which is no part of CandyCrunch results: a file like this could run code on this '
                                          'computer, so it was not opened')
         return super().find_class(module, name)
+
+
+class _SessionPickler(pickle.Pickler):
+    """Saves results with pandas 3's text columns in pandas' own string storage: pyarrow-backed ones (pandas 3 takes pyarrow wherever it is installed)
+    would open only where pyarrow is installed too"""
+
+    def reducer_override(self, obj):
+        if isinstance(obj, pd.arrays.ArrowStringArray):
+            return pd.array(obj.to_numpy(), dtype = pd.StringDtype('python', obj.dtype.na_value)).__reduce_ex__(pickle.DEFAULT_PROTOCOL)
+        return NotImplemented
 
 
 def _extract_peak_data(path, mz, charge, rt):
@@ -1598,9 +1608,16 @@ class SpectrumPanel(QWidget):
         self.holder = QWidget()
         self.holder_layout = QVBoxLayout(self.holder)
         self.holder_layout.setContentsMargins(0, 0, 0, 0)
+        # The spectrum is laid out at least 300 px tall and shown at the pane's height; a pane far shorter (the window at its minimum width) squeezed its
+        # axis name off the foot and its title into the cartoons, so below 70% of that it scrolls
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setWidget(self.holder)
         self.stack = QStackedWidget()
         self.stack.addWidget(self.message)
-        self.stack.addWidget(self.holder)
+        self.stack.addWidget(self.scroll)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
@@ -1787,9 +1804,10 @@ class SpectrumPanel(QWidget):
         self.save.setEnabled(True)
         self.summary_row.insertWidget(0, self.toolbar)
         self.holder_layout.addWidget(self.canvas)
+        self.canvas.setMinimumHeight(210)
         self.toolbar.show()
         self.canvas.show()
-        self.stack.setCurrentWidget(self.holder)
+        self.stack.setCurrentWidget(self.scroll)
         peaks = dict(zip(self.request['mzs'], self.request['intensities']))
         total = sum(peaks.values()) or 1
         hits = {mz: hit for mz, hit in hit_dict.items() if hit}
@@ -1947,7 +1965,7 @@ class SpectrumPanel(QWidget):
             return
         try:
             if kind == 'xlsx':
-                self.fragment_frame().to_excel(path, index = False)
+                write_excel(self.fragment_frame(), path)
             else:
                 self.fragment_frame().to_csv(path, index = False, encoding = 'utf-8-sig')
         except Exception as error:
@@ -2082,8 +2100,9 @@ class QuantPanel(QWidget):
         self.message = _label('', 'hint')
         self.message.setAlignment(Qt.AlignCenter)
         self.chart = ChartView(palette = PALETTE)
-        # a right click saves or edits the chart, in any format viscose writes
+        # a right click saves or edits the chart, in any format viscose writes, drawn again on a light page (in a dark window, its grays were the dark page's)
         self.chart.file = lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'integration.png')
+        self.chart.export = lambda: self.draw(vc.Figure(self.chart.figure.width / 72, self.chart.figure.height / 72, PALETTE))
         self.stack = QStackedWidget()
         self.stack.addWidget(self.message)
         self.stack.addWidget(self.chart)
@@ -2093,7 +2112,7 @@ class QuantPanel(QWidget):
         layout.addLayout(controls)
         layout.addWidget(self.summary)
         layout.addWidget(self.stack, 1)
-        self.ion.currentIndexChanged.connect(self.draw)
+        self.ion.currentIndexChanged.connect(lambda: self.draw())
         self.automatic.clicked.connect(lambda: self.edited.emit(self.ion.currentIndex(), None))
 
     def show_message(self, text):
@@ -2137,28 +2156,36 @@ class QuantPanel(QWidget):
         self.stack.setCurrentWidget(self.chart)
         self.draw()
 
-    def draw(self):
+    def draw(self, figure = None):
+        """Draws the integration chosen in the window, or into figure (a file's); gives the figure"""
         k = self.ion.currentIndex()
         if not 0 <= k < len(self.records):
             return
         d = self.records[k]
         self.automatic.setVisible('auto' in d)
-        figure = self.chart.new_figure()
-        # In points on the left, as ticks with a power of ten and the axis name take the same room in a narrow window
-        left = 58 / figure.width
-        ax, scan_ax = figure.add_axes([left, 0.16, 0.62 - left, 0.74]), figure.add_axes([0.71, 0.16, 0.27, 0.74])
+        figure = self.chart.new_figure() if figure is None else figure
+        # In points on the left, below, and above, as ticks with a power of ten, the axis names, and the titles take the same room in a narrow or short window
+        # (fixed fractions ran the axis names off the foot of a short chart and the titles' tops off its head, on screen and in its saved files)
+        left, bottom = 58 / figure.width, 34 / figure.height
+        top = min(0.9, max(1 - 17 / figure.height, bottom + 0.2))
+        ax, scan_ax = figure.add_axes([left, bottom, 0.62 - left, top - bottom]), figure.add_axes([0.71, bottom, 0.27, top - bottom])
         times, trace, left, right = d['times'], d['trace'], d['left'], d['right']
+        # The legend sits inside the chromatogram, one row each; on a page under 170 pt it ran over the tick labels, so there it names as many as the axes
+        # hold, the traces first (the dashed baseline and the shaded range are the summary's area, which its tooltip explains)
+        marks = (['Baseline', 'Integrated'] if left >= 0 else []) + (['CandyCrunch\'s range'] if 'auto' in d and d['auto'][0] >= 0 else []) + ['Peak RT']
+        rows = len(marks) + 1 + len(d['others']) if figure.height >= 170 else int(((top - bottom) * figure.height - 6) // (16 * figure.pal.spacing))
+        named = lambda name: None if name in marks[:len(marks) + 1 + len(d['others']) - rows] else name
         if left >= 0:
-            ax.fill_between(times[left:right + 1], np.maximum(trace[left:right + 1], d['baseline']), d['baseline'], color = 'a1', alpha = 0.35, label = 'Integrated')
-            ax.hlines(d['baseline'], times[left], times[right], color = 'muted', dash = (3.0, 1.3), lw = 0.8, label = 'Baseline')
+            ax.fill_between(times[left:right + 1], np.maximum(trace[left:right + 1], d['baseline']), d['baseline'], color = 'a1', alpha = 0.35, label = named('Integrated'))
+            ax.hlines(d['baseline'], times[left], times[right], color = 'muted', dash = (3.0, 1.3), lw = 0.8, label = named('Baseline'))
         if 'auto' in d and d['auto'][0] >= 0:
-            ax.axvline(times[d['auto'][0]], color = 'muted', dash = (0.8, 1.3), label = 'CandyCrunch\'s range')
+            ax.axvline(times[d['auto'][0]], color = 'muted', dash = (0.8, 1.3), label = named('CandyCrunch\'s range'))
             ax.axvline(times[d['auto'][1]], color = 'muted', dash = (0.8, 1.3))
         ax.plot(times, trace, color = 'ink', lw = 1, label = f'm/z {d["mz"]:.4f}, z = {d["charge"] * self.sign}')
         for o in d['others']:
             ax.plot(times, o['trace'], color = 'a1' if o['added'] else _gray(ax, '#b8b0c0'), dash = None if o['added'] else (3.0, 1.3), lw = 0.8,
                     label = f'{o.get("ion") or "z = " + str(o["charge"] * self.sign)} (m/z {o["mz"]:.2f}): ' + ('added' if o['added'] else 'not added') + (f', r {o["r"]:.2f}' if o['r'] is not None else ', flat'))
-        ax.axvline(d['rt'], color = 'b1', dash = (0.8, 1.3), label = 'Peak RT')
+        ax.axvline(d['rt'], color = 'b1', dash = (0.8, 1.3), label = named('Peak RT'))
         ax.set_xlim(times[0], times[-1]) if len(times) > 1 else None
         ax.set_xlabel('Retention time (min)')
         ax.set_ylabel('Intensity')
@@ -2179,6 +2206,7 @@ class QuantPanel(QWidget):
         scan_ax.set_xlabel('m/z (shaded: isotope windows summed)')
         self.chart.canvas.span = lambda lo, hi: self.select(k, lo, hi)
         self.chart.canvas.draw_idle()
+        return figure
 
     def select(self, k, lo, hi):
         times = self.records[k]['times']
@@ -2190,9 +2218,13 @@ class QuantPanel(QWidget):
 
 class _WheelGuard(QObject):
     """Installed on the application: the wheel over a combo or spin box scrolls what they sit in and never changes their value, which changed settings unnoticed while
-    scrolling past them; their open lists (widgets of their own), arrows, clicks, and typing work as before"""
+    scrolling past them; their open lists (widgets of their own), arrows, clicks, and typing work as before. A combo's list opens as wide as its longest choice"""
 
     def eventFilter(self, watched, event):
+        # A list that drops down (combobox-popup 0) is only as wide as its box, which cut long choices and run names short; set before a click or key opens it
+        if event.type() in (QEvent.MouseButtonPress, QEvent.KeyPress) and isinstance(watched, QComboBox):
+            view = watched.view()
+            view.setMinimumWidth(view.sizeHintForColumn(0) + 2 * view.frameWidth() + (view.verticalScrollBar().sizeHint().width() if watched.count() > watched.maxVisibleItems() else 0))
         if event.type() == QEvent.Wheel and isinstance(watched, (QComboBox, QSpinBox, QDoubleSpinBox)):
             # Ignored and filtered: Qt then offers the event to the parent widgets, up to the scroll area
             event.ignore()
@@ -2949,8 +2981,10 @@ class ResultsView(QWidget):
         self.ms3_tab.addWidget(self.ms3_panel.fragments)
         self.ms3_tab.setSizes([320, 120])
         self.map, self.across, self.quant = ChartView(palette = PALETTE), ChartView(palette = PALETTE), QuantPanel()
-        # a right click saves or edits either chart, in any format viscose writes
+        # a right click saves or edits either chart, in any format viscose writes; the map drawn again on a light page (in a dark window, its grays were the
+        # dark page's)
         self.map.file, self.across.file = lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'glycan_map.png'), lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'across_runs.png')
+        self.map.export = lambda: self.draw_map(vc.Figure(self.map.figure.width / 72, self.map.figure.height / 72, PALETTE))
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self.spectrum, 'MS2 spectrum')
@@ -3582,8 +3616,10 @@ class ResultsView(QWidget):
         if key[1] is True and any(self.alternatives.item(i).data(Qt.UserRole) == key[0] for i in range(self.alternatives.count())):
             self.update_alternative_icons()
 
-    def draw_map(self):
-        df, figure = self.frame, self.map.new_figure()
+    def draw_map(self, figure = None):
+        """Draws the glycan map in the window, or into figure (a file's); gives the figure"""
+        shown = figure is None
+        df, figure = self.frame, self.map.new_figure() if shown else figure
         features = self.dataset.currentData() == FEATURES
 
         def chromatogram(table):
@@ -3624,10 +3660,9 @@ class ResultsView(QWidget):
             ax.scatter(df['RT'].values[known], df['m/z'].values[known], s = size[known], c = color[known], edge = ('paper', 0.5), alpha = 0.9)
             # A number of runs: whole numbers only (it was labeled 1.2, 1.4, ..., or 0.925 to 1.075 when every feature had MS2 in one run)
             ax.colorbar(color_label, integer = self.dataset.currentData() == FEATURES)
-        self.map_points = Target(ax, df['RT'].values, df['m/z'].values, radius = 4.0)
+        points, chromatogram = Target(ax, df['RT'].values, df['m/z'].values, radius = 4.0), None
         ax.set_xlabel('Retention time (min)')
         ax.set_ylabel('m/z')
-        self.map_chromatogram = None
         if traces:
             # Above the map on its time axis. A feature table's runs at their own retention times (before alignment), where their drift shows, each scaled to
             # its highest point, as runs differ in loading and spray (one run 10x another's left it flat); up to four told apart by shade and named. The title
@@ -3656,8 +3691,11 @@ class ResultsView(QWidget):
             if features and named:
                 top.legend('right')
             if not features:
-                self.map_chromatogram = (top, traces[0][1], traces[0][2])
-        self.map.canvas.draw_idle()
+                chromatogram = (top, traces[0][1], traces[0][2])
+        if shown:
+            self.map_points, self.map_chromatogram = points, chromatogram
+            self.map.canvas.draw_idle()
+        return figure
 
     def map_pressed(self, event):
         hit, info = self.map_points.contains(event) if self.map_points is not None else (False, None)
@@ -3709,6 +3747,9 @@ class ResultsView(QWidget):
         targets = [(self.frame, self.row)] + ([(self.payload['tables'][run][0], r) for run, r in self.matched_rows(self.row).items()]
                                              if self.dataset.currentData() == FEATURES else [])
         for df, row in targets:
+            # (a table without any structure, such as one of a transition list's compositions only, holds its structure column as numbers)
+            if df['top1_pred'].dtype.kind == 'f':
+                df['top1_pred'] = df['top1_pred'].astype(object)
             # (an edited integration stays noted)
             df.loc[df.index[row], ['top1_pred', 'curation']] = [structure, '; '.join([how] + (['area edited'] if 'area edited' in str(df['curation'].iat[row]).split('; ') else []))]
             # The pipeline's supporting peaks and confidence were those of the old structure; one assigned by hand has none (the spectrum panel shows its
@@ -3734,6 +3775,10 @@ class ResultsView(QWidget):
             from glycowork.motif.tokenization import glycan_to_composition
         try:
             structure = canonicalize_iupac(text.strip())
+            # glycowork hands a structure with an unclosed or a stray parenthesis back unchanged ('Gal(b1-3'), which went into the table, its exports, and the
+            # spectrum's annotation
+            if structure.count('(') != structure.count(')') or structure.count('[') != structure.count(']') or structure.endswith((')', ']')):
+                raise ValueError('its parentheses or brackets do not pair up')
             # Like the pipeline's structures, reduced glycans go without -ol, since the experiment's reducing end already says so
             structure = structure[:-3] if structure.endswith('-ol') and self.payload['settings'].get('modification') in ('reduced', 'reduced_D') else structure
             composition = glycan_to_composition(structure)
@@ -3841,8 +3886,7 @@ class ResultsView(QWidget):
         elif path.lower().endswith('.csv'):
             df.to_csv(path, index = False)
         else:
-            # (openpyxl writes text as text; xlsxwriter, which pandas takes where installed, turns the references into hyperlinks and leaves a cell empty where they are longer than Excel's 255 characters for a link)
-            df.map(lambda v: str(v) if isinstance(v, (list, tuple, dict, set)) else v).to_excel(path, index = False, engine = 'openpyxl')
+            write_excel(df.map(lambda v: str(v) if isinstance(v, (list, tuple, dict, set)) else v), path)
 
     def export_table(self):
         label = self.dataset.currentData()
@@ -4877,18 +4921,18 @@ class CompareTab(QWidget):
                     table.to_csv(os.path.splitext(path)[0] + '_' + re.sub(r'[^\w.-]+', '_', name) + '.csv', index = False)
             else:
                 # with the post-hoc tests and the abundances compared, so the numbers can be followed up
-                with pd.ExcelWriter(path) as writer:
-                    result['table'].to_excel(writer, sheet_name = 'Comparison', index = False)
+                with pd.ExcelWriter(path, engine = 'openpyxl') as writer:
+                    write_excel(result['table'], writer, 'Comparison')
                     if posthoc is not None:
-                        posthoc.to_excel(writer, sheet_name = 'Post-hoc tests', index = False)
+                        write_excel(posthoc, writer, 'Post-hoc tests')
                     # (a sheet name holds up to 31 characters, none of []:*?/\)
                     for k, (name, table) in enumerate(pairwise.items(), 1):
                         sheet = re.sub(r'[][:*?/\\]', '_', name)[:31]
-                        table.to_excel(writer, sheet_name = sheet if sheet not in writer.sheets else f'{sheet[:29 - len(str(k))]} {k}', index = False)
-                    result['values'].rename_axis('Motif' if result['motifs'] else 'Glycan').to_excel(writer, sheet_name = 'Abundances (%)')
+                        write_excel(table, writer, sheet if sheet not in writer.sheets else f'{sheet[:29 - len(str(k))]} {k}')
+                    write_excel(result['values'].rename_axis('Motif' if result['motifs'] else 'Glycan'), writer, 'Abundances (%)', index = True)
                     covariates = result.get('covariates', {})  # comparisons saved before covariates have none
-                    pd.DataFrame([(run, g, *(v.get(run) for v in covariates.values())) for g, runs in result['members'].items() for run in runs],
-                                 columns = ['Run', 'Group', *covariates]).to_excel(writer, sheet_name = 'Groups', index = False)
+                    write_excel(pd.DataFrame([(run, g, *(v.get(run) for v in covariates.values())) for g, runs in result['members'].items() for run in runs],
+                                             columns = ['Run', 'Group', *covariates]), writer, 'Groups')
             self.status.emit(f'Exported {os.path.basename(path)}')
         except Exception as error:
             QMessageBox.critical(self, 'Export', f'Could not write {path}:\n{error}')
@@ -5840,7 +5884,7 @@ class MainWindow(QMainWindow):
         try:
             # Written next to it first: a failed write (a full disk) would leave a truncated file in place of the results saved before
             with open(path + '.part', 'wb') as file:
-                pickle.dump(self.results.session, file)
+                _SessionPickler(file).dump(self.results.session)
             os.replace(path + '.part', path)
         except OSError as error:
             # A folder without write access or a full disk is no crash; returning False keeps the window (and the curation) open
@@ -5899,7 +5943,9 @@ class MainWindow(QMainWindow):
             with open(path, 'rb') as file:
                 payload = _SessionUnpickler(file).load()
         except Exception as error:
-            QMessageBox.critical(self, 'Open results', f'Could not read {path}:\n{error}')
+            # (pandas before 3 cannot read the text columns pandas 3 saves: 2.2 fails on their dtype, 2.3 names every value of the column)
+            newer = int(pd.__version__.split('.')[0]) < 3 and 'StringDtype' in str(error)
+            QMessageBox.critical(self, 'Open results', f'{os.path.basename(path)} was saved with a newer pandas; update pandas or open it with the installation that saved it.' if newer else f'Could not read {path}:\n{error}')
             return
         self.results.set_results(payload)
         self.compare.set_session(self.results.session)

@@ -1667,6 +1667,14 @@ def test_mzxml_without_ms2_or_rt(tmp_path):
         process_mzXML_stack(path)
 
 
+def test_wrap_inference_refuses_dia_runs():
+    # A data-independent run's window centers name none of the precursors fragmented together, so it ran to an empty result that read as wrong settings
+    spectra = pd.DataFrame({'m/z': [550.0], 'RT': [10.0], 'peak_d': [{204.09: 100.0}]})
+    spectra.attrs.update(name = 'dia.raw', acquisition = 'DIA')
+    with pytest.raises(ValueError, match = 'dia.raw is a data-independent'):
+        wrap_inference(spectra, 'N')
+
+
 def test_exactive_mzxml(tmp_path):
     # msconvert writes a Q Exactive's mzXML without filter lines and names only its quadrupole as analyzer; the model names the orbitrap, so the survey
     # scans count as accurate MS1 (read as an unknown analyzer, candidates were matched at 0.5 Da, where [M+H]+ readings took the [M+NH4]+ ions)
@@ -2386,6 +2394,13 @@ def test_agilent_mgf(tmp_path):
                             '204.0867 500\n366.1395 300\n528.1923 100\nEND IONS\n' for i, rt in enumerate([15.28, 15.39, 16.04, 16.16])))
     df = load_spectra_filepath(str(path))
     assert df.attrs['detected_trap'] == 'other' and df.attrs['detected_ms1_trap'] == 'tof' and df['intensity'].isna().all()
+    # without SCANS, the title gives the scan (msconvert leaves the charge empty where it has none), and the run where one MGF merges several (TPP-style titles)
+    assert df['scan'].tolist() == [0, 1, 2, 3] and 'source_run' not in df
+    merged = tmp_path / 'merged.mgf'
+    merged.write_text(''.join(f'BEGIN IONS\nTITLE=0{1 + i % 2}_fraction.{100 + i}.{100 + i}.3 (intensity=1)\nRTINSECONDS=600\nPEPMASS=642.9155\nCHARGE=3+\n204.0867 500\nEND IONS\n'
+                          for i in range(4)))
+    loaded = load_spectra_filepath(str(merged))
+    assert loaded['scan'].tolist() == [100, 101, 102, 103] and loaded['source_run'].tolist() == ['01_fraction', '02_fraction'] * 2
     # wrap_inference sets missing intensities to 0 before condensing
     assert condense_dataframe(df.assign(intensity = 0))['num_spectra'].tolist() == [2, 2]
 
@@ -2738,6 +2753,21 @@ def test_mass_spec_helpers_from_glycopeptide_search():
     near = lambda mz: peaks[min(peaks, key = lambda m: abs(m - mz))]
     assert len(peaks) == 3 and np.isclose(near(204.0867), 350 / 3) and np.isclose(near(300.0), 350 / 18) and np.isclose(near(400.0), 350 / 9)
     assert consensus_spectra(df.iloc[3:]).empty
+    # the runs of a merged MGF (source_run) stay apart, and spectra without scan numbers (an MGF whose titles name none) pair and average in the file's order
+    assert consensus_spectra(df.assign(source_run = ['a', 'b'] * 3))['consensus_scans'].tolist() == ['1;3']
+    unnumbered = df.assign(scan = None)
+    paired, unpaired = pair_spectra(df), pair_spectra(unnumbered)
+    assert unpaired['peak_d'].tolist() == paired['peak_d'].tolist() and unpaired['scan'].isna().all() and consensus_spectra(unnumbered)['consensus_scans'].tolist() == ['']
+    # a frame of peak arrays (load_spectra_filepath's peak_arrays) pairs and averages as its peak dictionaries do, its peaks as arrays
+    as_arrays = lambda frame: frame.assign(peak_mz = [np.array(list(p)) for p in frame['peak_d']], peak_int = [np.array(list(p.values())) for p in frame['peak_d']]).drop(columns = 'peak_d')
+    as_dicts = lambda frame, pre = '': [dict(zip(m, i)) if isinstance(m, np.ndarray) else m for m, i in zip(frame[f'{pre}peak_mz'], frame[f'{pre}peak_int'])]
+    assert as_dicts(consensus_spectra(as_arrays(df))) == found['peak_d'].tolist()
+    pairs = pd.DataFrame({'scan': [1, 2, 3, 4], 'm/z': [500.0, 500.001, 500.0, 500.001], 'precursor_charge': [2] * 4, 'RT': [10.0, 10.01, 10.2, 10.21],
+                          'activation': ['HCD', 'EThcD'] * 2, 'analyzer': ['orbitrap'] * 4, 'peak_d': [{1.0: 1.0}, {2.0: 2.0}, {1.0: 3.0}, {2.0: 4.0}]})
+    paired, paired_arrays = pair_spectra(pairs), pair_spectra(as_arrays(pairs))
+    assert as_dicts(paired_arrays, 'paired_') == paired['paired_peak_d'].tolist() and as_dicts(consensus_spectra(paired_arrays), 'paired_') == consensus_spectra(paired)['paired_peak_d'].tolist()
+    stepped = pair_spectra(as_arrays(pairs.assign(activation = 'HCD', collision_energy = [30.0, 20.0] * 2)))
+    assert as_dicts(stepped, 'stepped_') == [{2.0: 2.0}, {2.0: 4.0}] and pd.isna(consensus_spectra(stepped.assign(stepped_peak_mz = [np.nan, stepped['stepped_peak_mz'].iat[1]]))['stepped_peak_mz'].iat[0])
 
 
 def test_core_fucose_ratio():
@@ -2836,6 +2866,9 @@ def test_cc_survey_scans(tmp_path, monkeypatch):
             cc = extract_spectra(str(source), str(tmp_path / 'run.cc'), 'cc')
         back = load_spectra_filepath(cc, extract_ms1 = True)
         assert len(back) == spectra and len(back.attrs['ms1'][0]) == scans and back.attrs['ms1'][3][-1] == scans
+        # read as peak arrays, the same peaks, and none for the run of survey scans alone
+        arrays = load_spectra_filepath(cc, peak_arrays = True)
+        assert len(arrays) == spectra and [dict(zip(m.tolist(), i.tolist())) for m, i in zip(arrays['peak_mz'], arrays['peak_int'])] == back['peak_d'].tolist()
 
 
 def test_rescore_psms():

@@ -657,6 +657,8 @@ def test_candycrumbs_ambiguous_linkage_names(glycan):
     assert all(abs(get_fragment_mass(glycan, list(name)) - m.pop()) < 1e-4 for name, m in masses.items() if name[0][:1].isdigit())
     if glycan.startswith('Fuc'):
         assert {('03A_2_Alpha_Beta',), ('03A_2_Alpha_Alpha',)} <= set(masses) and ('03A_2_Alpha',) not in masses
+        # a lost chain that does not run through the cross-ring's residue names no fragment of this glycan
+        assert get_fragment_mass(glycan, '03A_1_Alpha_Beta') is None
 
 
 @pytest.mark.parametrize('modification', ['reduced', 'unreduced', '2AA', '2AB', 'procainamide', 'PA'])
@@ -837,6 +839,7 @@ def test_dimethyl_labels():
     assert build_glycopeptide_input('VTGGIFSVTK', 'K10(TMT6plex)')['peptide'] == 'VTGGIFSVTk'
     assert build_glycopeptide_input('VTGGIFSVTK', 'K10(TMTpro)')['peptide'] == 'VTGGIFSVTg' and peptide_to_glycowork('SAPg') == 'SAPK[TMTpro]'
     assert abs(AA_masses['g'] - AA_masses['K'] - 304.207146) < 1e-5
+    assert build_glycopeptide_input('NGWK', 'W3(Dioxidation)')['peptide'] == 'NGfK' and peptide_to_glycowork('NGf') == 'NGW[Dioxidation]' and abs(AA_masses['f'] - AA_masses['W'] - 31.98983) < 1e-5
     assert abs(composition_to_mass({'HexNAc': 1}, peptide = peptide_to_glycowork('VTGGIFSVTo')) - composition_to_mass({'HexNAc': 1}, peptide = 'VTGGIFSVTK') - light['o']) < 1e-6
     # every y ion holds the C-terminal Lys and its label, and with a labeled N-terminus every b ion holds that label
     seq, nterm = 'VTGGIFSVTo', peptide_modification_mass('Dimethyl:2H(4)')

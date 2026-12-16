@@ -179,11 +179,12 @@ class CandyCrunchCNN:
             x = norm_conv(h, f'{k}.ln3', f'{k}.conv_out', residual = x)
         if cnn2:
             # Adaptive max pooling to 102 windows [floor(i L / 102), ceil((i + 1) L / 102)) of the L = 2048 bins, 21 or 22 bins wide: each window's
-            # maximum is picked from the running maxima of both widths
+            # bins are gathered (a 21-bin window's last one twice, which leaves its maximum) and maximized, as running maxima of both widths computed
+            # every window to keep 102
             starts, ends = np.arange(102) * 2048 // 102, -(-(np.arange(102) + 1) * 2048 // 102)
-            picks = np.where(ends - starts == 21, starts, 2048 - 21 + 1 + starts)
-            x = node('Concat', [node('MaxPool', [x], kernel_shape = [21]), node('MaxPool', [x], kernel_shape = [22])], axis = 2)
-            x = norm(lin(node('Flatten', [node('Gather', [x, const('pool_picks', picks, 7)], axis = 2)]), 'fc1.0'), 'fc1.1')
+            picks = np.minimum(starts[:, None] + np.arange(22), ends[:, None] - 1).ravel()
+            x = node('Reshape', [node('Gather', [x, const('pool_picks', picks, 7)], axis = 2), const('pool_shape', np.array([0, 0, 102, 22]), 7)])
+            x = norm(lin(node('Flatten', [node('ReduceMax', [x], axes = [3], keepdims = 0)]), 'fc1.0'), 'fc1.1')
         else:
             x = act(lin(node('Flatten', [node('MaxPool', [x], kernel_shape = [20], strides = [20])]), 'fc1'))
         # The spectrum's features end the encoder graph; the head graph takes them as its input 'features'
@@ -300,5 +301,8 @@ class CandyCrunchCNN:
             options.intra_op_num_threads = _threads
             # The encoder's and the head's sessions run in turn: a pool spinning after its run would take the cores from the other
             options.add_session_config_entry('session.intra_op.allow_spinning', '0')
+            # The encoder's buffers come from the arena as its run needs them: planned ahead for the whole run (memory pattern), they held about 130 MB
+            # more, at the same speed
+            options.enable_mem_pattern = graph != 'encode'
             self.session[graph] = ((os.getpid(), _threads), ort.InferenceSession(self.onnx[graph], options, providers = ['CPUExecutionProvider']))
         return np.concatenate([self.session[graph][1].run(None, {k: v[i:i + step] for k, v in inputs.items()})[0] for i in range(0, n, step)])
