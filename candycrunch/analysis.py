@@ -130,17 +130,11 @@ TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j
                        'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)'), 'p': ('Q', 'Gln->pyro-Glu'),
                        'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'f': ('W', 'Dioxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl'),
                        'g': ('K', 'TMTpro')}
-# The isotope-coded dimethyl labels, the diethyl labels, pyro-carbamidomethyl Cys, and AEBS by their masses, and Dioxidation (N-formylkynurenine on Trp) by its formula, for
-# a glycowork that does not name them in PEPTIDE_MODIFICATIONS yet (1.12.1)
-LABEL_MASSES = {'Dimethyl:2H(4)': '+32.056407', 'Dimethyl:2H(4)13C(2)': '+34.063117', 'Dimethyl:2H(6)13C(2)': '+36.07567', 'Diethyl': '+56.0626',
-                'Diethyl:13C(4)': '+60.076021', 'Pyro-carbamidomethyl': '+39.994915', 'AEBS': '+183.035399', 'Dioxidation': '+O2'}
-
-
 def peptide_modification_mass(modification):
     """Mass of a peptide modification: a number, or its Unimod name in glycowork's PEPTIDE_MODIFICATIONS (e.g., 'Carbamidomethyl')"""
     if isinstance(modification, (int, float)):
         return float(modification)
-    value = PEPTIDE_MODIFICATIONS.get(modification, LABEL_MASSES.get(modification))
+    value = PEPTIDE_MODIFICATIONS.get(modification)
     if value is None:
         raise ValueError(f"No peptide modification {modification!r}; give a mass or a Unimod name of glycowork's PEPTIDE_MODIFICATIONS, e.g., 'Carbamidomethyl'")
     return float(value) if re.fullmatch(r'[+-]\d*\.?\d+', value) else calculate_adduct_mass(value)
@@ -2688,7 +2682,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
 
 def peptide_to_glycowork(peptide):
     """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, f, g, h, j, k, m, n, o, p, q, r, u, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
-    and formulas; a label the installed glycowork does not name (LABEL_MASSES) is written as its signed mass, which glycowork reads too\n
+    and formulas\n
     | Arguments:
     | :-
     | peptide (string): amino acid sequence, e.g., 'NcSK'\n
@@ -2696,7 +2690,7 @@ def peptide_to_glycowork(peptide):
     | :-
     | Returns the peptide with named modifications, e.g., 'NC[Carbamidomethyl]SK', for composition_to_mass, glycan_to_mass or get_formula(..., peptide = ...)
     """
-    return ''.join(f'{TOKEN_MODIFICATIONS[aa][0]}[{name if (name := TOKEN_MODIFICATIONS[aa][1]) in PEPTIDE_MODIFICATIONS else LABEL_MASSES[name]}]'
+    return ''.join(f'{TOKEN_MODIFICATIONS[aa][0]}[{TOKEN_MODIFICATIONS[aa][1]}]'
                    if aa in TOKEN_MODIFICATIONS else aa for aa in peptide)
 
 

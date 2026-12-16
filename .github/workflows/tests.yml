@@ -61,4 +61,25 @@ jobs:
       with:
         files: ./coverage.xml
         token: ${{ secrets.CODECOV_TOKEN }}
+
+  # The tests above take glycowork from its dev branch, while a release installs from PyPI alone (the PyPI upload on 3.11, the desktop app on 3.12, the
+  # web app on Pyodide's 3.14), so this resolves the package as each of them does: it fails while main needs something PyPI does not have yet
+  pypi-install:
+    runs-on: ubuntu-24.04
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.11'
+
+    - name: Check that CandyCrunch installs from PyPI's releases
+      run: |
+        python -m pip install --upgrade pip
+        pip wheel --no-deps --wheel-dir dist .
+        wheel=$(ls dist/candycrunch-*.whl)
+        pip install --dry-run --ignore-installed "$wheel[gui]"
+        pip install --dry-run --ignore-installed --only-binary :all: --python-version 3.12 "$wheel[gui]" "onnxruntime>=1.30"
+        pip install --dry-run --ignore-installed --only-binary :all: --python-version 3.14 "$wheel"
     
