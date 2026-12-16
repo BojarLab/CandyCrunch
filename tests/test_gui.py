@@ -302,6 +302,83 @@ def test_gui_wheel_scrolls_past_settings(app):
     app.removeEventFilter(guard)
 
 
+def test_gui_setting_names_show_their_tooltips(app):
+    from PySide6.QtCore import QEvent, QPoint
+    from PySide6.QtGui import QHelpEvent
+    from PySide6.QtWidgets import QToolTip, QFormLayout, QCheckBox
+    from candycrunch import gui
+    guard, panel = gui._WheelGuard(), gui.SettingsPanel()
+    panel.advanced_toggle.setChecked(True)
+    panel.show()
+    tip = lambda widget: guard.eventFilter(widget, QHelpEvent(QEvent.ToolTip, QPoint(5, 5), widget.mapToGlobal(QPoint(5, 5))))
+    # A setting's name shows the tooltip of its box (testers hovered the names, which showed nothing), a long one wrapped, a short one of a box as Qt shows it
+    label = panel.advanced_form.labelForField(panel.inputs['crumbs_thresh'])
+    assert tip(label) and QToolTip.text().startswith('<p>') and 'fragment score' in QToolTip.text()
+    assert tip(panel.inputs['crumbs_thresh']) and not tip(panel.charge)
+    assert tip(panel.sample_form.labelForField(panel.charge)) and 'precursor charge' in QToolTip.text()
+    # and every named setting and every checkbox has one
+    for form in (panel.sample_form, panel.advanced_form):
+        for row in range(form.rowCount()):
+            label, field = form.itemAt(row, QFormLayout.LabelRole), form.itemAt(row, QFormLayout.FieldRole) or form.itemAt(row, QFormLayout.SpanningRole)
+            widget = field.widget() if field is not None else None
+            if widget is not None and (isinstance(widget, QCheckBox) or label is not None and label.widget().text()):
+                assert widget.toolTip(), label.widget().text() if label is not None else widget.text()
+    panel.hide()
+    QToolTip.hideText()
+
+
+def test_gui_chromatogram_click_shows_its_peak(app):
+    from types import SimpleNamespace
+    from candycrunch import gui
+    import numpy as np
+    # One ion's chromatogram with three peaks: isomers reported at 11 and 12 min, and a peak at 13 min that no row reports
+    times = np.arange(10, 14, 0.02, dtype = np.float32)
+    trace = sum(h * np.exp(-0.5 * ((times - c) / 0.08) ** 2) for c, h in ((11.0, 3e5), (12.0, 1e5), (13.0, 5e4))).astype(np.float32)
+
+    def record(apex):
+        left, right = int(np.searchsorted(times, apex - 0.3)), int(np.searchsorted(times, apex + 0.3))
+        return [{'mz': 530.2, 'charge': 1, 'rt': apex, 'times': times, 'trace': trace, 'left': left, 'apex': int(np.searchsorted(times, apex)), 'right': right,
+                 'baseline': 0.0, 'area': 1e5, 'others': [], 'scale': 1.0, 'windows': [(530.2 - 0.25 + i, 530.2 + 0.25 + i) for i in range(4)],
+                 'scan': (np.array([530.2, 531.2]), np.array([3e5, 1.5e5]))}]
+
+    structures, composition = ['Fuc(a1-2)Gal(b1-3)GalNAc', 'Gal(b1-3)[Fuc(a1-6)]GalNAc'], {'Hex': 1, 'HexNAc': 1, 'dHex': 1}
+    table = lambda xic: (pd.DataFrame({'top1_pred': structures, 'predictions': [[(s, 0.8)] for s in structures], 'composition': [composition] * 2, 'num_spectra': [5, 3],
+                                       'charge': [-1, -1], 'RT': [11.0, 12.0], 'rel_abundance': [75.0, 25.0], 'evidence': ['ms2', 'ms2'], 'notes': ['', ''],
+                                       'ppm_error': [2.0, 3.0], 'GlyTouCan_ID': ['', '']}, index = pd.Index([530.2, 530.2], name = 'm/z')).assign(**({'xic': xic} if xic else {})),
+                         [{384.15: 100.0}, {384.15: 80.0}])
+    features = pd.DataFrame({'top1_pred': structures, 'm/z': [530.2, 530.2], 'RT': [11.0, 12.0], 'charge': [-1, -1], 'composition': [composition] * 2, 'GlyTouCan_ID': ['', ''],
+                             'n_files_ms2': [2, 2], 'a': [75.0, 25.0], 'b': [75.0, 25.0], 'evidence_a': ['ms2', 'ms2'], 'evidence_b': ['ms2', 'ms2']})
+    view, messages = gui.ResultsView(gui.GlycanImages()), []
+    view.resize(1200, 800)
+    view.show()
+    view.status.connect(messages.append)
+    view.set_results({'files': ['a.mzML', 'b.mzML'], 'settings': dict(gui.DEFAULTS), 'tables': {'a': table([record(11.0), record(12.0)]), 'b': table(None)}, 'features': features})
+    view.tabs.setCurrentWidget(view.quant)
+    view.dataset.setCurrentIndex(view.dataset.findData('a'))
+    view.select_row(0)
+    assert view.quant_source == ('a', 0) and 'click another peak' in view.quant.summary.text()
+    # A click on the chromatogram, at its RT in the chromatogram's axes, shows the row of the peak clicked
+    canvas = view.quant.chart.canvas
+    canvas.grab()
+    canvas.figure.layout()
+    x, y = canvas.figure.axes[0].page(12.03, 5e4)
+    view.quant.pick(SimpleNamespace(x = x, y = y))
+    assert view.row == 1 and view.quant_source == ('a', 1)
+    # The peak shown says so, and a peak that no row reports is named in the status line
+    view.quant.picked.emit(0, 11.98)
+    assert view.row == 1 and 'the one shown' in messages[-1]
+    view.quant.picked.emit(0, 13.0)
+    assert view.row == 1 and 'No glycan peak of a' in messages[-1] and '13.00' in messages[-1]
+    # In the feature table it shows the peak's feature, with Quantification still on the run clicked
+    view.dataset.setCurrentIndex(view.dataset.findData(gui.FEATURES))
+    view.select_row(int(np.flatnonzero(view.frame['top1_pred'] == structures[0])[0]))
+    assert view.quant_source == ('a', 0)
+    view.quant.picked.emit(0, 12.0)
+    assert view.frame['top1_pred'].iat[view.row] == structures[1] and view.quant_source == ('a', 1)
+    view.hide()
+
+
+
 def test_gui_results_curation(app, tmp_path, monkeypatch):
     from candycrunch import gui
     df = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc', 'Fuc(a1-2)Gal(b1-3)GalNAc'],
@@ -1324,7 +1401,7 @@ def test_gui_whats_new(app, tmp_path, monkeypatch):
     gui.MainWindow.whats_new(window, asked = True)
     assert shown[2] == ('This is CandyCrunch 1.0.2', gui._release_notes('1.0.2', '0')) and window.store.value('notes_seen') == '1.0.1'
     # Update shows what's new first: Later keeps the version, Update now downloads and counts the notes as shown
-    window.update_path, window.update_notes, window.update_button = None, ('1.0.3', 'notes'), QtWidgets.QPushButton()
+    window.update_ready, window.update_notes, window.update_button = False, ('1.0.3', 'notes'), QtWidgets.QPushButton()
     window.notes_dialog = lambda heading, notes, install = False: shown.append((heading, install)) and False
     gui.MainWindow.install_update(window)
     assert shown[3] == ('CandyCrunch 1.0.3 is out (this is 1.0.2)', True) and window.update_button.isEnabled() and window.store.value('notes_seen') == '1.0.1'
@@ -1345,69 +1422,51 @@ def test_gui_whats_new(app, tmp_path, monkeypatch):
     assert seen[0].startswith('CandyCrunch 1.0.2\nDecember 3, 2026\nGeneral\nChangelogs in the app') and '#' not in seen[0]
 
 
-def test_gui_macos_update(app, tmp_path, monkeypatch):
-    # The macOS app downloads the release's disk image, unpacks the new app from it while running, and swaps it in once its window has closed; where its
-    # folder takes no new version, it opens the disk image instead
-    import io
-    import shutil
-    import subprocess
-    from pathlib import Path
+def test_gui_velopack_update(app, monkeypatch):
+    # The app Velopack installed asks it for a newer release, downloads only what changed while the button shows the progress, and once its window has
+    # closed Velopack puts the new version in place; a failed download offers a retry, and an app Velopack did not install says how it is updated
     from types import SimpleNamespace
     from candycrunch import gui
-    bundle = tmp_path / 'Applications' / 'CandyCrunch.app'
-    (bundle / 'Contents' / 'MacOS').mkdir(parents = True)
-    (bundle / 'Contents' / 'MacOS' / 'CandyCrunch').write_text('old')
-    (tmp_path / 'tmp').mkdir()
-    runs, opened, emitted = [], [], []
+    applied, found, checked, progress, downloaded, told = [], [], [], [], [], []
 
-    def run(command, check = False, capture_output = False):
-        runs.append(command[:2])
-        if command[0] == 'ditto':
-            if ditto_fails:
-                raise subprocess.CalledProcessError(1, command)
-            shutil.copytree(bundle, command[2])
-            (Path(command[2]) / 'Contents' / 'MacOS' / 'CandyCrunch').write_text('new')
+    class Manager:
+        def check_for_updates(self):
+            return SimpleNamespace(TargetFullRelease = SimpleNamespace(Version = '1.0.7')) if newer else None
 
-    class Response(io.BytesIO):
-        headers = {'Content-Length': '9'}
+        def download_updates(self, update, callback):
+            if offline:
+                raise OSError('no network')
+            callback(50)
+            callback(100)
 
-    monkeypatch.setattr(gui, 'sys', SimpleNamespace(platform = 'darwin', executable = str(bundle / 'Contents' / 'MacOS' / 'CandyCrunch')))
+        def wait_exit_then_apply_updates(self, update):
+            applied.append(update.TargetFullRelease.Version)
+
     monkeypatch.setattr(gui, 'threading', SimpleNamespace(Thread = lambda target, daemon: SimpleNamespace(start = target)))
-    monkeypatch.setattr(gui.tempfile, 'gettempdir', lambda: str(tmp_path / 'tmp'))
-    monkeypatch.setattr(gui.urllib.request, 'urlopen', lambda url, timeout: Response(b'disk image'))
-    monkeypatch.setattr(gui.subprocess, 'run', run)
-    monkeypatch.setattr(gui.subprocess, 'Popen', lambda command, **kwargs: opened.append(command))
-    for ditto_fails, writable in ((False, True), (True, True), (False, False)):
-        monkeypatch.setattr(gui.os, 'access', lambda path, mode: writable)
-        window = SimpleNamespace(update_path = None, update_notes = None, update_url = 'https://github.com/x/CandyCrunch-1.0.3-macOS.dmg', update_button = QtWidgets.QPushButton(),
-                                 update_progress = SimpleNamespace(emit = lambda percent: None), update_downloaded = SimpleNamespace(emit = emitted.append), close = lambda: True)
+    monkeypatch.setattr(gui, '_release_notes', lambda upto, after = None: '')
+    monkeypatch.setattr(gui, '__version__', '1.0.6')
+    monkeypatch.setattr(gui.QMessageBox, 'information', lambda parent, title, text: told.append(text))
+    for newer, offline in ((True, False), (True, True), (False, False)):
+        window = SimpleNamespace(updates = Manager(), update_info = None, update_ready = False, update_notes = None, update_button = QtWidgets.QPushButton(),
+                                 update_found = SimpleNamespace(emit = found.append), update_checked = SimpleNamespace(emit = checked.append),
+                                 update_progress = SimpleNamespace(emit = progress.append), update_downloaded = SimpleNamespace(emit = downloaded.append), close = lambda: closing)
+        gui.MainWindow.check_update(window, announce = True)
+        if not newer:
+            assert checked[-1] == 'CandyCrunch 1.0.6 is the newest version.' and window.update_info is None
+            continue
+        assert found[-1] == '1.0.7' and window.update_notes == ('1.0.7', '') and checked[-1].startswith('CandyCrunch 1.0.7 is out (this is 1.0.6)')
         gui.MainWindow.install_update(window)
-        gui.MainWindow.install_update(window)
-        dmg, staged = str(tmp_path / 'tmp' / 'CandyCrunch-1.0.3-macOS.dmg'), str(tmp_path / 'tmp' / 'CandyCrunch-1.0.3-macOS.app')
-        if writable and not ditto_fails:
-            # unpacked, the disk image gone; the swap waits for this process and gets the app's folder and the new app
-            assert runs[-3:] == [['hdiutil', 'attach'], ['ditto', runs[-2][1]], ['hdiutil', 'detach']] and window.update_path == staged and not gui.os.path.exists(dmg)
-            assert opened[-1][:2] == ['/bin/sh', '-c'] and opened[-1][3:] == ['sh', str(gui.os.getpid()), str(bundle), staged]
-            swap = opened[-1]
-        else:
-            # a failed unpack leaves nothing behind; either way the disk image opens
-            assert window.update_path == dmg and not gui.os.path.exists(staged) and opened[-1] == ['open', dmg]
-        assert emitted[-1] is True
-    # The swap itself: the new app in place and started, the old one gone; a new app that cannot move brings the old one back
-    monkeypatch.undo()
-    sh = shutil.which('sh')
-    if sh:
-        dead = subprocess.Popen([sh, '-c', 'exit 0'])
-        dead.wait()
-        for present in (True, False):
-            (bundle / 'Contents' / 'MacOS' / 'CandyCrunch').write_text('old')
-            shutil.rmtree(staged, ignore_errors = True)
-            if present:
-                shutil.copytree(bundle, staged)
-                (Path(staged) / 'Contents' / 'MacOS' / 'CandyCrunch').write_text('new')
-            subprocess.run([sh, '-c', swap[2], 'sh', str(dead.pid), str(bundle).replace('\\', '/'), staged.replace('\\', '/')], capture_output = True)
-            assert (bundle / 'Contents' / 'MacOS' / 'CandyCrunch').read_text() == ('new' if present else 'old')
-            assert not (bundle.parent / '.CandyCrunch.app.old').exists() and not gui.os.path.exists(staged)
+        assert window.update_button.text() == 'Downloading update…' and not window.update_button.isEnabled()
+        assert downloaded[-1] is window.update_ready is (not offline)
+        assert offline or progress[-2:] == [50, 100]
+        for closing in (False, True):
+            gui.MainWindow.install_update(window)
+        # applied only once the window closed, and never without the download
+        assert applied == ['1.0.7']
+    # Run from its Python package (or a build folder), the app has no updater
+    window.updates = None
+    gui.MainWindow.check_update(window, announce = True)
+    assert 'pip install --upgrade' in told[-1]
 
 
 def test_gui_report(app, tmp_path, monkeypatch):

@@ -9203,7 +9203,9 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                 'category_label': row['category_label'],
                 'GlyTouCan_ID': glytoucan_mapping.get(row['repr_top1'], ''),
                 'ppm_error': np.nan,
-                'notes': 'MS1 signal only; propagated from other files', **({'xic': [record]} if spectra else {})}
+                'notes': 'MS1 signal only; structure from the MS2 spectra of ' + ', '.join(sorted(row['present_in'])[:3]) + (
+                    f", and {len(row['present_in']) - 3} more run{'s' if len(row['present_in']) > 4 else ''}" if len(row['present_in']) > 3 else ''),
+                **({'xic': [record]} if spectra else {})}
                 for (_, row), area, apex_rt, record, k in
                 zip(missing.iterrows(), areas, apex_rts, details or [None] * len(missing), keep) if k]
             if gaps:

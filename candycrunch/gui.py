@@ -146,6 +146,12 @@ EXAMPLE_RUN = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'example_
 # without one, or if sending fails, a report opens as a prefilled GitHub issue instead
 REPORT_DSN = 'https://5ecf60f667f420d84bd6b3c8c4b437bd@o4512244953776128.ingest.de.sentry.io/4512244961837136'
 ISSUES_URL = 'https://github.com/BojarLab/CandyCrunch/issues/new'
+# The Windows and macOS apps are installed and updated by Velopack from the GitHub releases of this repository, which download only what changed
+UPDATE_SOURCE = 'https://github.com/BojarLab/CandyCrunch'
+# Where the Inno Setup installer of earlier CandyCrunch versions registered its installation, which the Velopack installation takes the place of
+INNO_UNINSTALL_KEY = r'Software\Microsoft\Windows\CurrentVersion\Uninstall\{4E1A620D-4376-4048-8BAC-5FA02B8EE921}_is1'
+# Runs that offer "Open with CandyCrunch" in Windows Explorer
+RUN_EXTENSIONS = ('.raw', '.wiff', '.mzML', '.mzXML', '.mzdata', '.mgf')
 # faulthandler writes native crashes and fatal Python errors of the window and the worker here; a process that ends cleanly removes its file
 CRASH_FILE = os.path.join(tempfile.gettempdir(), 'CandyCrunch-crash-{}-{}.txt')
 # faulthandler also logs the COM errors (0x8001....) that Windows and Qt raise and handle themselves (RPC_E_CANTCALLOUT_ININPUTSYNCCALL when a window
@@ -2071,6 +2077,8 @@ class QuantPanel(QWidget):
     chromatogram integrates another range"""
     # (integration, (left, right) as indices into its trace, or None for the pipeline's own range)
     edited = Signal(int, object)
+    # (integration, retention time clicked on its chromatogram)
+    picked = Signal(int, float)
 
     def __init__(self):
         super().__init__()
@@ -2114,6 +2122,8 @@ class QuantPanel(QWidget):
         layout.addWidget(self.stack, 1)
         self.ion.currentIndexChanged.connect(lambda: self.draw())
         self.automatic.clicked.connect(lambda: self.edited.emit(self.ion.currentIndex(), None))
+        # (a click without a drag on the chromatogram, whose first axes it is)
+        self.chart.canvas.pressed.connect(self.pick)
 
     def show_message(self, text):
         self.records = []
@@ -2150,8 +2160,11 @@ class QuantPanel(QWidget):
             added = ', '.join(f'{o.get("ion") or "z = " + str(o["charge"] * sign)}: {o["area"]:.3g}' for o in d['others'] if o['added']) or 'none'
             rows.append(f'<tr><td {cell}>m/z {d["mz"]:.4f}, z = {d["charge"] * sign}</td><td {cell}>{span}{" (edited)" if "auto" in d else ""}</td><td {cell}>{d["area"]:.3g}</td>'
                         f'<td style="padding-right:12px">{added}</td><td {cell}>{d["scale"]:.3f}</td><td {cell}>{part / (sum(parts) or 1):.0%}</td></tr>')
-        self.summary.setText((f'Abundance {abundance:.2f}% of the run, from ' if isinstance(abundance, float) and not np.isnan(abundance) else 'From ') +
-                             f'{"these integrations" if len(records) > 1 else "this integration"}; drag across the chromatogram to integrate another range'
+        # (a small peak's abundance with two significant digits, as 0.00% read as nothing found)
+        self.summary.setText((f'Abundance {abundance:.2f}% of the run, from ' if isinstance(abundance, float) and abundance >= 0.01 else f'Abundance {abundance:.2g}% of '
+                              'the run, from ' if isinstance(abundance, float) and abundance > 0 else 'From ') +
+                             f'{"these integrations" if len(records) > 1 else "this integration"}; drag across the chromatogram to integrate another range, or click '
+                             'another peak to show its row'
                              '<table cellspacing="0" cellpadding="1">' + ''.join(rows) + '</table>')
         self.stack.setCurrentWidget(self.chart)
         self.draw()
@@ -2208,6 +2221,11 @@ class QuantPanel(QWidget):
         self.chart.canvas.draw_idle()
         return figure
 
+    def pick(self, at):
+        k = self.ion.currentIndex()
+        if 0 <= k < len(self.records) and self.chart.canvas.figure.axes:
+            self.picked.emit(k, float(self.chart.canvas.figure.axes[0].data(at.x, at.y)[0]))
+
     def select(self, k, lo, hi):
         times = self.records[k]['times']
         left, right = int(np.searchsorted(times, lo)), int(np.searchsorted(times, hi, side = 'right')) - 1
@@ -2218,7 +2236,8 @@ class QuantPanel(QWidget):
 
 class _WheelGuard(QObject):
     """Installed on the application: the wheel over a combo or spin box scrolls what they sit in and never changes their value, which changed settings unnoticed while
-    scrolling past them; their open lists (widgets of their own), arrows, clicks, and typing work as before. A combo's list opens as wide as its longest choice"""
+    scrolling past them; their open lists (widgets of their own), arrows, clicks, and typing work as before. A combo's list opens as wide as its longest choice. A
+    setting's name shows the tooltip of its box, and a long tooltip wraps"""
 
     def eventFilter(self, watched, event):
         # A list that drops down (combobox-popup 0) is only as wide as its box, which cut long choices and run names short; set before a click or key opens it
@@ -2229,6 +2248,14 @@ class _WheelGuard(QObject):
             # Ignored and filtered: Qt then offers the event to the parent widgets, up to the scroll area
             event.ignore()
             return True
+        # People hover a setting's name, which QFormLayout makes a label with the box as its buddy, and plain text runs on in one line up to the screen's width
+        if event.type() == QEvent.ToolTip and isinstance(watched, QWidget):
+            buddy = watched.buddy() if isinstance(watched, QLabel) and not watched.toolTip() else None
+            tip = buddy.toolTip() if buddy is not None else watched.toolTip()
+            rich = tip.lstrip().startswith('<')
+            if tip and (buddy is not None or len(tip) > 100 and not rich):
+                QToolTip.showText(event.globalPos(), tip if rich else f'<p>{html.escape(tip)}</p>', watched)
+                return True
         return False
 
 
@@ -2285,9 +2312,12 @@ class SettingsPanel(QScrollArea):
         self.charge = _spin(1, 8, 1)
         self.charge.setToolTip('Highest absolute precursor charge considered for composition matching')
         self.inputs['modification'] = _combo(REDUCING_ENDS)
+        self.inputs['modification'].setToolTip('How the glycans\' reducing end was prepared: reduced to the alditol, left free, or labeled. It sets the masses of the '
+                                               'precursors and of the fragments that keep the reducing end; a run name that says it (e.g., 2AB) sets it when the run is added')
         self.inputs['mass_tag'] = _spin(-1000, 3000, 1, 4, ' Da')
         self.inputs['mass_tag'].setToolTip('Mass the reducing-end label adds to the free glycan')
         self.inputs['sample_prep'] = _combo(SAMPLE_PREPS)
+        self.inputs['sample_prep'].setToolTip('Derivatization of the whole glycan, which sets the masses of its precursors and fragments')
         self.sialic = _combo(SIALIC_DERIVATIZATIONS)
         self.sialic.setToolTip(SIALIC_TIP)
         self.adducts = QComboBox()
@@ -2296,6 +2326,8 @@ class SettingsPanel(QScrollArea):
         for box in (self.inputs['glycan_class'], self.inputs['modification'], self.inputs['sample_prep'], self.sialic, self.adducts):
             box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.inputs['lc'] = _combo(LCS)
+        self.inputs['lc'].setToolTip('Separation before MS, which the model takes as an input with the retention time (Other: e.g., HILIC). Direct infusion: no '
+                                     'retention times, so the spectra of each precursor are pooled into one peak, quantified by precursor intensities')
         self.inputs['trap'] = _combo(TRAPS)
         self.inputs['trap'].setToolTip('The analyzer that records the fragment spectra (MS2), e.g., Linear ion trap for orbitrap MS1 with ion-trap MS2. The survey scan (MS1) analyzer is not a setting; it is '
                                        'read from the file. Overridden by the instrument stored in the file (.raw, mzML, mzXML, other vendor formats, and CandyCrunch .cc or .xlsx)')
@@ -2394,10 +2426,15 @@ class SettingsPanel(QScrollArea):
         self.inputs['frag_num'] = _spin(1, 1000, 10)
         self.inputs['frag_num'].setToolTip('Number of top fragments reported per spectrum')
         self.inputs['supplement'] = QCheckBox('Impute biosynthetic intermediates')
+        self.inputs['supplement'].setToolTip('Builds the biosynthetic network of the run\'s glycans and assigns its intermediates missing from the results to the spectra '
+                                             'they fit')
         self.inputs['experimental'] = QCheckBox('Search databases for unexplained peaks')
+        self.inputs['experimental'].setToolTip('Peaks the model leaves without a structure get the database glycans of their mass (of the taxon below) as candidates')
         self.inputs['get_missing'] = QCheckBox('Keep peaks without a structure')
+        self.inputs['get_missing'].setToolTip('Also reports peaks whose mass fits a glycan composition but that have no structure, by their composition')
         self.inputs['taxonomy_level'] = QComboBox()
         self.inputs['taxonomy_level'].addItems(TAXONOMY_LEVELS)
+        self.inputs['taxonomy_level'].setToolTip('Taxonomic level of the taxon below, whose glycans supply candidate compositions and database structures')
         self.inputs['taxonomy_filter'] = QLineEdit()
         self.inputs['taxonomy_filter'].setToolTip('Only glycans of this taxon, at the taxonomic level above (e.g., Mammalia for Class, Homo_sapiens for Species), supply candidate compositions and database structures')
         self.taxa = QCompleter([])
@@ -3038,6 +3075,7 @@ class ResultsView(QWidget):
         self.tabs.currentChanged.connect(lambda: self.row is not None and self.tabs.currentWidget() is self.quant and self.show_quant())
         self.quant.run.currentIndexChanged.connect(self.show_quant)
         self.quant.edited.connect(self.integrate)
+        self.quant.picked.connect(self.go_to_peak)
         self.exported.connect(lambda path, error: QMessageBox.critical(self, 'Export', f'Could not write {path}:\n{error}') if error else self.status.emit(f'Exported {os.path.basename(path)}'))
         self.map_points, self.map_chromatogram = None, None
         self.map.canvas.pressed.connect(self.map_pressed)
@@ -3131,7 +3169,11 @@ class ResultsView(QWidget):
         compositions, shown = [_composition(c) for c in df['composition']], [_shown_composition(c) for c in df['composition']]
         # The filter finds a composition by its names and by its one-letter codes (H5N4F1A2), whichever notation the table shows
         shorthands = [canonicalize_composition(c, as_string = True) if isinstance(c, dict) and c else '' for c in df['composition']]
-        notes_tip = 'Notes from the pipeline, adducts, and your curation'
+        notes_tip = ('Notes from the pipeline, adducts, and your curation. Same structure as the peaks at ...: a structure elutes as one peak, so all but one of '
+                     'these rows are likely isomers whose spectra the model reads alike; their composition holds, and their confidence is lower. MS1 signal only: '
+                     'found in this run by its m/z and retention time, its structure from the MS2 spectra of the runs named. Possible in-source fragment: an ion '
+                     'that co-elutes with a larger glycan it is a fragment of, likely formed in the ion source. Features noted not compared are left out of group '
+                     'comparisons')
         formulas = self.formulas(df)
         # Sorted by formula, the glycans go by their mass and the rows of one glycan (its charge states, adducts, and isomers) by RT; rows without a formula go last
         masses = {f: calculate_adduct_mass(f) for f in set(formulas) if f}
@@ -3176,7 +3218,9 @@ class ResultsView(QWidget):
             columns.append(column)
             confidence = list(df.get('confidence', [None] * len(df)))
             column = _number_column('Confidence', confidence, 2, 'Probability that the structure shown is the glycan of the peak, as written (calibrated on '
-                                                                 'curated test sets; none for a structure assigned by hand); hover a cell for how it is built')
+                                                                 'curated test sets: of peaks at 0.8, about 8 in 10 have exactly this structure, and from 0.5 a '
+                                                                 'structure is more likely right than wrong; none for a structure assigned by hand); hover a cell for '
+                                                                 'what it weighs: the model, the fragments, diagnostic peaks, isomer peaks, and more')
             column['tips'] = [_confidence_html(c, t) for c, t in zip(confidence, df.get('confidence_terms', [None] * len(df)))]
             columns.append(column)
             columns.append(_number_column('Spectra', df['num_spectra'], 0, 'MS2 spectra pooled into this peak'))
@@ -3447,6 +3491,45 @@ class ResultsView(QWidget):
         table = self.payload['tables'][source[0]][0]
         self.quant.show(table['xic'].iat[source[1]] if 'xic' in table.columns else None,
                         float(table['rel_abundance'].iat[source[1]]) if 'rel_abundance' in table.columns else None, keep, -1 if table['charge'].iat[source[1]] < 0 else 1)
+
+    def go_to_peak(self, k, t):
+        """A click at t on the chromatogram of integration k of the peak shown: the row of its run that reports the ion of that chromatogram nearest to t, if
+        the trace stays above its baseline in between (the same peak); in the feature table that row's feature, else the run's table"""
+        run, r = self.quant_source
+        table = self.payload['tables'][run][0]
+        d = table['xic'].iat[r][k]
+        times, baseline = d['times'].astype(float), d['baseline']
+        smooth = np.convolve(d['trace'].astype(float), np.ones(3) / 3, mode = 'same')
+        floor = baseline + 0.05 * (smooth.max() - baseline)
+        found = []
+        for i, records in enumerate(table['xic']):
+            # each ion a row integrated: its own and the ions added to it (charge states, adducts), at the RT of its peak
+            ions = [(x['mz'], x['charge'], x['rt']) for x in records] + [(o['mz'], o['charge'], x['rt']) for x in records for o in x['others'] if o['added']] if isinstance(records, list) else []
+            rts = [rt for mz, z, rt in ions if z == d['charge'] and abs(mz - d['mz']) < 0.005]
+            for rt in rts:
+                span = smooth[np.searchsorted(times, min(t, rt)):np.searchsorted(times, max(t, rt))]
+                if not len(span) or span.min() > floor:
+                    found.append((abs(rt - t), i, rt))
+        if not found:
+            self.status.emit(f'No glycan peak of {run} is reported at m/z {d["mz"]:.4f} near {t:.2f} min')
+            return
+        _, i, rt = min(found)
+        if i == r:
+            self.status.emit(f'The peak at {rt:.2f} min is the one shown')
+            return
+        if self.dataset.currentData() == FEATURES:
+            features = self.payload['features']
+            same = (features['_top1'] == table['_top1'].iat[i]) if isinstance(table['_top1'].iat[i], str) else features['_top1'].isna()
+            feature = next((f for f in np.flatnonzero(same.values & ((features['m/z'] - table['m/z'].iat[i]).abs() < 1).values) if self.matched_rows(f).get(run) == i), None)
+            if feature is not None:
+                self.select_row(int(feature))
+                # (Quantification stays on the run clicked, not the run of the feature's spectrum)
+                n = next((n for n in range(self.quant.run.count()) if self.quant.run.itemData(n) == (run, i)), None)
+                if n is not None:
+                    self.quant.run.setCurrentIndex(n)
+                return
+            self.dataset.setCurrentIndex(self.dataset.findData(run))
+        self.select_row(i)
 
     def integrate(self, k, span):
         """Integration k of the peak shown over span (indices into its trace; None: CandyCrunch's own range): the run's abundances stay percentages of its
@@ -4372,10 +4455,13 @@ class CompareTab(QWidget):
                                   'or additive against the most stable glycan (ALR); automatic is ALR for more than 50 N-glycans, else CLR')
         self.min_samples = _spin(0, 100, 5, suffix = '% of runs')
         self.min_samples.setValue(10)
-        self.min_samples.setToolTip('Glycans found in fewer runs are left out of the test')
+        self.min_samples.setToolTip('Share of all runs compared, over every group, that a glycan must be found in to be tested; rarer ones are left out of the test '
+                                    'and its multiple-testing correction. A glycan missing from every run of a group is tested on its detection, so with two groups of '
+                                    'equal size 50% still tests a glycan that one whole group shows. The default, 10%, tests nearly every glycan')
         self.impute = QCheckBox('Impute missing values')
         self.impute.setChecked(True)
-        self.impute.setToolTip('Replaces abundances of 0 by glycowork\'s biosynthetic imputation from related glycans of the same run, instead of a pseudocount')
+        self.impute.setToolTip('Recommended: replaces abundances of 0 by glycowork\'s biosynthetic imputation from related glycans of the same run, instead of a '
+                               'pseudocount. A glycan missing from every run of a group is tested on its detection either way')
         form.addRow('Compare', self.level)
         form.addRow('Transform', self.transform)
         form.addRow('Found in at least', self.min_samples)
@@ -4620,6 +4706,8 @@ class CompareTab(QWidget):
         # a covariate needs a value for every run compared, and a paired test none
         unset = len(groups) - len(covariates) if covariates else 0
         adjusted = f' Adjusted for the covariate ({len(set(covariates.values()))} values).' if covariates else ''
+        # How the abundances compared were normalized, which the transform's choice alone did not say
+        basis = ' Each run\'s abundances are shares of its summed glycan signal (MS1 peak areas, else precursor intensities), log-ratio transformed.'
         ready = len(members) >= 2 and min(len(m) for m in members.values()) >= 2 and not (pairs and len(members) > 2) and not unset and not (pairs and covariates)
         if self.experiment is None:
             text = ''
@@ -4631,10 +4719,10 @@ class CompareTab(QWidget):
             text = 'Pairs and covariates do not go together (a paired test already compares each subject with itself): clear one of them.'
         elif len(members) == 2:
             text = (f'{sizes}: {"linear-model" if covariates else test} t-test of each {"motif" if self.level.currentData() else "glycan"} (variance-moderated), with Benjamini-Hochberg correction; '
-                    f'fold changes are {html.escape(list(members)[1])} over {html.escape(list(members)[0])}.{adjusted}')
+                    f'fold changes are {html.escape(list(members)[1])} over {html.escape(list(members)[0])}.{basis}{adjusted}')
         else:
             text = (f"{sizes}: {'ANCOVA' if covariates else 'one-way ANOVA'} of each {'motif' if self.level.currentData() else 'glycan'} (variance-moderated), with Benjamini-Hochberg correction and "
-                    f"Tukey's post-hoc tests." + (' Pairs only work for two groups: clear them.' if pairs else adjusted))
+                    f"Tukey's post-hoc tests." + (' Pairs only work for two groups: clear them.' if pairs else basis + adjusted))
         self.plan.setText(text)
         self.go.setEnabled(self.busy is None and ready)
 
@@ -5148,7 +5236,7 @@ class MainWindow(QMainWindow):
         self.statusBar().addPermanentWidget(self.progress)
         # A newer version is offered by a filled button at the right end of the menu bar, where the eye goes for menus (as a flat link at the right end of
         # the status bar it went unseen); a native menu bar (macOS) shows no widgets, so there it stays in the status bar
-        self.update_button, self.update_url, self.update_path, self.update_notes = QPushButton(), None, None, None
+        self.update_button, self.update_info, self.update_ready, self.update_notes = QPushButton(), None, False, None
         self.update_button.setObjectName('update')
         self.update_button.setCursor(Qt.PointingHandCursor)
         self.update_button.hide()
@@ -5156,6 +5244,14 @@ class MainWindow(QMainWindow):
             self.statusBar().addPermanentWidget(self.update_button)
         else:
             self.menuBar().setCornerWidget(self.update_button, Qt.TopRightCorner)
+        # Velopack's update manager where Velopack installed the app (not a build folder or the Python package)
+        self.updates = None
+        if getattr(sys, 'frozen', False) and sys.platform in ('win32', 'darwin'):
+            with contextlib.suppress(Exception):
+                import velopack
+                self.updates = velopack.UpdateManager(velopack.GithubSource(UPDATE_SOURCE))
+        if self.updates and sys.platform == 'win32':
+            threading.Thread(target = _remove_inno_install, daemon = True).start()
         self.clock = QTimer(self)
         self.clock.setInterval(1000)
         self.clock.timeout.connect(self.tick)
@@ -5241,7 +5337,7 @@ class MainWindow(QMainWindow):
         self.update_checked.connect(lambda text: QMessageBox.information(self, 'Check for updates', text))
         self.update_progress.connect(lambda percent: self.update_button.setText(f'Downloading update… {percent}%'))
         self.update_downloaded.connect(lambda ok: (self.update_button.setEnabled(True), self.update_button.setText(
-            'Download failed, retry' if not ok else "Quit and open the update's disk image" if self.update_path.endswith('.dmg') else 'Install update and restart')))
+            'Install update and restart' if ok else 'Download failed, retry')))
         self.error_caught.connect(self.caught_error, Qt.QueuedConnection)
         self.report_done.connect(self.report_sent)
         # Errors in the window and its threads went nowhere, as the app has no console; now they go to the log and become crash reports
@@ -5338,10 +5434,10 @@ class MainWindow(QMainWindow):
         self.images.get('Fuc(a1-2)Gal(b1-3)GalNAc', compact = False, urgent = True)
 
     def check_update(self, announce = False):
-        """The Windows and macOS apps offer the newest GitHub release that carries their installer or disk image, without network access simply nothing;
+        """The Windows and macOS apps offer the newest GitHub release that Velopack can update them to, without network access simply nothing;
         announce: asked from the Help menu, so the answer comes also without a newer release, and other installs are told how they are updated"""
         running = __version__
-        if not (getattr(sys, 'frozen', False) and sys.platform in ('win32', 'darwin')):
+        if self.updates is None:
             if announce:
                 QMessageBox.information(self, 'Check for updates', f'This is CandyCrunch {running}. ' + (
                     'The newest release is on <a href="https://github.com/BojarLab/CandyCrunch/releases/latest">GitHub</a>.' if getattr(sys, 'frozen', False) else
@@ -5350,19 +5446,15 @@ class MainWindow(QMainWindow):
 
         def check():
             try:
-                from packaging.version import Version
-                with urllib.request.urlopen('https://api.github.com/repos/BojarLab/CandyCrunch/releases/latest', timeout = 10) as response:
-                    release = json.load(response)
-                asset = next((a for a in release['assets'] if a['name'].endswith('-Windows-Setup.exe' if sys.platform == 'win32' else '-macOS.dmg')), None)
-                if asset and Version(release['tag_name'].lstrip('v')) > Version(running):
-                    self.update_url = asset['browser_download_url']
+                update = self.updates.check_for_updates()
+                if update:
+                    self.update_info, tag = update, update.TargetFullRelease.Version
                     # What's new since this version, shown when Update is clicked (none without them: the update installs as before)
                     with contextlib.suppress(Exception):
-                        self.update_notes = (release['tag_name'].lstrip('v'), _release_notes(release['tag_name'], running))
-                    self.update_found.emit(release['tag_name'].lstrip('v'))
+                        self.update_notes = (tag, _release_notes(tag, running))
+                    self.update_found.emit(tag)
                     if announce:
-                        self.update_checked.emit(f'CandyCrunch {release["tag_name"].lstrip("v")} is out (this is {running}): Update in the status bar shows '
-                                                 "what's new and installs it.")
+                        self.update_checked.emit(f"CandyCrunch {tag} is out (this is {running}): the Update button shows what's new and installs it.")
                 elif announce:
                     self.update_checked.emit(f'CandyCrunch {running} is the newest version.')
             except Exception:
@@ -5960,21 +6052,11 @@ class MainWindow(QMainWindow):
         self.status_text.setText(f'{os.path.basename(path)}: results from {payload.get("finished", "an earlier run")}')
 
     def install_update(self):
-        if self.update_path:
-            # Closing first releases the app's files (and asks if a run is still going); the installer updates the same folder in place and starts the new version
+        if self.update_ready:
+            # Closing first releases the app's files (and asks if a run is still going); once this process has ended, Velopack puts the new version in
+            # place and starts it (on macOS asking for an administrator's password where the app's folder takes no new version)
             if self.close():
-                if sys.platform == 'win32':
-                    subprocess.Popen([self.update_path, '/SILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/RELAUNCH=1'])
-                elif self.update_path.endswith('.dmg'):
-                    # The app's folder takes no new version (an account that may not change Applications): its disk image opens to drag it there
-                    subprocess.Popen(['open', self.update_path])
-                else:
-                    # Once this process has ended, the new app (unpacked while this one ran) takes the old one's place and starts; if it cannot, the old one
-                    # comes back and starts
-                    subprocess.Popen(['/bin/sh', '-c', 'while kill -0 "$1" 2>/dev/null; do sleep 0.2; done; old="$(dirname "$2")/.CandyCrunch.app.old"; '
-                                      'rm -rf "$old"; if mv "$2" "$old"; then if mv "$3" "$2"; then rm -rf "$old"; else rm -rf "$2"; mv "$old" "$2"; fi; fi; '
-                                      'open "$2"', 'sh', str(os.getpid()), _app_bundle(), self.update_path], start_new_session = True,
-                                     stdin = subprocess.DEVNULL, stdout = subprocess.DEVNULL, stderr = subprocess.DEVNULL)
+                self.updates.wait_exit_then_apply_updates(self.update_info)
             return
         # What's new first; taken, the notes count as shown, so the new version does not show them again at its first start
         if self.update_notes and self.update_notes[1]:
@@ -5986,37 +6068,13 @@ class MainWindow(QMainWindow):
         self.update_button.setText('Downloading update…')
 
         def work():
-            path = os.path.join(tempfile.gettempdir(), self.update_url.rsplit('/', 1)[1])
+            # Velopack downloads only the changes since this version (the whole new version where that is smaller), checks them, and keeps them ready
             try:
-                with urllib.request.urlopen(self.update_url, timeout = 30) as response, open(path + '.part', 'wb') as file:
-                    total, done = int(response.headers.get('Content-Length') or 0), 0
-                    while chunk := response.read(1 << 20):
-                        file.write(chunk)
-                        done += len(chunk)
-                        if total:
-                            self.update_progress.emit(done * 100 // total)
-                os.replace(path + '.part', path)
-                self.update_path = path
-                # On macOS the new app is unpacked from its disk image while this one runs, where its folder can take it: a failure shows before the window
-                # closes, and the restart only moves it into place
-                if sys.platform == 'darwin' and os.access(os.path.dirname(_app_bundle()), os.W_OK):
-                    app, mount = path[:-len('.dmg')] + '.app', tempfile.mkdtemp()
-                    try:
-                        shutil.rmtree(app, ignore_errors = True)
-                        subprocess.run(['hdiutil', 'attach', '-nobrowse', '-readonly', '-noverify', '-mountpoint', mount, path], check = True, capture_output = True)
-                        try:
-                            subprocess.run(['ditto', os.path.join(mount, 'CandyCrunch.app'), app], check = True, capture_output = True)
-                        finally:
-                            subprocess.run(['hdiutil', 'detach', '-quiet', mount], capture_output = True)
-                        os.remove(path)
-                        self.update_path = app
-                    except (OSError, subprocess.CalledProcessError):
-                        shutil.rmtree(app, ignore_errors = True)
-                    with contextlib.suppress(OSError):
-                        os.rmdir(mount)
+                self.updates.download_updates(self.update_info, self.update_progress.emit)
+                self.update_ready = True
             except Exception:
                 pass
-            self.update_downloaded.emit(self.update_path is not None)
+            self.update_downloaded.emit(self.update_ready)
         threading.Thread(target = work, daemon = True).start()
 
     def about(self):
@@ -6042,6 +6100,52 @@ class MainWindow(QMainWindow):
             self.store.remove(f'sessions/{os.getpid()}')
             _send_session({**session, 'init': False, 'status': 'exited', 'duration': time.time() - self.session_start}).join(3)
         event.accept()
+
+
+def _file_types(register = True):
+    """Windows: saved results (.candycrunch) open in the app on double-click and runs offer Open with CandyCrunch, for the user who installed it, as the
+    Inno Setup installer did; Velopack runs this after installing and after updating, and with register = False before uninstalling"""
+    import ctypes
+    import winreg
+    classes, command = r'Software\Classes', f'"{sys.executable}" "%1"'
+    if register:
+        for name, value in (('.candycrunch', 'CandyCrunch.Results'), ('CandyCrunch.Results', 'CandyCrunch results'), (r'CandyCrunch.Results\DefaultIcon', f'{sys.executable},0'),
+                            (r'CandyCrunch.Results\shell\open\command', command), ('CandyCrunch.Spectra', 'LC-MS/MS run'), (r'CandyCrunch.Spectra\shell\open\command', command)):
+            winreg.SetValue(winreg.HKEY_CURRENT_USER, rf'{classes}\{name}', winreg.REG_SZ, value)
+        for extension in RUN_EXTENSIONS:
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, rf'{classes}\{extension}\OpenWithProgids') as key:
+                winreg.SetValueEx(key, 'CandyCrunch.Spectra', 0, winreg.REG_SZ, '')
+    else:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, classes, 0, winreg.KEY_ALL_ACCESS) as key:
+            for name in ('CandyCrunch.Results', 'CandyCrunch.Spectra'):
+                ctypes.windll.advapi32.RegDeleteTreeW(ctypes.c_void_p(key.handle), name)
+        for name, value in [('.candycrunch', '')] + [(rf'{extension}\OpenWithProgids', 'CandyCrunch.Spectra') for extension in RUN_EXTENSIONS]:
+            with contextlib.suppress(OSError), winreg.OpenKey(winreg.HKEY_CURRENT_USER, rf'{classes}\{name}', 0, winreg.KEY_SET_VALUE) as key:
+                winreg.DeleteValue(key, value)
+    # Explorer reads the file types again
+    ctypes.windll.shell32.SHChangeNotify(0x08000000, 0, None, None)
+
+
+def _remove_inno_install():
+    """The Velopack installation takes the place of the Inno Setup installation of an earlier CandyCrunch: one for this user goes with its folder and
+    uninstall entry (its shortcuts and file types had the names of this installation's, which replaced them); one for all users through its own
+    uninstaller, once, as that asks for administrator rights"""
+    import winreg
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(root, INNO_UNINSTALL_KEY) as key:
+                folder, uninstaller = winreg.QueryValueEx(key, 'InstallLocation')[0], winreg.QueryValueEx(key, 'UninstallString')[0].strip('"')
+        except OSError:
+            continue
+        if not (os.path.isabs(folder) and os.path.isfile(os.path.join(folder, 'unins000.exe'))):
+            continue
+        if root == winreg.HKEY_CURRENT_USER:
+            shutil.rmtree(folder, ignore_errors = True)
+            if not os.path.exists(folder):
+                winreg.DeleteKey(root, INNO_UNINSTALL_KEY)
+        elif not QSettings().value('inno_uninstall_started', False, type = bool):
+            QSettings().setValue('inno_uninstall_started', True)
+            os.startfile(uninstaller, arguments = '/SILENT /SUPPRESSMSGBOXES /NORESTART')
 
 
 def _app_bundle():
@@ -6081,6 +6185,14 @@ def _moved_to_applications():
 
 def main():
     mp.freeze_support()
+    if getattr(sys, 'frozen', False) and sys.platform in ('win32', 'darwin'):
+        import velopack
+        # Velopack starts the app with arguments of its own when it installs, updates, or uninstalls it, which it handles here before exiting
+        hooks = velopack.App()
+        if sys.platform == 'win32':
+            hooks = hooks.on_after_install_fast_callback(lambda version: _file_types()).on_after_update_fast_callback(lambda version: _file_types())
+            hooks = hooks.on_before_uninstall_fast_callback(lambda version: _file_types(False))
+        hooks.run()
     if sys.platform == 'win32':
         import ctypes
         # Without its own app ID, Windows groups the window under python.exe and shows Python's taskbar icon

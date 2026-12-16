@@ -1,6 +1,7 @@
 # PyInstaller recipe for the CandyCrunch desktop app. From the repository root, with candycrunch[gui] and pyinstaller installed:
 #     pyinstaller packaging/candycrunch.spec
-# gives dist/CandyCrunch (Windows, Linux) or dist/CandyCrunch.app (macOS); packaging/candycrunch.iss turns the Windows folder into an installer
+# gives dist/CandyCrunch (Windows, Linux) or dist/CandyCrunch.app (macOS), which Velopack (vpk pack, in .github/workflows/app.yml) turns into the installer
+# and the update packages
 import os
 import re
 import sys

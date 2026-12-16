@@ -1,7 +1,8 @@
 name: Desktop app
 
-# Builds the double-click CandyCrunch app (Windows installer, macOS disk image), checks that the built app predicts glycans,
-# and attaches both to a published GitHub release; run it by hand (Actions > Desktop app > Run workflow) to get them as build artifacts
+# Builds the double-click CandyCrunch app (Windows installer, macOS disk image), checks that the built app predicts glycans, and attaches both to a
+# published GitHub release with Velopack's update packages, from which installed apps update by downloading only what changed; run it by hand
+# (Actions > Desktop app > Run workflow) to get the installer and disk image as build artifacts
 on:
   release:
     types: [published]
@@ -52,8 +53,8 @@ jobs:
       run: |
         python -m pip install --upgrade pip
         pip install ".[gui]"
-        # The app runs the model on ONNX Runtime; the spec leaves PyTorch out
-        pip install "onnxruntime>=1.30"
+        # The app runs the model on ONNX Runtime; the spec leaves PyTorch out. Velopack installs and updates it (its version is vpk's below)
+        pip install "onnxruntime>=1.30" velopack==1.2.161
 
     # Antivirus heuristics flag PyInstaller's precompiled bootloader, which malware ships too, so the Windows app gets one compiled here (the runner's MSVC)
     - name: Install PyInstaller with a bootloader built from source
@@ -85,15 +86,37 @@ jobs:
         cat candycrunch_self_test.log
         exit $status
 
+    - uses: actions/setup-dotnet@v5
+      with:
+        dotnet-version: '8.0.x'
+
+    # Velopack takes SemVer 2 versions: a build by hand of 1.0.6.dev12 is 1.0.6-dev.12 (below 1.0.6), of 1.0.6.post12 1.0.6+post.12 (as 1.0.6, below 1.0.7)
+    - name: Install vpk, Velopack's packaging tool
+      shell: bash
+      run: |
+        dotnet tool install -g vpk --version 1.2.161
+        python - >> "$GITHUB_ENV" <<'EOF'
+        import re
+        from importlib.metadata import version
+        print('PACK_VERSION=' + re.sub(r'\.post(\d+)$', r'+post.\1', re.sub(r'\.dev(\d+)$', r'-dev.\1', version('candycrunch'))))
+        EOF
+
+    # The newest earlier release's full package, from which vpk makes this release's delta (the first Velopack release has none)
+    - name: Download the previous release's update package
+      if: github.event_name == 'release'
+      shell: bash
+      run: vpk download github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} -o releases || echo "No earlier release to make a delta from"
+
+    # The installer (per user, without administrator rights, with Start menu and desktop shortcuts) and the update packages. The installer is renamed
+    # CandyCrunch-Windows-Setup.exe, the name the updater of the Inno Setup versions (up to 1.0.5) takes, which moves those installations to Velopack
     - name: Build the Windows installer
       if: runner.os == 'Windows'
-      shell: pwsh
+      shell: bash
       run: |
-        $version = python -c "from importlib.metadata import version; print(version('candycrunch'))"
-        $numbers = ([regex]::Matches($version, '\d+') | Select-Object -First 4 | ForEach-Object Value) -join '.'
-        if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup --no-progress -y }
-        & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" "/DNumericVersion=$numbers" packaging\candycrunch.iss
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        vpk pack --packId CandyCrunch --packTitle CandyCrunch --packAuthors "Bojar Lab, University of Gothenburg" --packVersion "$PACK_VERSION" --packDir dist/CandyCrunch \
+          --mainExe CandyCrunch.exe --icon packaging/candycrunch.ico --runtime win-x64 --noPortable --delta BestSize -o releases
+        cd releases
+        python -c "import json, os; path = 'assets.win.json'; assets = json.load(open(path)); [os.replace(a['RelativeFileName'], 'CandyCrunch-Windows-Setup.exe') for a in assets if a['Type'] == 'Installer']; json.dump([{**a, 'RelativeFileName': 'CandyCrunch-Windows-Setup.exe'} if a['Type'] == 'Installer' else a for a in assets], open(path, 'w'))"
 
     # No installer that Microsoft Defender flags reaches a release; the log names the file and the threat. The runner image excludes C:\ and D:\ from
     # scans (actions/runner-images Configure-WindowsDefender.ps1), so those exclusions go first. MpCmdRun exits 2 on a threat and on a scan that did not
@@ -107,7 +130,7 @@ jobs:
         try { Start-Service WinDefend -ErrorAction Stop } catch { Write-Host "Could not start the Defender service: $_" }
         try { Remove-MpPreference -ExclusionPath 'C:\', 'D:\' -ErrorAction Stop } catch { Write-Host "Could not remove the runner's scan exclusions: $_" }
         & $defender -SignatureUpdate | Out-Host
-        foreach ($target in @((Resolve-Path dist\CandyCrunch).Path) + @(Get-ChildItem dist\CandyCrunch-*-Windows-Setup.exe | ForEach-Object FullName)) {
+        foreach ($target in @((Resolve-Path dist\CandyCrunch).Path) + @((Resolve-Path releases\CandyCrunch-Windows-Setup.exe).Path)) {
           $log = & $defender -Scan -ScanType 3 -File $target -DisableRemediation | Out-String
           Write-Host $log
           if ($log -match 'found [1-9]\d* threat') { Write-Host "::error::Microsoft Defender flags $target (file and threat listed above)"; exit 1 }
@@ -118,27 +141,35 @@ jobs:
         }
         exit 0
 
-    # The disk image opens on the app beside a link to Applications, the folder it is dragged onto to install it
+    # The disk image opens on the app beside a link to Applications, the folder it is dragged onto to install it; the app is Velopack's (it updates
+    # itself), taken from vpk's zip of it, which the release does not carry
     - name: Build the macOS disk image
       if: runner.os == 'macOS'
       run: |
-        version=$(python -c "from importlib.metadata import version; print(version('candycrunch'))")
+        vpk pack --packId CandyCrunch --packTitle CandyCrunch --packAuthors "Bojar Lab, University of Gothenburg" --packVersion "$PACK_VERSION" --packDir dist/CandyCrunch.app \
+          --mainExe CandyCrunch --icon packaging/candycrunch.icns --runtime osx-arm64 --noInst --delta BestSize -o releases
         mkdir dmg
-        ditto dist/CandyCrunch.app dmg/CandyCrunch.app
+        ditto -x -k releases/CandyCrunch-osx-Portable.zip dmg
         ln -s /Applications dmg/Applications
-        hdiutil create -volname CandyCrunch -srcfolder dmg -ov -format UDZO "dist/CandyCrunch-$version-macOS.dmg"
+        hdiutil create -volname CandyCrunch -srcfolder dmg -ov -format UDZO dist/CandyCrunch-macOS.dmg
+        cd releases
+        python -c "import json; path = 'assets.osx.json'; assets = json.load(open(path)); json.dump([a for a in assets if a['Type'] != 'Portable'], open(path, 'w'))"
 
     - uses: actions/upload-artifact@v7
       with:
         name: CandyCrunch-${{ runner.os }}
         path: |
-          dist/CandyCrunch-*-Windows-Setup.exe
-          dist/CandyCrunch-*-macOS.dmg
+          releases/CandyCrunch-Windows-Setup.exe
+          dist/CandyCrunch-macOS.dmg
 
-    - name: Attach to the release
+    # Installed apps find their updates through releases.win.json and releases.osx.json, which list each release's update packages
+    - name: Attach the installer and the update packages to the release
       if: github.event_name == 'release'
+      shell: bash
+      run: vpk upload github --repoUrl https://github.com/${{ github.repository }} --token ${{ github.token }} -o releases --merge --tag ${{ github.event.release.tag_name }}
+
+    - name: Attach the disk image to the release
+      if: github.event_name == 'release' && runner.os == 'macOS'
       uses: softprops/action-gh-release@v3
       with:
-        files: |
-          dist/CandyCrunch-*-Windows-Setup.exe
-          dist/CandyCrunch-*-macOS.dmg
+        files: dist/CandyCrunch-macOS.dmg
