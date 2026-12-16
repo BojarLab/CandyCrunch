@@ -2862,6 +2862,16 @@ class SettingsPanel(QScrollArea):
 
 class ResultsView(QWidget):
     """Result tables with SNFG drawings, a detail pane for the selected glycan peak, its annotated MS2 spectrum, a glycan map, and curation"""
+    # The Runs tab of a batch: its columns and their tooltips
+    RUNS = {'Run': 'Click a run to show its table',
+            'Peaks': 'Glycan peaks of the run (excluded ones left out); red: far from the other runs',
+            'MS1 only': 'Peaks found by their MS1 signal alone, at the m/z and retention time of a glycan that other runs show by MS2',
+            'Spectra': 'MS2 spectra pooled into its glycan peaks; red: far from the other runs',
+            'Confidence': 'Median confidence of its glycan structures; red: far from the other runs',
+            'ppm': 'Median precursor mass error (ppm) of its peaks with MS2; red: far from the other runs, a mass calibration that was off',
+            'Signal': 'Summed MS1 signal of its glycan peaks (integrated isotope envelopes; precursor intensities without survey scans), how much glycan the run '
+                      'shows; red: far from the other runs, such as a failed injection or a sample of another amount',
+            'RT shift': 'Median minutes by which its glycans elute later (+) or earlier (-) than in the run the others were aligned to, which the alignment took out'}
     open_in_crumbs = Signal(object)
     status = Signal(str)
     experiment_shown = Signal(str)
@@ -3031,6 +3041,25 @@ class ResultsView(QWidget):
         self.tabs.addTab(self.quant, 'Quantification')
         self.tabs.addTab(self.map, 'Glycan map')
         self.tabs.addTab(self.across, 'Across runs')
+        # A batch's runs side by side, so that a run far from the others (a failed injection, mass calibration or chromatography that was off) shows before
+        # its glycans are compared
+        self.run_table = QTableWidget(0, len(self.RUNS))
+        self.run_table.setHorizontalHeaderLabels(list(self.RUNS))
+        for k, tip in enumerate(self.RUNS.values()):
+            self.run_table.horizontalHeaderItem(k).setToolTip(tip)
+        self.run_table.verticalHeader().setVisible(False)
+        self.run_table.horizontalHeader().setHighlightSections(False)
+        # (the numbers as wide as they need, and the run names the rest, shortened in their middle where the pane is narrow)
+        self.run_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.run_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.run_table.setTextElideMode(Qt.ElideMiddle)
+        self.run_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.run_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.run_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.run_table.setAlternatingRowColors(True)
+        self.run_table.setWordWrap(False)
+        self.run_table.cellClicked.connect(lambda r, _: _set_combo(self.dataset, self.run_table.item(r, 0).text()))
+        self.tabs.addTab(self.run_table, 'Runs')
         self.references = QTextBrowser()
         self.references.setOpenExternalLinks(True)
         self.tabs.addTab(self.references, 'References')
@@ -3079,6 +3108,7 @@ class ResultsView(QWidget):
         self.exported.connect(lambda path, error: QMessageBox.critical(self, 'Export', f'Could not write {path}:\n{error}') if error else self.status.emit(f'Exported {os.path.basename(path)}'))
         self.map_points, self.map_chromatogram = None, None
         self.map.canvas.pressed.connect(self.map_pressed)
+        self.curation_changed.connect(self.show_runs)
         images.ready.connect(self.image_ready)
 
     @property
@@ -3137,6 +3167,11 @@ class ResultsView(QWidget):
             self.dataset.addItem(label, label)
         self.dataset.blockSignals(False)
         self.dataset.setVisible(self.dataset.count() > 1)
+        batch = payload['features'] is not None and not payload['features'].empty
+        self.tabs.setTabVisible(self.tabs.indexOf(self.run_table), batch)
+        if not batch and self.tabs.currentWidget() is self.run_table:
+            self.tabs.setCurrentIndex(0)
+        self.show_runs()
         self.export_menu.clear()
         self.export_menu.addAction('Save this table…', self.export_table)
         if payload['features'] is not None:
@@ -3147,6 +3182,56 @@ class ResultsView(QWidget):
         self.export_menu.addAction('Save fragment table…', self.spectrum.export_fragments)
         self.show_dataset()
         self.experiment_shown.emit(payload['name'])
+
+    def show_runs(self):
+        """The Runs tab of a batch: per run its glycan peaks (excluded ones left out), those with MS1 signal only, MS2 spectra, median confidence and precursor
+        mass error, summed glycan signal, and retention time shift against the run the others were aligned to; a value far from the other runs' is red"""
+        features = (self.payload or {}).get('features')
+        if features is None or features.empty:
+            return
+        with IMPORT_LOCK:
+            from candycrunch.utils import acidic_count, rt_drift
+        drift, reference, rows = features.attrs.get('rt_drift') or {}, features.attrs.get('rt_reference'), []
+        for run, (df, _) in self.payload['tables'].items():
+            df = df[~df['excluded'].astype(bool)]
+            spectra = df['num_spectra'].fillna(0) if 'num_spectra' in df.columns else pd.Series(0, index = df.index)
+            shift = (-float(np.median(rt_drift(drift[run], df['RT'], [acidic_count(c) for c in df['composition']]))) if run in drift and len(df) else
+                     0.0 if run == reference else np.nan)
+            rows.append([run, len(df), int((spectra == 0).sum()), int(spectra.sum()), df['confidence'].median() if 'confidence' in df.columns else np.nan,
+                         df.loc[spectra > 0, 'ppm_error'].median() if 'ppm_error' in df.columns else np.nan,
+                         df['abundance'].sum(min_count = 1) if 'abundance' in df.columns else np.nan, shift])
+        table = pd.DataFrame(rows, columns = list(self.RUNS))
+        # Far from the other runs: from 4 runs on, more than 3.5 robust standard deviations from the batch's median (the signal on a log scale), and by more
+        # than matters (a quarter of the median peaks or spectra, 0.1 of confidence, 5 ppm, twofold signal)
+        far = {}
+        for column, least in (('Peaks', None), ('Spectra', None), ('Confidence', 0.1), ('ppm', 5.0), ('Signal', 1.0)):
+            x = table[column].astype(float)
+            x = np.log2(x.where(x > 0)) if column == 'Signal' else x
+            off = (x - x.median()).abs()
+            far[column] = (x.count() >= 4) & (off > 3.5 * 1.4826 * off.median()) & (off > (0.25 * x.median() if least is None else least))
+        powers = str.maketrans('0123456789-', '⁰¹²³⁴⁵⁶⁷⁸⁹⁻')
+        self.run_table.setRowCount(len(table))
+        for r, row in table.iterrows():
+            for c, (column, value) in enumerate(row.items()):
+                if c == 0:
+                    text = value
+                elif pd.isna(value):
+                    text = ''
+                elif column == 'Signal':
+                    mantissa, power = f'{value:.2e}'.split('e')
+                    text = f'{mantissa} × 10{str(int(power)).translate(powers)}'
+                else:
+                    text = f'{value:.2f}' if column == 'Confidence' else f'{value:+.1f}' if column in ('ppm', 'RT shift') else f'{value:,.0f}'
+                item = QTableWidgetItem(text)
+                item.setTextAlignment((Qt.AlignLeft if c == 0 else Qt.AlignRight) | Qt.AlignVCenter)
+                item.setToolTip(f'{value} (click to show its table)' if c == 0 else '')
+                if column in far and far[column][r]:
+                    item.setForeground(QColor(THEME['candy']))
+                    font = item.font()
+                    font.setBold(True)
+                    item.setFont(font)
+                    item.setToolTip('Far from the other runs: more than 3.5 robust standard deviations from their median')
+                self.run_table.setItem(r, c, item)
 
     def current_frame(self):
         label = self.dataset.currentData()
@@ -4089,12 +4174,14 @@ class ResultsView(QWidget):
         payload = self.payload
         tables = {run: table.copy() for run, (table, _) in payload['tables'].items()}
         features = None if payload['features'] is None else payload['features'].copy()
+        # (the groups of Compare groups, over whose runs the quantification's statistics are computed separately)
+        groups = dict((payload.get('comparison') or {}).get('groups') or {})
 
         def write():
             with IMPORT_LOCK:
                 from candycrunch.reporting import mirage_report
                 import candycrunch.prediction
-            mirage_report(tables, path, features = features, settings = payload['settings'], files = payload['files'], title = payload['name'])
+            mirage_report(tables, path, features = features, settings = payload['settings'], files = payload['files'], title = payload['name'], groups = groups or None)
 
         self.status.emit('Writing the MIRAGE report…')
         _draw_in_background(self, write, path)

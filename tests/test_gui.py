@@ -379,6 +379,43 @@ def test_gui_chromatogram_click_shows_its_peak(app):
 
 
 
+def test_gui_runs_tab(app):
+    """The Runs tab of a batch: per run its glycan peaks, MS1-only peaks, MS2 spectra, median confidence and ppm error, summed signal, and RT shift, with a
+    run far from the others in red; a click on a run shows its table, curation counts at once, and a single run has no such tab"""
+    import numpy as np
+    from candycrunch import gui
+
+    def table(n, spectra, ppm, signal):
+        df = pd.DataFrame({'m/z': 384.15 + np.arange(n), 'top1_pred': ['Gal(b1-3)GalNAc'] * n, 'predictions': [[('Gal(b1-3)GalNAc', 0.9)]] * n,
+                           'composition': [{'Hex': 1, 'HexNAc': 1}] * n, 'num_spectra': [spectra] * (n - 1) + [0], 'charge': [-1] * n, 'RT': 10.0 + np.arange(n),
+                           'rel_abundance': [100 / n] * n, 'abundance': [signal / n] * n, 'confidence': [0.8] * (n - 1) + [np.nan], 'ppm_error': [ppm] * n,
+                           'evidence': ['ms2'] * (n - 1) + ['ms1_only'], 'notes': [''] * n, 'GlyTouCan_ID': [''] * n})
+        return df, [{204.09: 50.0}] * (n - 1) + [None]
+
+    tables = {'a': table(20, 5, 2.0, 1e8), 'b': table(21, 5, 2.5, 1.2e8), 'c': table(19, 5, 1.5, 0.9e8), 'd': table(8, 2, 30.0, 1e7)}
+    features = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc'], 'm/z': [384.15], 'RT': [10.0], 'charge': [-1], 'composition': [{'Hex': 1, 'HexNAc': 1}],
+                             'GlyTouCan_ID': [''], 'n_files_ms2': [4], **{r: [5.0] for r in tables}})
+    # (b, c, and d elute 0.5, 1, and 1.5 min later than a, the run they were aligned to)
+    features.attrs.update(rt_reference = 'a', rt_drift = {r: (-0.5 * k, 0.0, 0.0, 10.0, 30.0, 0, 0.1) for k, r in enumerate('bcd', 1)})
+    view = gui.ResultsView(gui.GlycanImages())
+    view.set_results({'files': [f'{r}.mzML' for r in tables], 'settings': dict(gui.DEFAULTS), 'tables': tables, 'features': features})
+    runs = view.run_table
+    assert view.tabs.isTabVisible(view.tabs.indexOf(runs)) and all(runs.horizontalHeaderItem(c).toolTip() for c in range(runs.columnCount()))
+    cells = [[runs.item(r, c).text() for c in range(runs.columnCount())] for r in range(runs.rowCount())]
+    assert cells[0] == ['a', '20', '1', '95', '0.80', '+2.0', '1.00 \u00d7 10\u2078', '+0.0'] and [row[-1] for row in cells[1:]] == ['+0.5', '+1.0', '+1.5']
+    # d has fewer peaks and spectra, a mass error and a signal far from the others; equal confidences are never far
+    assert {(r, c) for r in range(runs.rowCount()) for c in range(runs.columnCount()) if runs.item(r, c).font().bold()} == {(3, 1), (3, 3), (3, 5), (3, 6)}
+    assert 'robust standard deviations' in runs.item(3, 1).toolTip()
+    # A click on a run shows its table, and a peak excluded there leaves its count
+    runs.cellClicked.emit(3, 0)
+    assert view.dataset.currentData() == 'd'
+    view.select_row(0)
+    view.toggle_excluded()
+    assert runs.item(3, 1).text() == '7'
+    view.set_results({'files': ['a.mzML'], 'settings': dict(gui.DEFAULTS), 'tables': {'a': table(20, 5, 2.0, 1e8)}, 'features': None})
+    assert not view.tabs.isTabVisible(view.tabs.indexOf(runs))
+
+
 def test_gui_results_curation(app, tmp_path, monkeypatch):
     from candycrunch import gui
     df = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc', 'Fuc(a1-2)Gal(b1-3)GalNAc'],
@@ -1509,8 +1546,9 @@ def test_gui_report(app, tmp_path, monkeypatch):
         assert not typed and 'expected a composition' in warned[0] and 'not where they were' in warned[1] and QSettings().value('report_title') == 'Test report'
         while not done:
             app.processEvents(QEventLoop.AllEvents, 50)
-        # Export > Save MIRAGE report… writes mirage_report of the batch in a thread too
+        # Export > Save MIRAGE report… writes mirage_report of the batch in a thread too, with the statistics per group of Compare groups
         monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *a, **k: (str(tmp_path / 'mirage.xlsx'), ''))
+        view.payload['comparison'] = {'groups': {r: 'low' if k < 4 else 'high' for k, r in enumerate(runs)}, 'pairs': {}, 'options': {}, 'result': None}
         view.export_mirage()
         while len(done) < 2:
             app.processEvents(QEventLoop.AllEvents, 50)
@@ -1522,6 +1560,7 @@ def test_gui_report(app, tmp_path, monkeypatch):
     mirage = pd.read_excel(tmp_path / 'mirage.xlsx', sheet_name = None)
     assert list(mirage) == ['About', 'GlycoPOST', 'Annotation', 'Quantification'] and len(mirage['Annotation']) == sum(len(t) for t, _ in tables.values())
     assert (mirage['Annotation']['m/z'] > 300).all() and len(mirage['Quantification']) == len(features)
+    assert {'low\nCV (%)', 'high\nCV (%)'} <= set(mirage['Quantification'].columns) and 'CV (%)' not in mirage['Quantification'].columns
     wb = openpyxl.load_workbook(tmp_path / 'report.xlsx')
     about = ' '.join(str(c.value) for c in wb['About']['A'])
     assert 'Spectra' in wb.sheetnames and about.startswith('Test report')

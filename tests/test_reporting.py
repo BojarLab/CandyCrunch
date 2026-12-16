@@ -271,6 +271,19 @@ def test_mirage_report(tmp_path):
     quantification = report['quantification'].set_index('Structure')
     assert quantification.loc[GLYCANS['G4'][0], 'Runs detected'] == 5 and quantification.loc[GLYCANS['GLC'][0], 'Flag'] == 'glucose oligomer'
     assert np.isclose(quantification.loc[GLYCANS['G1'][0], 'CV (%)'], quantification.loc[GLYCANS['G1'][0], list(runs)].std() / quantification.loc[GLYCANS['G1'][0], list(runs)].mean() * 100)
+    # With groups (as Compare groups gives them), each group's statistics over its own runs and its runs side by side, runs without a group left out of
+    # them; the workbook heads a group's statistics on two lines, the group above
+    groups = {r: 'high' if k % 2 else 'low' for k, r in enumerate(runs) if k < 6}
+    grouped = mirage_report(runs, str(tmp_path / 'grouped.xlsx'), features = features, settings = {'glycan_class': 'O'}, groups = groups)
+    low, quantification = [r for r in runs if groups.get(r) == 'low'], grouped['quantification']
+    assert list(quantification.columns[-len(runs):]) == low + [r for r in runs if groups.get(r) == 'high'] + [r for r in runs if r not in groups]
+    assert 'CV (%)' not in quantification.columns and (quantification['high: Runs detected'] <= 3).all()
+    g1 = quantification.set_index('Structure').loc[GLYCANS['G1'][0]]
+    assert np.isclose(g1['low: CV (%)'], g1[low].std() / g1[low].mean() * 100)
+    assert 'of each group' in grouped['glycopost'].set_index('Field')['Value']['Evaluation method']
+    from openpyxl import load_workbook
+    sheet = load_workbook(tmp_path / 'grouped.xlsx')['Quantification']
+    assert sheet.cell(row = 1, column = list(quantification.columns).index('low: CV (%)') + 1).value == 'low\nCV (%)'
     # A glycan added from a transition list (in the run, or to its results afterward) is named among the search's parameters
     from candycrunch.prediction import TRANSITION_NOTE
     others = lambda report: ' '.join(report['glycopost'].query("Field == 'Any other relevant parameters'")['Value'])

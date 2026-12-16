@@ -558,7 +558,7 @@ MIRAGE_TAXA = ['Arabidopsis thaliana (Mouse-ear cress)', 'Caenorhabditis elegans
                'Mus musculus (Mouse)', 'Rattus rattus (Black rat)', "Saccharomyces cerevisiae (Baker's yeast)", 'Schizosaccharomyces pombe (Fission yeast)']
 
 
-def mirage_report(runs, filepath = None, features = None, settings = None, files = None, title = 'Glycomics results'):
+def mirage_report(runs, filepath = None, features = None, settings = None, files = None, title = 'Glycomics results', groups = None):
     """CandyCrunch's results as MIRAGE 2025 asks glycomics MS data to be reported (Lisacek et al. 2025, Mol Cell Proteomics), for GlycoPOST (project type
     Glycomics MS 2025) and other MIRAGE repositories: the values of GlycoPOST's MIRAGE presets that the settings and the runs give (peak list
     generation, glycomic search, glycomic annotation, quantification, and what they tell of the samples and the chromatography), every glycan peak with its
@@ -572,7 +572,9 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
    | features (dataframe): the feature table of wrap_inference_batch, for the quantification across runs; features excluded in curation are left out; default:None
    | settings (dict): the keyword arguments the runs were made with (wrap_inference's or wrap_inference_batch's); default:None (wrap_inference's defaults)
    | files (list): the runs' spectra files, whose formats the report names; default:None
-   | title (string): title of the report; default:'Glycomics results'\n
+   | title (string): title of the report; default:'Glycomics results'
+   | groups (dict): group of each run ({run: group}, as Compare groups gives them), whose runs the quantification's statistics are computed over
+   |                separately, runs without a group left out of them; default:None (over all runs)\n
    | Returns:
    | :-
    | Returns a dict of dataframes: 'glycopost' (preset, section, field, value), 'annotation' (one row per glycan peak), and 'quantification' (one row per
@@ -687,8 +689,9 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
         ('Quantification', 'Data normalization', 'Description', "Each glycan in % of its run's summed glycan signal (in-source fragments kept apart)")]
     if features is not None:
         rows.append(('Quantification', 'Quantification Processing', 'Evaluation method',
-                     'Per glycan across the runs that show it: mean, standard deviation, and coefficient of variation, and the runs whose log abundance lies more than '
-                     '3.5 robust standard deviations from the median (Quantification sheet)'))
+                     f"Per glycan across the runs {'of each group ' if groups and any(groups.get(r) for r in runs) else ''}that show it: mean, standard "
+                     'deviation, and coefficient of variation, and the runs whose log abundance lies more than 3.5 robust standard deviations from the median '
+                     '(Quantification sheet)'))
     glycopost = pd.DataFrame([r for r in rows if r[3]], columns = ['Preset', 'Section', 'Field', 'Value'])
     # Every glycan peak: its ion as measured and as computed from its glycan (with the run's charge carriers), and its evidence
     carriers = contextvars.copy_context()
@@ -738,24 +741,31 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
     annotation = pd.DataFrame(annotation)
     if len(annotation) and not annotation['Curation'].astype(bool).any():
         annotation = annotation.drop(columns = 'Curation')
-    # Per feature of the batch its abundance in every run, and over the runs that show it its variance and outliers
+    # Per feature of the batch its abundance in every run, and over the runs that show it its variance and outliers; with groups, each group's runs side by
+    # side and those statistics per group, as the spread among replicates is what tells how well a group agrees
     quantification = pd.DataFrame()
     # (features excluded in curation are left out, as their rows of the runs are)
     features = features[~features['excluded'].astype(bool)] if features is not None and 'excluded' in features.columns else features
     if features is not None and len(features):
         run_cols = [r for r in runs if r in features.columns]
+        sets = {g: [r for r in run_cols if groups.get(r) == g] for g in dict.fromkeys(groups[r] for r in run_cols if groups.get(r))} if groups else {}
+        sets = sets or {'': run_cols}
+        run_cols = [r for members in sets.values() for r in members] + [r for r in run_cols if not any(r in members for members in sets.values())]
         shown = features[run_cols].astype(float).reset_index(drop = True)
         shown = shown.where(shown > 0)
-        logs = np.log10(shown)
-        center, spread = logs.median(axis = 1), 1.4826 * logs.sub(logs.median(axis = 1), axis = 0).abs().median(axis = 1)
-        outliers = [', '.join(c for c in run_cols if n >= 5 and d > 0 and np.isfinite(x[c]) and abs(x[c] - m) > 3.5 * d)
-                    for (_, x), n, m, d in zip(logs.iterrows(), shown.count(axis = 1), center, spread)]
+        stats = {}
+        for g, members in sets.items():
+            part, prefix = shown[members], f'{g}: ' if g else ''
+            logs = np.log10(part)
+            center, spread = logs.median(axis = 1), 1.4826 * logs.sub(logs.median(axis = 1), axis = 0).abs().median(axis = 1)
+            stats |= {f'{prefix}Runs detected': part.count(axis = 1).values, f'{prefix}Mean (%)': part.mean(axis = 1).values, f'{prefix}SD (%)': part.std(axis = 1).values,
+                      f'{prefix}CV (%)': (part.std(axis = 1) / part.mean(axis = 1) * 100).values,
+                      f'{prefix}Outlier runs': [', '.join(c for c in members if n >= 5 and d > 0 and np.isfinite(x[c]) and abs(x[c] - m) > 3.5 * d)
+                                                for (_, x), n, m, d in zip(logs.iterrows(), part.count(axis = 1), center, spread)]}
         quantification = pd.concat([pd.DataFrame({
             'Structure': features['top1_pred'].fillna('').values, 'Composition': [format_composition(c, 'names') if isinstance(c, dict) else '' for c in features['composition']],
             'm/z': features['m/z'].values, 'Charge': features['charge'].values, 'RT (min)': features['RT'].values,
-            'Flag': features['flag'].fillna('').values if 'flag' in features.columns else '', 'Runs detected': shown.count(axis = 1).values,
-            'Mean (%)': shown.mean(axis = 1).values, 'SD (%)': shown.std(axis = 1).values, 'CV (%)': (shown.std(axis = 1) / shown.mean(axis = 1) * 100).values,
-            'Outlier runs': outliers}), shown], axis = 1)
+            'Flag': features['flag'].fillna('').values if 'flag' in features.columns else '', **stats}), shown], axis = 1)
     report = {'glycopost': glycopost, 'annotation': annotation, 'quantification': quantification}
     if filepath:
         write_mirage(report, filepath, title = title, runs = len(runs), software = f'CandyCrunch {__version__}')
@@ -783,6 +793,7 @@ def write_mirage(report, filepath, title = 'Glycomics results', runs = 1, softwa
               'Structure features': 24, 'Glycan class': 24, 'Outlier runs': 40, 'Curation': 30, 'Flag': 20}
     wrapped = ('Value', 'Structure', 'Diagnostic ions', 'Notes', 'Outlier runs')
     quantified = len(report['quantification']) > 0
+    grouped = any(str(c).endswith(': Mean (%)') for c in report['quantification'].columns)
     wb = Workbook()
     ws = wb.active
     ws.title = 'About'
@@ -805,7 +816,8 @@ def write_mirage(report, filepath, title = 'Glycomics results', runs = 1, softwa
              "that could sit elsewhere), relative abundance in % of the run's glycan signal, and notes.", 0)]
     if quantified:
         text.append(('Quantification: one row per glycan feature of the batch (a structure, or a composition without one, at one retention time across the runs), '
-                     "its abundance in every run in % of the run's glycan signal, the number of runs that show it, and over those runs its mean, standard deviation, "
+                     "its abundance in every run in % of the run's glycan signal, " + ('and per group of runs (as Compare groups gives them) the number of its runs that '
+                     'show it and over those runs ' if grouped else 'the number of runs that show it, and over those runs ') + 'its mean, standard deviation, '
                      'coefficient of variation, and outlier runs (log abundance more than 3.5 robust standard deviations from the median, with at least 5 runs).', 0))
     for i, (t, size) in enumerate(text, 1):
         cell = ws.cell(row = i, column = 1, value = t)
@@ -819,19 +831,25 @@ def write_mirage(report, filepath, title = 'Glycomics results', runs = 1, softwa
         if key == 'quantification' and not quantified:
             continue
         ws = wb.create_sheet(name)
-        width = {c: min(fitted[c], max([len(str(c)), *(len(str(v)) for v in df[c] if isinstance(v, str))]) + 2) if c in fitted else max(9, min(len(str(c)) + 2, 16))
-                 for c in df.columns}
+        # (a group's statistics are formatted as those over all runs, Mean (%) of group: Mean (%), and headed on two lines, the group above; a header shares its
+        # cell with the filter button, about 2 characters wide)
+        heads = {c: str(c).rsplit(': ', 1) for c in df.columns}
+        kinds = {c: h[-1] for c, h in heads.items()}
+        width = {c: min(fitted[kinds[c]], max([max(map(len, heads[c])) + 2, *(len(str(v)) for v in df[c] if isinstance(v, str))]) + 2) if kinds[c] in fitted else
+                 max(9, min(max(map(len, heads[c])) + 4, 22)) for c in df.columns}
         for j, c in enumerate(df.columns, 1):
-            cell = ws.cell(row = 1, column = j, value = c)
+            cell = ws.cell(row = 1, column = j, value = '\n'.join(heads[c]))
             cell.font, cell.fill, cell.border, cell.alignment = Font(bold = True), head, line, Alignment(wrap_text = True, vertical = 'bottom')
             ws.column_dimensions[get_column_letter(j)].width = width[c]
+        # (the header row as high as its tallest header)
+        ws.row_dimensions[1].height = 15 * max([sum(-(-(len(t) + 2) // max(width[c] - 1, 1)) for t in heads[c]) for c in df.columns] or [1])
         for i, row in enumerate(df.itertuples(index = False), 2):
             for j, (c, v) in enumerate(zip(df.columns, row), 1):
                 cell = ws.cell(row = i, column = j, value = None if isinstance(v, float) and np.isnan(v) else v.item() if isinstance(v, np.generic) else v)
-                cell.number_format = formats.get(c, '0.00' if isinstance(v, float) else 'General')
-                cell.alignment = Alignment(wrap_text = c in wrapped, vertical = 'center')
+                cell.number_format = formats.get(kinds[c], '0.00' if isinstance(v, float) else 'General')
+                cell.alignment = Alignment(wrap_text = kinds[c] in wrapped, vertical = 'center')
             # (rows as high as their wrapped text, as Excel sizes a row to its text only when it edits it)
-            lines = max([-(-len(v) // max(width[c] - 2, 1)) for c, v in zip(df.columns, row) if c in wrapped and isinstance(v, str)] or [1])
+            lines = max([-(-len(v) // max(width[c] - 2, 1)) for c, v in zip(df.columns, row) if kinds[c] in wrapped and isinstance(v, str)] or [1])
             if lines > 1:
                 ws.row_dimensions[i].height = 15 * lines
         ws.freeze_panes = ws.cell(row = 2, column = first + 1)
