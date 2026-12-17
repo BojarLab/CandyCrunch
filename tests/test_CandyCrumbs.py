@@ -839,6 +839,10 @@ def test_dimethyl_labels():
     assert build_glycopeptide_input('VTGGIFSVTK', 'K10(TMT6plex)')['peptide'] == 'VTGGIFSVTk'
     assert build_glycopeptide_input('VTGGIFSVTK', 'K10(TMTpro)')['peptide'] == 'VTGGIFSVTg' and peptide_to_glycowork('SAPg') == 'SAPK[TMTpro]'
     assert abs(AA_masses['g'] - AA_masses['K'] - 304.207146) < 1e-5
+    assert [round(AA_masses[t] - AA_masses['C'], 6) for t in 'dv'] == [45.987721, 71.037114] and MODIFICATION_TOKENS['Methylthio']['C'] == 'd'
+    assert build_glycopeptide_input('NCSK', 'C2(Propionamide)')['peptide'] == 'NvSK' and peptide_to_glycowork('NdSK') == 'NC[Methylthio]SK'
+    from candycrunch.analysis import infer_glycosites
+    assert [infer_glycosites(p, 'N') for p in ('NAdK', 'NAvK', 'NAcK', 'NACK')] == [[0], [0], [0], [0]]
     assert build_glycopeptide_input('NGWK', 'W3(Dioxidation)')['peptide'] == 'NGfK' and peptide_to_glycowork('NGf') == 'NGW[Dioxidation]' and abs(AA_masses['f'] - AA_masses['W'] - 31.98983) < 1e-5
     assert abs(composition_to_mass({'HexNAc': 1}, peptide = peptide_to_glycowork('VTGGIFSVTo')) - composition_to_mass({'HexNAc': 1}, peptide = 'VTGGIFSVTK') - light['o']) < 1e-6
     # every y ion holds the C-terminal Lys and its label, and with a labeled N-terminus every b ion holds that label

@@ -4978,7 +4978,12 @@ def one_ms1_peak(ms1, mz, rt_a, rt_b, ions = None):
             k += 1 if s[k + 1] > s[k - 1] else -1
         tops.append(k)
     p, q = sorted(tops)
-    return s[p:q + 1].min() >= 0.7 * min(s[p], s[q])
+    if ions is None:
+        return s[p:q + 1].min() >= 0.7 * min(s[p], s[q])
+    # ... and, on summed envelopes, only a dip deeper than the trace's noise: a permethylated glycan's z = 1-3 envelopes near the detection limit jump by a
+    # fifth of their maximum from scan to scan, and its charge states dipped 2-5 noise sigmas between rows on one peak, while isomers dip tens of them
+    sigma = np.median(np.abs(np.diff(trace))) * 1.4826 / np.sqrt(6)
+    return s[p:q + 1].min() >= 0.7 * min(s[p], s[q]) or min(s[p], s[q]) - s[p:q + 1].min() < 6 * sigma
 
 
 def combine_charge_states(df_out, ms1 = None, envelope = False):
@@ -5811,13 +5816,12 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                             # 2-min median it was measured against itself, and the valley clause that let such peaks through took any wiggle of a trace at
                             # its noise level, whose windows of half a spacing per isotope fluctuate by a third from scan to scan and dip below half between
                             # wiggles (rows passing by the clause alone: 629 false against 112 true over the ion-trap runs of the test sets, at any
-                            # signal-to-noise or width). A row fragmented three times or more needs 1.75 times the background: DDA re-triggers a precursor
-                            # over its dynamic exclusion only while it elutes, and real peaks on a baseline the run raises stand 1.75-2x above it, whereas
-                            # rows on noise wiggles hold one or two spectra
+                            # signal-to-noise or width), whatever the number of spectra: a bar of 1.75x for rows fragmented three times or more kept two false rows for
+                            # each true one over the ion-trap runs of the test sets, at any spectrum count or confidence
                             before = np.flatnonzero((sm[:j] < 0.5 * sm[j]) | (sm[:j] > sm[1:j + 1]))
                             after = j + 1 + np.flatnonzero((sm[j + 1:] < 0.5 * sm[j]) | (sm[j + 1:] > sm[j:-1]))
                             outside = (np.abs(t - t[j]) <= 2) & ((np.arange(len(t)) <= before.max(initial = -1)) | (np.arange(len(t)) >= after.min(initial = len(t))))
-                            if sm[j] >= (1.75 if df_out.iat[i, ns] >= 3 else 2) * (np.median(trace[outside]) if outside.sum() >= 3 else med):
+                            if sm[j] >= 2 * (np.median(trace[outside]) if outside.sum() >= 3 else med):
                                 break
                             continue
                         if sm[j] >= 2 * med or (sm[j] >= med and valley < 0.5):
@@ -6632,7 +6636,7 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
                         if f'evidence_{run}' in features.columns:
                             features.loc[k, f'evidence_{run}'] = 'ms1_only'
                     else:
-                        entry = new_features.setdefault(row['notes'], {'top1_pred': row['top1_pred'], 'm/z': mz, 'RT': [], 'charge': row['charge'], 'composition': row['composition'],
+                        entry = new_features.setdefault((row['notes'], min((t for t, e in enumerate(transitions) if f"{TRANSITION_NOTE} ({e['name']})" == row['notes']), key = lambda t: abs(transitions[t]['rt'] - row['RT']), default = None)), {'top1_pred': row['top1_pred'], 'm/z': mz, 'RT': [], 'charge': row['charge'], 'composition': row['composition'],
                                                                        'GlyTouCan_ID': row['GlyTouCan_ID'], 'n_files_ms2': 0, 'flag': ''})
                         entry['RT'].append(rt_ref)
                         entry[run], entry[f'evidence_{run}'] = row['rel_abundance'], 'ms1_only'
@@ -8714,7 +8718,9 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             use_c = glycan_loader.df_glycan
             use_c = copy.deepcopy(use_c[use_c.glycan_type == c])
             use_c = use_c[use_c[taxonomy_level].apply(lambda x: taxonomy_filter in x)].reset_index(drop = True)
-        tasks = [(fp, os.path.join(ms1_dir.name, f'{i}.npz'), {**inference_kwargs, 'glycan_class': glycan_class if c == key else c, 'df_use': given_df_use if c == key else None, **({'_loaded': first.pop()} if i == k0 and first else {}),
+        # (each pass writes the survey scans of its files under names of its own: a file left out after the first pass renumbers the files of the second,
+        # which wrote theirs over other files' first-pass scans, which the first pass's results still read)
+        tasks = [(fp, os.path.join(ms1_dir.name, f"{'' if c == key else 'other_'}{i}.npz"), {**inference_kwargs, 'glycan_class': glycan_class if c == key else c, 'df_use': given_df_use if c == key else None, **({'_loaded': first.pop()} if i == k0 and first else {}),
                                                                        **({'_condensed': condensed.pop()} if i == k0 and condensed else {})}) for i, fp in enumerate(spectra_filepath_list)]
         if n_jobs > 1:
             with ProcessPoolExecutor(max_workers = n_jobs, initializer = _pool_threads, initargs = (max(1, (os.cpu_count() or 1) // n_jobs), on_torch)) as pool:
@@ -8762,7 +8768,9 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     non_empty = {k: v for k, v in inference_dfs.items() if not v.empty}
     if not non_empty:
         ms1_dir.cleanup()
-        return pd.DataFrame(), {k: (empty_table.copy(), []) if spectra else empty_table.copy() for k in file_labels}
+        empty = pd.DataFrame()
+        empty.attrs['overrides'] = overrides
+        return empty, {k: (empty_table.copy(), []) if spectra else empty_table.copy() for k in file_labels}
     all_ms2 = concat_files(list(non_empty.values()))
 
     def mass_labels(mzs):
@@ -9228,13 +9236,17 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             print(f"{file_label}: of {len(transitions)} transitions, {len(df_transitions)} quantified from the survey scans, {len(reported)} reported by spectra or gap filling" + (
                 f"; no peak within its window: {', '.join(missed[:10])}{', ...' if len(missed) > 10 else ''}" if missed else '') + '.')
             if len(df_transitions):
-                entries = {f"{TRANSITION_NOTE} ({e['name']})": t for t, e in enumerate(transitions)}
+                # (entries of one name, such as two isomers of one composition listed without names, are told apart by RT: keyed by name, both rows took the last
+                # entry's feature, which summed them)
+                entries = defaultdict(list)
+                for t, e in enumerate(transitions):
+                    entries[f"{TRANSITION_NOTE} ({e['name']})"].append(t)
                 labels = []
                 for mz, comp, rt, note in zip(df_transitions.index, df_transitions['composition'], df_transitions['RT'], df_transitions['notes']):
                     near = master[[isinstance(c, dict) and isinstance(comp, dict) and plain_composition(c) == plain_composition(comp) for c in master['repr_composition']]] if len(master) else master
                     gap = np.abs(file_rt(near['repr_rt'].values, file_label, near['repr_composition'].values) - rt) if len(near) else np.zeros(0)
                     labels.append((near['mass_label'].iloc[int(np.argmin(gap))], near['category_label'].iloc[int(np.argmin(gap))]) if len(gap) and gap.min() <= intra_cat_thresh else (
-                        round(float(mz), 4), -1 - entries[note]))
+                        round(float(mz), 4), -1 - min(entries[note], key = lambda t: abs(transitions[t]['rt'] - rt))))
                 df_transitions = df_transitions.assign(condition_label = file_label, mass_label = [m for m, _ in labels], category_label = [c for _, c in labels])
                 attrs = df_out.attrs
                 df_out = pd.concat([df_out, df_transitions]) if not df_out.empty else df_transitions
