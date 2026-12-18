@@ -4536,46 +4536,66 @@ def consensus_spectra(df, ppm = 10.0, gap = 1.0, tolerance = 20.0):
             return {}
         arr = np.concatenate(parts)
         arr = arr[np.argsort(arr[:, 0], kind = 'stable')]
-        out, i = {}, 0
-        while i < len(arr):
-            j, seen = i + 1, {arr[i, 2]}
-            while j < len(arr) and arr[j, 0] - arr[i, 0] <= arr[i, 0] * tolerance * 1e-6 and arr[j, 2] not in seen:
-                seen.add(arr[j, 2])
+        # (the peaks as lists, read one by one; numpy sums fewer than 8 values in order, so a group that small is summed here as numpy sums it)
+        mz, w, spectrum = arr[:, 0].tolist(), arr[:, 1].tolist(), arr[:, 2].tolist()
+        mean_scale, n = np.mean(scale), len(spectra)
+        out, i, size = {}, 0, len(mz)
+        while i < size:
+            j, seen, limit = i + 1, {spectrum[i]}, mz[i] * tolerance * 1e-6
+            while j < size and mz[j] - mz[i] <= limit and spectrum[j] not in seen:
+                seen.add(spectrum[j])
                 j += 1
-            w = arr[i:j, 1]
-            out[float((arr[i:j, 0] * w).sum() / w.sum())] = float(w.sum() / len(spectra) * np.mean(scale))
+            if j - i < 8:
+                weight, weighted = w[i], mz[i] * w[i]
+                for k in range(i + 1, j):
+                    weight += w[k]
+                    weighted += mz[k] * w[k]
+                out[float(weighted / weight)] = float(weight / n * mean_scale)
+            else:
+                ws = arr[i:j, 1]
+                out[float((arr[i:j, 0] * ws).sum() / ws.sum())] = float(ws.sum() / n * mean_scale)
             i = j
         return out
 
+    # (positions in df and its columns as arrays and lists: taking rows of a frame with many columns, string ones among them, for every window was most of the time)
+    codes = df.groupby([df[k].astype(str) for k in keys], sort = False, dropna = False).ngroup().to_numpy()
+    mz_all, rt_all = df['m/z'].to_numpy(float), df['RT'].to_numpy(float)
+    strongest = df['intensity'].fillna(-1.0).to_numpy(float) if 'intensity' in df else None
+    scans = list(df['scan'])
+    peaks = {col: list(df[col]) for col in ('peak_d', 'paired_peak_d', 'stepped_peak_d', 'peak_mz', 'peak_int', 'paired_peak_mz', 'paired_peak_int', 'stepped_peak_mz', 'stepped_peak_int') if col in df}
     out = []
-    for _, part in df.groupby([df[k].astype(str) for k in keys], sort = False, dropna = False):
-        part = part.sort_values('m/z', kind = 'stable')
-        mz, i = part['m/z'].to_numpy(float), 0
+    for code in range(codes.max() + 1 if len(codes) else 0):
+        part = np.flatnonzero(codes == code)
+        part = part[np.argsort(mz_all[part], kind = 'stable')]
+        mz, i = mz_all[part], 0
         while i < len(mz):
             j = int(np.searchsorted(mz, mz[i] * (1 + ppm * 1e-6), side = 'right'))
-            near = part.iloc[i:j].sort_values('RT', kind = 'stable')
+            # (a precursor fragmented once has no consensus)
+            if j - i < 2:
+                i = j
+                continue
+            near = part[i:j][np.argsort(rt_all[part[i:j]], kind = 'stable')]
             # A precursor's spectra of one elution: consecutive retention times within gap
-            for group in np.split(np.arange(len(near)), np.flatnonzero(np.diff(near['RT'].to_numpy(float)) > gap) + 1):
+            for group in np.split(np.arange(len(near)), np.flatnonzero(np.diff(rt_all[near]) > gap) + 1):
                 if len(group) < 2:
                     continue
-                members = near.iloc[group]
-                row = members.iloc[int(np.argmax(members['intensity'].fillna(-1.0).to_numpy(float)))].copy() if 'intensity' in members else members.iloc[0].copy()
-                row['m/z'], row['RT'] = float(members['m/z'].median()), float(members['RT'].median())
-                if 'peak_d' in members:
-                    row['peak_d'] = averaged([p if isinstance(p, dict) else {} for p in members['peak_d']])
+                members = near[group]
+                row = dict(df.iloc[int(members[int(np.argmax(strongest[members]))]) if strongest is not None else int(members[0])].items())
+                row['m/z'], row['RT'] = float(pd.Series(mz_all[members]).median()), float(pd.Series(rt_all[members]).median())
+                if 'peak_d' in peaks:
+                    row['peak_d'] = averaged([p if isinstance(p, dict) else {} for p in (peaks['peak_d'][k] for k in members)])
                     for col in ('paired_peak_d', 'stepped_peak_d'):
-                        if col in members:
-                            row[col] = averaged(list(members[col])) if all(isinstance(p, dict) and p for p in members[col]) else np.nan
+                        if col in peaks:
+                            spectra = [peaks[col][k] for k in members]
+                            row[col] = averaged(spectra) if all(isinstance(p, dict) and p for p in spectra) else np.nan
                 else:
                     # (a frame of peak arrays: each average as arrays, in m/z order)
                     for pre in ('', 'paired_', 'stepped_'):
-                        if f'{pre}peak_mz' in members:
-                            spectra = [dict(zip(m.tolist(), i.tolist())) if isinstance(m, np.ndarray) else {} for m, i in zip(members[f'{pre}peak_mz'], members[f'{pre}peak_int'])]
-                            peaks = averaged(spectra) if not pre or all(spectra) else None
-                            cols = [f'{pre}peak_mz', f'{pre}peak_int']
-                            # (as a Series: pandas stores an array of one peak, assigned alone, as a number)
-                            row[cols] = pd.Series([np.nan, np.nan] if peaks is None else [np.array(list(peaks)), np.array(list(peaks.values()))], index = cols, dtype = object)
-                row['consensus_scans'] = ';'.join(str(int(s)) if isinstance(s, (int, float, np.number)) and float(s).is_integer() else str(s) for s in members['scan'] if s is not None and s == s)
+                        if f'{pre}peak_mz' in peaks:
+                            spectra = [dict(zip(m.tolist(), i.tolist())) if isinstance(m, np.ndarray) else {} for m, i in ((peaks[f'{pre}peak_mz'][k], peaks[f'{pre}peak_int'][k]) for k in members)]
+                            averages = averaged(spectra) if not pre or all(spectra) else None
+                            row[f'{pre}peak_mz'], row[f'{pre}peak_int'] = (np.nan, np.nan) if averages is None else (np.array(list(averages)), np.array(list(averages.values())))
+                row['consensus_scans'] = ';'.join(str(int(s)) if isinstance(s, (int, float, np.number)) and float(s).is_integer() else str(s) for s in (scans[k] for k in members) if s is not None and s == s)
                 out.append(row)
             i = j
     return pd.DataFrame(out, columns = [*df.columns, 'consensus_scans']).reset_index(drop = True)
@@ -6275,14 +6295,15 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
     # spectra could not tell apart. A reported structure with floating parts ({Fuc(a1-3/6)}..., {GlcNAc(b1-4/6)}...) leaves open where a residue sits,
     # which fragments tell (core or antenna Fuc, bisecting or antenna GlcNAc), and names one of its placements: the most likely full placement of it
     # among the row's predictions takes its place, with the hedge's probability added. A hedged linkage (a2-3/6) stays, as fragments rarely tell those,
-    # and so does a hedge none of whose placements the model names. Only here, after every step that takes rows of one structure for copies of one
+    # and so does a hedge none of whose placements the model names. A hedge of no class the run was set up for, such as Neu5Ac(a2-3)Gal(b1-3/4)HexNAc
+    # (sialyl T or a sialyl LacNAc alditol), gives way in the same way where its most likely placement is of the run's classes (sialyl T in an O-glycan
+    # run), as the release decides the reducing end the hedge leaves open. Only here, after every step that takes rows of one structure for copies of one
     # peak (deduplication, delayed copies, tails): an isomer row named by the hedge beside one named by its placement had been dropped as a copy
-    resolved = []
+    classes, resolved = glycan_classes(glycan_class), []
     for top1, preds in zip(df_out['top1_pred'], df_out['predictions']):
-        if isinstance(top1, str) and '{' in top1:
-            placements = [g for g in preds if len(g) > 1 and '{' not in g[0] and compare_glycans(top1, g[0], subsumes = True)]
-            if placements:
-                best = max(placements, key = lambda g: g[1])
+        if isinstance(top1, str) and ('{' in top1 or not in_classes(top1, classes)):
+            best = max([g for g in preds if len(g) > 1 and '{' not in g[0] and g[0] != top1 and compare_glycans(top1, g[0], subsumes = True)], key = lambda g: g[1], default = None)
+            if best and ('{' in top1 or in_classes(best[0], classes)):
                 hedge = next((g[1] for g in preds if len(g) > 1 and g[0] == top1), 0)
                 top1, preds = best[0], [(best[0], round(min(best[1] + hedge, 1.0), 4))] + [g for g in preds if g[0] != best[0]]
         resolved.append((top1, preds))

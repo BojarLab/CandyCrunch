@@ -2753,6 +2753,13 @@ def test_mass_spec_helpers_from_glycopeptide_search():
     near = lambda mz: peaks[min(peaks, key = lambda m: abs(m - mz))]
     assert len(peaks) == 3 and np.isclose(near(204.0867), 350 / 3) and np.isclose(near(300.0), 350 / 18) and np.isclose(near(400.0), 350 / 9)
     assert consensus_spectra(df.iloc[3:]).empty
+    # a fragment several spectra hold sums them as numpy sums an array, whether fewer than 8 (added one by one) or more
+    for n in (3, 9):
+        mz, w = 204.0867 + np.arange(n) * 1e-4, 1 + np.arange(n) / 10
+        many = pd.DataFrame({'scan': range(1, n + 1), 'm/z': [500.0] * n, 'precursor_charge': [2] * n, 'RT': 10.0 + np.arange(n) / 100, 'activation': ['HCD'] * n,
+                             'analyzer': ['orbitrap'] * n, 'peak_d': [{float(m): float(i), 600.0: 10.0} for m, i in zip(mz, w)]})
+        scaled = w / 10.0
+        assert list(consensus_spectra(many)['peak_d'].iat[0].items()) == [(float((mz * scaled).sum() / scaled.sum()), float(scaled.sum() / n * 10.0)), (600.0, 10.0)]
     # the runs of a merged MGF (source_run) stay apart, and spectra without scan numbers (an MGF whose titles name none) pair and average in the file's order
     assert consensus_spectra(df.assign(source_run = ['a', 'b'] * 3))['consensus_scans'].tolist() == ['1;3']
     unnumbered = df.assign(scan = None)
