@@ -2917,6 +2917,27 @@ def get_derivatization_count(mono_type, fragment_type, sample_prep = 'permethyla
     return mono_attributes.get(mono_type, {}).get('permethylated' if sample_prep == 'deuteropermethylated' else sample_prep, {}).get(fragment_type, 0)
 
 
+def _composition_parts(composition, sample_prep):
+    """The parts of a monosaccharide composition that its fragments are made of, as (composition with every sialic acid of known linkage as its residue, residues, residues and
+    substituents, mass of each part); None for a composition without fragments"""
+    # a sialic acid of known linkage (Neu5Ac_a2-6) is its residue, unless derivatize_carboxyls made it a residue of its own
+    linked = {k: base for base, keys in SIALIC_KEYS.items() for k in keys}
+    if not linked.keys().isdisjoint(composition):
+        folded = {}
+        for k, v in composition.items():
+            folded[linked.get(k, k)] = folded.get(linked.get(k, k), 0) + v
+        composition = folded
+    mono_types = sorted(m for m in composition if (m in derivatization_sites['permethylated'] or m in CARBOXYL_LABELS) and composition[m] > 0)
+    # a residue without fragment tables (Kdo, Hep, dHexNAc) would be missing from every fragment, the intact molecule included
+    if not mono_types or any(v > 0 and m not in mono_types and m not in SUBSTITUENTS for m, v in composition.items()):
+        return None
+    # a substituent (S, P, Ac, ...) of a composition can sit on any residue, so a fragment can carry any number of them
+    parts = mono_types + sorted(m for m in composition if m in SUBSTITUENTS and composition[m] > 0)
+    deriv_mass = DERIVATIZATION_MASSES.get(sample_prep, 0)
+    return composition, mono_types, parts, {m: mono_attributes[m]['mass'][m] + get_derivatization_count(m, m, sample_prep) * deriv_mass if
+                                            m in mono_types else SUBSTITUENTS[m]['mass'] + SUBSTITUENTS[m].get(sample_prep, 0) * deriv_mass for m in parts}
+
+
 def _build_composition_fragments(composition, re_bonus, sample_prep = 'underivatized',
                                  disable_X_cross_rings = False, disable_A_cross_rings = None, targets = None, tolerance = 0.0):
     """Builds glycan fragment options from a monosaccharide composition\n
@@ -2936,21 +2957,10 @@ def _build_composition_fragments(composition, re_bonus, sample_prep = 'underivat
     | Returns a list of (mass_without_mode, label_string, n_cleavages) tuples
     """
     deriv_mass = DERIVATIZATION_MASSES.get(sample_prep, 0)
-    # a sialic acid of known linkage (Neu5Ac_a2-6) is its residue, unless derivatize_carboxyls made it a residue of its own
-    linked = {k: base for base, keys in SIALIC_KEYS.items() for k in keys}
-    if not linked.keys().isdisjoint(composition):
-        folded = {}
-        for k, v in composition.items():
-            folded[linked.get(k, k)] = folded.get(linked.get(k, k), 0) + v
-        composition = folded
-    mono_types = sorted(m for m in composition if (m in derivatization_sites['permethylated'] or m in CARBOXYL_LABELS) and composition[m] > 0)
-    # a residue without fragment tables (Kdo, Hep, dHexNAc) would be missing from every fragment, the intact molecule included
-    if not mono_types or any(v > 0 and m not in mono_types and m not in SUBSTITUENTS for m, v in composition.items()):
+    made_of = _composition_parts(composition, sample_prep)
+    if made_of is None:
         return []
-    # a substituent (S, P, Ac, ...) of a composition can sit on any residue, so a fragment can carry any number of them
-    parts = mono_types + sorted(m for m in composition if m in SUBSTITUENTS and composition[m] > 0)
-    part_masses = {m: mono_attributes[m]['mass'][m] + get_derivatization_count(m, m, sample_prep) * deriv_mass if
-                   m in mono_types else SUBSTITUENTS[m]['mass'] + SUBSTITUENTS[m].get(sample_prep, 0) * deriv_mass for m in parts}
+    composition, mono_types, parts, part_masses = made_of
     frags, subs = [], []
     ion_adj = [(f'{ion_type} ', bond_adj, red_bon) for ion_type, (bond_adj, red_bon) in
                {'Y': (-deriv_mass, re_bonus), 'Z': (-(WATER_MASS + deriv_mass), re_bonus), 'B': (0, 0), 'C': (WATER_MASS, 0)}.items()]
@@ -3002,6 +3012,36 @@ def _build_composition_fragments(composition, re_bonus, sample_prep = 'underivat
     return frags
 
 
+class _GlycanPieces:
+    """Fragments of one glycan of a glycopeptide: their masses as an array, and their labels made one by one when asked for, as a composition of 50 residues has some
+    100,000 sub-compositions and a spectrum needs the labels of a few. Each sub-composition (code: its place in the product of the parts' counts) comes as two ion types,
+    one after the other, and the cross-rings follow them all; each fragment is one cleavage"""
+    __slots__ = ('sums', 'codes', 'ions', 'parts', 'counts', 'cross')
+
+    def __init__(self, sums, codes, ions, parts, counts, cross):
+        self.sums, self.codes, self.ions, self.parts, self.counts, self.cross = sums, codes, ions, parts, counts, cross
+
+    def masses(self):
+        """The mass of every fragment"""
+        return np.concatenate([np.stack([self.sums + adjustment for _, adjustment in self.ions], axis = 1).ravel(), np.array([mass for mass, _ in self.cross], dtype = float)])
+
+    def find_single(self, part):
+        """Where the first ion type of one residue alone (Y HexNAc(1)) is among the fragments, as a list of one or none"""
+        code = math.prod(n + 1 for n in self.counts[self.parts.index(part) + 1:]) if part in self.parts else 0
+        return [2 * k for k in np.flatnonzero(self.codes == code).tolist()]
+
+    def label(self, k):
+        """The label of fragment k, as _build_composition_fragments writes it ('Y Hex(2)/HexNAc(2)', '02X HexNAc')"""
+        if k >= 2 * len(self.codes):
+            return self.cross[k - 2 * len(self.codes)][1]
+        code, pieces = int(self.codes[k // 2]), []
+        for part, n in zip(reversed(self.parts), reversed(self.counts)):
+            code, count = divmod(code, n + 1)
+            if count:
+                pieces.append(f'{part}({count})')
+        return self.ions[k % 2][0] + '/'.join(sorted(pieces, key = lambda x: x.split('(')[0]))
+
+
 @lru_cache(maxsize = 1024)
 def _glycan_on_peptide(composition_items, sample_prep, disable_X_cross_rings, n_site):
     """What one glycan of a glycopeptide fragments into, which depends on its composition alone, cached, as a search ranks the same compositions on spectrum after
@@ -3014,18 +3054,33 @@ def _glycan_on_peptide(composition_items, sample_prep, disable_X_cross_rings, n_
     | n_site (bool): whether the glycan sits on an Asn\n
     | Returns:
     | :-
-    | Returns (the glycan's intact mass, None without fragments; its sub-fragments on the intact peptide or a backbone ion, ((label,), mass, cleavages): Y/Z ions and,
-    | on an Asn, X cross-rings of the piece holding the reducing end, which there holds a HexNAc; its glycan-only sub-fragments (B/C ions and A cross-rings),
-    | (mass, label, cleavages))
+    | Returns (the glycan's intact mass, None without fragments; its sub-fragments on the intact peptide or a backbone ion: Y/Z ions and, on an Asn, X cross-rings
+    | of the piece holding the reducing end, which there holds a HexNAc; its glycan-only sub-fragments: B/C ions and A cross-rings), both as _GlycanPieces of the
+    | fragments of _build_composition_fragments, in its order
     """
-    frags = _build_composition_fragments(dict(composition_items), 0, sample_prep, disable_X_cross_rings)
-    if not frags:
+    made_of = _composition_parts(dict(composition_items), sample_prep)
+    if made_of is None:
         return None, (), ()
-    total = next((m for m, _, nc in frags if nc == 0), 0)
-    states = tuple(((gl,), gm, gc) for gm, gl, gc in frags if gc > 0 and (gl.split(' ')[0] in ('Y', 'Z') or (gl.split(' ')[0] in X_cross_rings and n_site)) and (
-        not n_site or 'HexNAc' in [c.split('(')[0] for c in gl.split(' ')[1].split('/')]))
-    only = tuple((gm, gl, gc) for gm, gl, gc in frags if gc > 0 and (gl.split(' ')[0] in ('B', 'C') or gl.split(' ')[0] in A_cross_rings))
-    return total, states, only
+    composition, mono_types, parts, part_masses = made_of
+    deriv_mass = DERIVATIZATION_MASSES.get(sample_prep, 0)
+    counts = [int(composition[m]) for m in parts]
+    part_sums, n_monos = np.zeros(1), np.zeros(1, dtype = int)
+    for m, n in zip(parts, counts):
+        part_sums = (part_sums[:, None] + part_masses[m] * np.arange(n + 1)).ravel()
+        n_monos = (n_monos[:, None] + np.arange(n + 1) * (m in mono_types)).ravel()
+    # every glycosidic bond within the fragment takes one derivatizable group
+    part_sums -= (n_monos - 1) * deriv_mass
+    # all sub-compositions with a residue but the last, the glycan itself
+    codes = np.flatnonzero(n_monos[:-1]).astype(np.int32)
+    on_peptide = codes
+    if n_site:
+        on_peptide = codes[codes // math.prod(n + 1 for n in counts[parts.index('HexNAc') + 1:]) % (composition['HexNAc'] + 1) > 0] if 'HexNAc' in parts else codes[:0]
+    cross = [(mass + get_derivatization_count(mono, kind, sample_prep) * deriv_mass, f'{kind} {mono}', kind) for mono in mono_types
+             for kind, mass in mono_attributes[mono]['mass'].items() if kind != mono]
+    states = _GlycanPieces(part_sums[on_peptide], on_peptide, (('Y ', -deriv_mass), ('Z ', -(WATER_MASS + deriv_mass))), parts, counts,
+                           [x[:2] for x in cross if n_site and not disable_X_cross_rings and x[2] in X_cross_rings and x[1].split(' ')[1] == 'HexNAc'])
+    only = _GlycanPieces(part_sums[codes], codes, (('B ', 0), ('C ', WATER_MASS)), parts, counts, [x[:2] for x in cross if x[2] in A_cross_rings])
+    return float(part_sums[-1]), states, only
 
 
 def add_charge_reduced_ions(hit_dict, molecule_mass, n_glycans, charge, mass_threshold, mass_threshold_ppm = None):
@@ -3191,24 +3246,32 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
         # y8 + HexNAc). On an N-site that residue is HexNAc, so the piece has to contain one ('02X Hex' and 'Y Hex(2)/dHex(1)' were
         # options on EEQYNSTYR), while O-sites also carry Man, Fuc, Glc, or Xyl. X cross-rings only on an N-site: the peptide + 0,2X/0,4X HexNAc of
         # N-glycopeptides were real, X cross-rings on O-glycopeptides as frequent as in the same spectra shifted out of tolerance
-        glycan_options = [[(['M'], glycan_totals[g_idx], 0), ([f'loss of glycan {g_idx + 1}'], 0.0, 1)] + list(glycan_parts[g_idx][1]) for g_idx in range(n_glycans)]
+        glycan_options = [[(['M'], glycan_totals[g_idx], 0), ([f'loss of glycan {g_idx + 1}'], 0.0, 1)] for g_idx in range(n_glycans)]
         # A backbone ion keeps each glycan on its side whole, loses it, or keeps the core HexNAc of an N-glycan (y + HexNAc in HCD): in spectra of
         # identified glycopeptides, backbone ions with any other part of a glycan were annotated no more often than in the same spectra shifted out of
         # tolerance, while the intact peptide's Y/Z and X ions were real
-        backbone_options = [[o for o in opts if o[2] == 0 or o[0][0].startswith('loss of') or (peptide_seq[glycosites[g_idx]] == 'N' and o[0][0] == 'Y HexNAc(1)')]
-                            for g_idx, opts in enumerate(glycan_options)]
+        glycan_masses = [states.masses() for _, states, _ in glycan_parts]
+        backbone_options = [opts + [([states.label(k)], float(masses[k]), 1) for k in (states.find_single('HexNAc') if peptide_seq[gs] == 'N' else [])]
+                            for opts, masses, (_, states, _), gs in zip(glycan_options, glycan_masses, glycan_parts, glycosites)]
         # Fragments far from every observed mass, as it is or less a global modification, can match none (a superset of what matching and the global modifications
         # use; the margin covers the 5-decimal rounding): of the intact peptide's glycan states and the glycan-only ions only those near one are made, as of the backbone ions
         near = (np.asarray(window_masses, dtype = float)[:, None] - np.array([0.0] + ([global_mod_mass(g, mode_mass = mode_mass) for g in global_mods_dict]
                                                                                        if not disable_global_mods else []))[None, :]).ravel()
+        heaviest = max([0.0] + ([global_mod_mass(g, mode_mass = mode_mass) for g in global_mods_dict] if not disable_global_mods else []))
+
+        def reach(masses):
+            """How far from an observed mass each fragment can lie and still match it, as it is or after a global modification"""
+            return (mass_threshold if mass_threshold_ppm is None else np.minimum(mass_threshold, (masses + heaviest) * mass_threshold_ppm / 1e6)) + 2e-4
+
         # Intact peptide with any combination of glycan states
         if n_glycans == 1 and len(near):
-            opt_masses = np.array([c[1] for c in glycan_options[0]], dtype = float)
-            opt_cleavages = np.array([c[2] for c in glycan_options[0]])
-            for k in np.flatnonzero((opt_cleavages > 0) & (opt_cleavages <= max_cleavages) & check_masses(near, full_pep + opt_masses + mode_mass, mass_threshold + 2e-4)):
-                add(full_pep + glycan_options[0][k][1] + mode_mass, [['Peptide'], list(glycan_options[0][k][0])], int(opt_cleavages[k]))
+            # the glycan lost whole, then its sub-fragments, one cleavage each
+            opt_masses = np.concatenate([[0.0], glycan_masses[0]])
+            for k in np.flatnonzero(check_masses(near, full_pep + opt_masses + mode_mass, reach(full_pep + opt_masses + mode_mass))).tolist() if max_cleavages > 0 else []:
+                add(full_pep + float(opt_masses[k]) + mode_mass, [['Peptide'], [glycan_parts[0][1].label(k - 1) if k else 'loss of glycan 1']], 1)
         else:
-            for combo in product(*glycan_options):
+            for combo in product(*(opts + [([states.label(k)], mass, 1) for k, mass in enumerate(masses.tolist())]
+                                   for opts, masses, (_, states, _) in zip(glycan_options, glycan_masses, glycan_parts))):
                 nc = sum(c[2] for c in combo)
                 if not 0 < nc <= max_cleavages:
                     continue
@@ -3227,7 +3290,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
             near_ions = {}
             if held:
                 keys = np.round(np.array([ions[k][1] for k in held])[:, None] + opt_masses[None, :] + mode_mass, 5)
-                kept = (opt_cleavages < max_cleavages)[None, :] & check_masses(targets, keys.ravel(), mass_threshold + 2e-4).reshape(keys.shape)
+                kept = (opt_cleavages < max_cleavages)[None, :] & check_masses(targets, keys.ravel(), reach(keys.ravel())).reshape(keys.shape)
                 near_ions = {k: (row_keys, row_kept) for k, row_keys, row_kept in zip(held, keys, kept)}
             for n_ion, (i, pmass) in enumerate(ions):
                 plabel = f'{ion_name}_{i}'
@@ -3253,13 +3316,11 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
             add(glycan_totals[g_idx] + mode_mass, [['No Peptide']] + glyc, 1)
             # Sub-composition glycan-only fragments, which lack the reducing end and so are B/C ions or A cross-rings
             only = glycan_parts[g_idx][2]
-            kept = (np.flatnonzero(check_masses(near, np.array([gm for gm, _, _ in only], dtype = float) + mode_mass, mass_threshold + 2e-4)) if len(near) and only
-                    else range(len(only)))
-            for k in kept:
-                gm, gl, gc = only[k]
+            only_masses = only.masses()
+            for k in np.flatnonzero(check_masses(near, only_masses + mode_mass, reach(only_masses + mode_mass))).tolist() if len(near) else range(len(only_masses)):
                 glyc = [[f'loss of glycan {j + 1}'] for j in range(n_glycans)]
-                glyc[g_idx] = [gl]
-                add(gm + mode_mass, [['No Peptide']] + glyc, gc)
+                glyc[g_idx] = [only.label(k)]
+                add(float(only_masses[k]) + mode_mass, [['No Peptide']] + glyc, 1)
             # the HexNAc oxonium ions 138.055 and 126.055 (their ratio to 144.065 tells GlcNAc from GalNAc) lose more than max_global_mods combines
             if 'HexNAc' in comp and charge > 0 and sample_prep == 'underivatized':
                 glyc = [[f'loss of glycan {j + 1}'] for j in range(n_glycans)]

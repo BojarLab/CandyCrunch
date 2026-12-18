@@ -877,6 +877,22 @@ def test_n_terminal_cyclization():
     assert not out[b3 + calculate_adduct_mass('NH3')]
 
 
+def test_glycan_on_peptide_fragments():
+    # The compact fragments of a glycan on a peptide are those of _build_composition_fragments: every label, in order, and its mass
+    from candycrunch.analysis import _build_composition_fragments, _glycan_on_peptide
+    for composition in [{'Hex': 5, 'HexNAc': 4, 'Neu5Ac': 2, 'dHex': 1}, {'Hex': 6, 'HexNAc': 2, 'P': 1}, {'HexNAc': 1}, {'Hex': 2}]:
+        for n_site in (True, False):
+            frags = _build_composition_fragments(composition, 0, 'underivatized', False)
+            total, states, only = _glycan_on_peptide(tuple(sorted(composition.items())), 'underivatized', False, n_site)
+            assert total == pytest.approx(next(m for m, _, nc in frags if nc == 0))
+            on_peptide = [(m, label) for m, label, nc in frags if nc and (label[0] in 'YZ' or (n_site and 'X ' in label)) and (not n_site or 'HexNAc' in label)]
+            glycan_only = [(m, label) for m, label, nc in frags if nc and (label[0] in 'BC' or 'A ' in label)]
+            for pieces, expected in ((states, on_peptide), (only, glycan_only)):
+                assert [pieces.label(k) for k in range(len(pieces.masses()))] == [label for _, label in expected]
+                assert pieces.masses().tolist() == pytest.approx([m for m, _ in expected])
+            assert [states.label(k) for k in states.find_single('HexNAc')] == [label for _, label in on_peptide if label == 'Y HexNAc(1)']
+
+
 def test_monosaccharide_names_stay_glycans():
     # The residue tokens spell some monosaccharides (Fuc: Phe, a dimethyl Lys, a carbamidomethyl Cys), which stay glycans; peptides of those tokens stay peptides
     for name in ['Fuc', 'Ko', 'Suc', 'FucNAc', 'Man']:
