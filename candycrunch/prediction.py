@@ -1460,13 +1460,13 @@ def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
    | :-
-   | Returns a pandas dataframe of spectra with m/z, peak dictionary, retention time, charge (SCIEX stores none; a precursor walked down its isotopes
-   | takes the walk's), intensity if True, scan (the native ID
+   | Returns a pandas dataframe of spectra with m/z, peak dictionary, retention time, charge (SCIEX stores none: of the charges IDA selects from, the one
+   | whose isotope spacing chains the most survey intensity above the precursor if 2 or more, else a walk's down its isotopes), intensity if True, scan (the native ID
    | msconvert gives the spectrum), activation and the SPECTRUM_DETAILS as in process_mzML_stack (of them analyzer, scan window lower limit and
    | header_shift), from the profile spectra centroided as TOF data
    """
     ms1_rts, ms1_mzs, ms1_ints = [], [], []
-    peak_ds, rts, mzs, scans, ms1_scans, intensities, details, activations = [], [], [], [], [], [], [], []
+    peak_ds, rts, mzs, scans, ms1_scans, intensities, details, activations, charges = [], [], [], [], [], [], [], [], []
     for scan in read_wiff(filepath):
         peaks = scan['peaks']
         if scan['ms_level'] == 1:
@@ -1479,6 +1479,25 @@ def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms
             peaks = peaks[(peaks[:, 0] < mz) | (peaks[:, 0] > mz)]
             top = peaks[np.argsort(peaks[:, 1], kind = 'stable')[::-1][:min(num_peaks, TIMS_MS2_PEAKS)]]
             peak_ds.append(dict(zip(top[:, 0].tolist(), top[:, 1].tolist())))
+            # SCIEX stores no charge state: of the charges IDA selects from, the precursor takes the one whose isotope spacing chains the most intensity upward
+            # from its survey centroid (up to four peaks, each within 0.02 of one spacing above the last, as survey centroids drift 5-9 ppm an isotope); 1 stays
+            # undetermined, as the walk leaves it. On four ZenoTOF 7600 runs (PXD050173: CID, EAD, EAciD) 95% of the precursors took a charge, that of
+            # 95% of the spectra Byonic identified (|log p| >= 2), where the walk alone charged 9%
+            charge, best = None, 0.0
+            if ms1_mzs and scan['charges']:
+                survey_mzs, survey_ints = ms1_mzs[-1], ms1_ints[-1]
+                near = np.flatnonzero(np.abs(survey_mzs - mz) <= 0.02)
+                for z in (scan['charges'] if len(near) else []):
+                    at, total = survey_mzs[near[np.argmin(np.abs(survey_mzs[near] - mz))]], 0.0
+                    for _ in range(4):
+                        step = np.flatnonzero(np.abs(survey_mzs - at - ISOTOPE_SPACING / z) <= 0.02)
+                        if not len(step):
+                            break
+                        j = step[np.argmin(np.abs(survey_mzs[step] - at - ISOTOPE_SPACING / z))]
+                        at, total = survey_mzs[j], total + float(survey_ints[j])
+                    if total > best:
+                        charge, best = z, total
+            charges.append(charge if charge != 1 else None)
             mzs.append(mz)
             rts.append(scan['rt'])
             scans.append(f"sample=1 period=1 cycle={scan['cycle']} experiment={scan['experiment']}")
@@ -1489,11 +1508,11 @@ def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms
             # The precursor intensity is the survey peak's height IDA chose it by, else the summed survey centroids within 1.5 m/z
             intensities.append(scan['precursor']['i'] if scan['precursor']['i'] > 0 else
                                float(ms1_ints[-1][(ms1_mzs[-1] >= mz - 1.5) & (ms1_mzs[-1] < mz + 1.5)].sum()) if ms1_mzs else np.nan)
-    charges = [None] * len(mzs)
     df_out = pd.DataFrame({'m/z': mzs, 'peak_d': peak_ds, 'RT': rts, 'precursor_charge': charges})
     if intensity:
         df_out['intensity'] = intensities
-    # A Q-TOF collision cell is beam-type CID, which the mzML of such runs names as such and the pipeline reads as HCD; a ZenoTOF's EAD scans are ECD
+    # A Q-TOF collision cell is beam-type CID, which the mzML of such runs names as such and the pipeline reads as HCD; a ZenoTOF's EAD scans are ECD, its
+    # EAciD scans EThcD
     df_out['scan'], df_out['activation'] = scans, activations
     df_out = df_out.assign(**{c: [d[k] for d in details] for k, c in enumerate(SPECTRUM_DETAILS)})
     ms1 = (np.array(ms1_rts), np.concatenate(ms1_mzs) if ms1_mzs else np.zeros(0, np.float32),
@@ -4682,6 +4701,10 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
                              f"short while being copied or converted") from e
     if ext == ".wiff":
         return process_wiff_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
+    # SCIEX OS also writes a run as .wiff2, an encrypted SQLite database (past its header's page size, every byte reads as random)
+    if ext == ".wiff2":
+        raise ValueError(f"{os.path.basename(spectra_filepath)} is a SCIEX .wiff2 file, which is encrypted; read the run's .wiff (with its .wiff.scan) where SCIEX OS "
+                         f"wrote one, or convert the .wiff2 to mzML with msconvert")
     if ext == ".raw":
         # Waters MassLynx runs are .raw folders, Thermo runs .raw files
         if os.path.isdir(spectra_filepath):

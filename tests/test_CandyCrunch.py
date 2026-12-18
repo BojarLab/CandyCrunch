@@ -2104,7 +2104,9 @@ def test_sciex_wiff(tmp_path):
     streams.update({'SampleSubtree/Sample1/Idx': bytes(32) + index.tobytes(), 'SampleSubtree/Sample1/DDERealTimeData': bytes(32) + slots.tobytes(),
                     'SampleSubtree/Sample1/TDCInfo': bytes(32) + struct.pack('<d', bin_ns) + bytes(32), 'SampleSubtree/Sample1/TOFCalibrationData': bytes(32) + calibration,
                     # A stream above the mini stream cutoff, read from regular sectors
-                    'SampleSubtree/Sample1/Log': bytes(range(256)) * 20})
+                    'SampleSubtree/Sample1/Log': bytes(range(256)) * 20,
+                    # The IDA method, with the charge states it selects precursors of (uint16 at bytes 48 and 50)
+                    'MethodSubtree/Method1/DeviceMethod0/DDE/DataDependant': bytes(48) + struct.pack('<2H', 2, 4)})
     path = tmp_path / 'run.wiff'
     path.write_bytes(compound_file(streams))
     assert read_compound_file(str(path)) == streams
@@ -2115,8 +2117,10 @@ def test_sciex_wiff(tmp_path):
             streams['SampleSubtree/Sample1/TOFCalibrationData'] = bytes(32) + calibration[:20] + struct.pack('<I', 0)
             path.write_bytes(compound_file(streams))
         df = load_spectra_filepath(str(path), extract_ms1 = True)
-        # Both precursors move onto their survey centroids, a few mDa from the IDA m/z; SCIEX stores no charge states
-        assert np.allclose(df['m/z'], [centres[0][1], centres[3][0]], atol = 1e-5) and df['precursor_charge'].isna().all()
+        # Both precursors move onto their survey centroids, a few mDa from the IDA m/z; SCIEX stores no charge states, so the first takes the one of IDA's
+        # whose isotope spacing chains its envelope, the second, without isotopes, none
+        assert np.allclose(df['m/z'], [centres[0][1], centres[3][0]], atol = 1e-5) and df['precursor_charge'].tolist()[0] == 2
+        assert df['precursor_charge'].isna().tolist() == [False, True]
         assert [sorted(d) for d in df['peak_d']] == [pytest.approx(centres[1], abs = 1e-5), pytest.approx(centres[4], abs = 1e-5)]
         assert df['intensity'].tolist() == [31869, 70000] and df['RT'].tolist() == pytest.approx([1150.0 / 60000, 1750.0 / 60000])
         assert df['scan'].tolist() == ['sample=1 period=1 cycle=1 experiment=2', 'sample=1 period=1 cycle=2 experiment=2'] and df['scan_low'].tolist() == [50.0, 50.0]
@@ -2124,6 +2128,12 @@ def test_sciex_wiff(tmp_path):
         assert df['analyzer'].tolist() == ['tof'] * 2 and df['activation'].tolist() == ['HCD'] * 2
         rts, mzs, ints, offsets = df.attrs['ms1']
         assert len(rts) == 2 and np.allclose(mzs[:offsets[1]], centres[0], atol = 1e-4) and ints[:offsets[1]].tolist() == [74200, 50469, 33400, 8100]
+    # A ZenoTOF's electron-activated experiment is ECD, and EThcD (EAciD) where its IDA method sets the collision energy by the precursor (byte 82)
+    streams['MethodSubtree/Method1/DeviceMethod0/Period0/Experiment1/ExperimentTOFEx'] = 'EAD Simultaneous Trapping'.encode('utf-16-le')
+    for dynamic, activation in ((0, 'ECD'), (1, 'EThcD')):
+        streams['MethodSubtree/Method1/DeviceMethod0/DDE/DataDependantExEx'] = bytes(82) + bytes([dynamic])
+        path.write_bytes(compound_file(streams))
+        assert load_spectra_filepath(str(path))['activation'].tolist() == [activation] * 2
     # A run stopped within a cycle: the index ends with a survey scan and one dependent scan, the IDA slots with that scan's slot
     index = np.concatenate([index, np.zeros(2, WIFF_SCAN)]).astype(WIFF_SCAN)
     for k, (rt, first, summed, peaks) in enumerate([(2200.0, 1389200, 4, envelope), (2350.0, 400200, 8, fragments)]):
@@ -2141,6 +2151,10 @@ def test_sciex_wiff(tmp_path):
     (tmp_path / 'run.wiff.scan').unlink()
     with pytest.raises(ValueError, match = 'wiff.scan beside it'):
         load_spectra_filepath(str(path))
+    # A SCIEX OS .wiff2 is an encrypted database
+    (tmp_path / 'run.wiff2').write_bytes(bytes(4096))
+    with pytest.raises(ValueError, match = 'encrypted'):
+        load_spectra_filepath(str(tmp_path / 'run.wiff2'))
 
 
 def test_tims_scans(tmp_path):
