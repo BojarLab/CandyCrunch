@@ -1282,14 +1282,18 @@ HYDROGEN_ATOMS = {'+H', '-H'}
 HYDROGEN_SHIFTS = ('+H', '-H', '2+H', '2-H')
 # Ions without a residue, as m/z of the singly charged ion with what a glycan needs to give it and labels for domon_costello_to_mpl/_html: the inorganic
 # anions of sulfates and phosphates (negative mode; SO3- is a radical anion), and in positive mode the protonated label of a reductively aminated glycan
-# (its net reducing-end formula, glycowork's, lacks the label's oxygen) and the diethylmethyleneammonium ion of procainamide's side chain
+# (its net reducing-end formula, glycowork's, lacks the label's oxygen), the diethylmethyleneammonium ion of procainamide's side chain, and of RapiFluor-MS's
+# urea the protonated isocyanate of its amine (C17H21N4O2+, 313.1659) and that minus diethylamine (C13H10N3O2+, 240.0768): in HCD, at 2% of the base peak
+# or more, in 18 and 17 of the 18 spectra of GPST000705 (median 18% and 34% of it), against 14 and 0 of 26,928 other positive Orbitrap spectra (0.01 Da)
 SMALL_IONS = {'HSO4': (calculate_adduct_mass('HSO4') + ELECTRON_MASS, 'S', 'HSO_{4}^{-}', 'HSO<sub>4</sub><sup>-</sup>'),
               'SO3': (calculate_adduct_mass('SO3') + ELECTRON_MASS, 'S', 'SO_{3}^{-\u2022}', 'SO<sub>3</sub><sup>-&bull;</sup>'),
               'H2PO4': (calculate_adduct_mass('H2PO4') + ELECTRON_MASS, 'P', 'H_{2}PO_{4}^{-}', 'H<sub>2</sub>PO<sub>4</sub><sup>-</sup>'),
               'PO3': (calculate_adduct_mass('PO3') + ELECTRON_MASS, 'P', 'PO_{3}^{-}', 'PO<sub>3</sub><sup>-</sup>')} | {
     label: (calculate_adduct_mass(modification_formula_dict[label] + 'O') + PROTON_MASS, label, f'[{label}+H]^{{+}}', f'[{label}+H]<sup>+</sup>')
     for label in ('2AA', '2AB', 'procainamide')} | {
-    'C5H12N': (calculate_adduct_mass('C5H12N') - ELECTRON_MASS, 'procainamide', 'C_{5}H_{12}N^{+}', 'C<sub>5</sub>H<sub>12</sub>N<sup>+</sup>')}
+    'C5H12N': (calculate_adduct_mass('C5H12N') - ELECTRON_MASS, 'procainamide', 'C_{5}H_{12}N^{+}', 'C<sub>5</sub>H<sub>12</sub>N<sup>+</sup>'),
+    'C17H21N4O2': (calculate_adduct_mass('C17H21N4O2') - ELECTRON_MASS, 'RFMS', 'C_{17}H_{21}N_{4}O_{2}^{+}', 'C<sub>17</sub>H<sub>21</sub>N<sub>4</sub>O<sub>2</sub><sup>+</sup>'),
+    'C13H10N3O2': (calculate_adduct_mass('C13H10N3O2') - ELECTRON_MASS, 'RFMS', 'C_{13}H_{10}N_{3}O_{2}^{+}', 'C<sub>13</sub>H<sub>10</sub>N<sub>3</sub>O<sub>2</sub><sup>+</sup>')}
 # Ions of the open chain a reductive amination label makes of the reducing-end residue, in negative mode, where the label holds the charge: the label with
 # carbons C1 to Ck of that residue (^{0,k}X_0, a bond of the chain cleaved), as such or after losing water, hydrogen and, from a HexNAc, acetamide or acetic
 # acid, as {name: (k, HexNAc only)}, the losses written in the name. These are the ones 2AB N-glycans give in >= 25% of their HCD spectra against <= 2% for
@@ -1329,7 +1333,8 @@ def small_ions(residues, charge, mass_tag):
         # a sulfate follows a position, O or the amine of a hexosamine (GlcNS), a phosphate a position or O (Man6P; not the P of Pen, Pse, Pyr); a composition has S/P
         present = {s for s, pattern in (('S', r'(\d|O|N)S(?![a-z])'), ('P', r'(\d|O)P(?![a-z])')) if any(r == s or re.search(pattern, r) for r in residues)}
     else:
-        present = {label for label in ('2AA', '2AB', 'procainamide') if mass_tag is not None and
+        # (RFMS where glycowork names it, from 1.12.3)
+        present = {label for label in ('2AA', '2AB', 'procainamide', 'RFMS') if mass_tag is not None and label in modification_formula_dict and
                    abs(mass_tag - calculate_adduct_mass(modification_formula_dict[label])) < 0.01}
     return {f'I_{k}': v[0] for k, v in SMALL_IONS.items() if v[1] in present}
 
@@ -3500,7 +3505,7 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
     | iupac (bool): whether to add the fragment sequence in IUPAC-condensed nomenclature to the annotations; default:False
     | intensities (list): intensities of fragment_masses; with simplify, the most intense peaks are assigned first; default:None
     | disable_global_mods (bool): whether to disable global modifications (neutral losses, adducts) and the ions without a residue (HSO4-, SO3-, H2PO4-,
-    |                             PO3- of sulfates and phosphates in negative mode, the reporter ions of a 2AA/2AB/procainamide label in positive mode); default:False
+    |                             PO3- of sulfates and phosphates in negative mode, the reporter ions of a 2AA/2AB/procainamide/RFMS label in positive mode); default:False
     | disable_X_cross_rings (bool): whether to strip out any X-type cross-rings, the open-chain ions of a labeled reducing end (CHAIN_IONS) included;
     |                               default:None (kept)
     | chance_filter (bool): whether to leave out the fragment kinds that match m/z-shifted decoy spectra as often as real ones at a wide tolerance (a
@@ -3893,6 +3898,7 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
 _PLACEMENTS = {}
 _RESIDUES = {}
 _SIALIC_IONS = {}
+_BISECT_IONS = {}
 _EXPLAINED = {}
 _CHAIN_RANKS = {}
 _FRAGMENT_TABLES = {}
@@ -3949,6 +3955,18 @@ def ranked_peaks(peaks, n = None, negated = False):
     return sorted(items, key = lambda x: -x[1])[:n] if negated else sorted(items, key = lambda x: x[1], reverse = True)[:n]
 
 
+# Bisecting GlcNAc of a released complex N-glycan by Harvey's D ion (Harvey et al. 2021, PMC8329908): in negative-mode CID the D ion, the 6-arm with the core b-Man after
+# the 3-arm left (a B-type mass), is strong, while a bisected glycan sheds its bisecting GlcNAc with water from its own D ion (D-221), at the D-18 of the glycan without it.
+# The share of D-18 in D + D-18 reads bisected at BISECT_D_SHARE or more, where the two hold BISECT_MIN_SHARE of the base peak. On the ion-trap CID spectra of the training
+# snapshot full20261109 (negative, underivatized, a 6-arm of one Man with an antenna, no floating parts; 31,468 spectra of 83 projects, readable 80% of bisected and 46% of
+# the others): bisected 95.1% of 4,992 read bisected, not bisected 7.3% of 11,687 (AUC 0.951); per structure (median share) 91.8% of 73 and 9.6% of 208; AUC above 0.5 in 30
+# of the 31 projects with five spectra of each (median 0.957); the bisected isomer has the higher share in 94% of 68 same-run, same-composition pairs; z = 1 to 3 alike. Not
+# read on hybrid, oligomannose and antenna-less 6-arms (a lone 6-Man: 10 bisected spectra, half read bisected); it fails on beam-type CID (3 readable bisected spectra, 86% of
+# 119 others read bisected), and labs may assign bisects from these ions
+BISECT_D_SHARE = 0.8
+BISECT_MIN_SHARE = 0.05
+
+
 def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance = 0.3, top_n_peaks = 20, mass_tag = None, sample_prep = 'underivatized',
                     reference_glycans = None, sialic_derivatization = None):
     """Ties a glycan structure to the MS2 peaks that support it, so a prediction can be checked instead of taken at face value: for each residue, the
@@ -3981,7 +3999,10 @@ def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance 
     | linkage it reads as, whether that is the glycan's); measured on ion-trap CID only; else None); and
     | 'candidates', one dict per competing structure: 'structure', 'support', and 'against' (peaks only the glycan or only the candidate explains, by a
     | single glycosidic cleavage, as (m/z, relative intensity, fragment names, fragment IUPAC, residues in the fragment, residue of the cleaved
-    | linkage), residue indices referring to the candidate for 'against')
+    | linkage), residue indices referring to the candidate for 'against'); and 'bisect' (for a complex N-glycan in negative mode, underivatized: whether a
+    | bisecting GlcNAc sits on the core b-Man, read from Harvey's D ion as (m/z of the most intense D-18 peak, or of the ion if there is none, the share of
+    | D-18 in D + D-18, 'bisected' or 'not bisected', whether that is the glycan's) where the two hold BISECT_MIN_SHARE of the base peak; measured on ion-trap
+    | CID only; else None)
     """
     if not isinstance(glycan, str) or '{' in glycan or not peaks:
         return {'residues': [], 'candidates': []}
@@ -4205,6 +4226,40 @@ def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance 
                 against += [(round(mz, 2), round(rel, 3), explained[v][i][0][0][0], explained[v][i][0][0][1], p) for v, p in placements.items() if explained[v][i][0]]
         out['residues'].append({'residue': residue, 'name': name, 'support': support, 'against': against,
                                 'open': [p for p in placements.values() if p not in ruled_out], 'linkage': linkage})
+    # Whether a complex N-glycan carries a bisecting GlcNAc, read from Harvey's D ion (see BISECT_D_SHARE); an intensity reading, so it is reported beside the
+    # peaks and never counted as support
+    out['bisect'] = None
+    if charge < 0 and sample_prep == 'underivatized' and sialic_derivatization is None:
+        if glycan not in _BISECT_IONS:
+            if len(_BISECT_IONS) > 5000:
+                _BISECT_IONS.clear()
+            # the D ion of the glycan without a bisecting GlcNAc (B-type mass of the 6-arm with the core b-Man), and whether it has one, for a core b-Man with
+            # a 3- and a 6-Man whose 6-arm holds no other Man and an antenna (complex), of plain residues
+            _BISECT_IONS[glycan] = None
+            gr = glycan_to_glycangraph(glycan)
+            labels = {n: d['string_labels'] for n, d in gr.nodes.items()}
+            for n in gr:
+                parent = next(iter(gr.pred[n]), None) if n % 2 == 0 and labels[n] == 'Man' else None
+                if parent is None or labels[parent] != 'b1-4' or labels[next(iter(gr.pred[parent]))] != 'GlcNAc':
+                    continue
+                arms = {labels[l].split('-')[-1]: next(iter(gr.succ[l])) for l in gr.succ[n]}
+                if labels.get(arms.get('3')) != 'Man' or labels.get(arms.get('6')) != 'Man':
+                    continue
+                arm, stack = ['Man'], [arms['6']]
+                while stack:
+                    x = stack.pop()
+                    arm.append(labels[x])
+                    stack += [next(iter(gr.succ[l])) for l in gr.succ[x]]
+                basic = Counter(map_to_basic(x, obfuscate_ptm = False) for x in arm)
+                if arm.count('Man') == 2 and basic['HexNAc'] and set(basic) <= {'Hex', 'HexNAc', 'dHex', 'Neu5Ac', 'Neu5Gc'}:
+                    _BISECT_IONS[glycan] = (composition_to_mass(basic) - WATER_MASS - PROTON_MASS, labels.get(arms.get('4')) == 'GlcNAc')
+        ions = _BISECT_IONS[glycan]
+        # a scan that stops below the D ion cannot read it
+        if ions is not None and max(peaks) >= ions[0] - mass_tolerance:
+            (d, _), (w, at) = (max(((i, mz) for mz, i in peaks.items() if abs(mz - t) <= mass_tolerance), default = (0, t)) for t in (ions[0], ions[0] - WATER_MASS))
+            if d + w >= BISECT_MIN_SHARE * (max(peaks.values()) or 1):
+                out['bisect'] = (round(float(at), 2), round(w / (d + w), 3), 'bisected' if w / (d + w) >= BISECT_D_SHARE else 'not bisected',
+                                 (w / (d + w) >= BISECT_D_SHARE) == ions[1])
     for c in candidates:
         if c in explained and c != glycan:
             out['candidates'].append({'structure': c, 'support': [(round(mz, 2), round(rel, 3)) + explained[glycan][i][0][0] for i, (mz, rel) in enumerate(observed)

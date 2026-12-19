@@ -207,8 +207,17 @@ def test_gui_fits_laptop_screens(app, tmp_path, monkeypatch):
     # each peak's fragment first, then the other candidates of its mass
     assert (table['Rank'] == 1).sum() == table['Observed m/z'].nunique()
     assert 510.19 in table['Observed m/z'].tolist() and not table['Fragment'].str.contains('<').any()
+    # A click on a column's title sorts the peaks by it, each with its other candidates under it, and what is copied and saved follows; Rel. int. starts from
+    # the most intense
+    assert panel.export.isEnabled() and '▲' in panel.fragments.toPlainText()
+    panel.fragments.anchorClicked.emit(gui.QUrl('1'))
+    intensities = [r['Relative intensity (%)'] for r in panel.fragment_records if r['Rank'] == 1]
+    assert intensities == sorted(intensities, reverse = True) and len(intensities) == table['Observed m/z'].nunique() > 1 and panel.fragment_records[0]['Rank'] == 1
+    assert all(r['Rank'] == 1 or r['Observed m/z'] == p['Observed m/z'] for p, r in zip(panel.fragment_records, panel.fragment_records[1:]))
+    panel.fragments.anchorClicked.emit(gui.QUrl('1'))
+    assert [r['Relative intensity (%)'] for r in panel.fragment_records if r['Rank'] == 1] == sorted(intensities)
     panel.show_message('')
-    assert panel.fragment_frame().empty
+    assert panel.fragment_frame().empty and not panel.export.isEnabled()
 
 
 def test_gui_dark_mode(app):
@@ -951,6 +960,31 @@ def test_gui_filter_refresh_and_pasted_peaks(app):
     tab.peaks.setPlainText('BEGIN IONS\nTITLE=run.1234.1234.2\nPEPMASS=530.19 120000\nCHARGE=1-\nm/z\tintensity\n384.15\t100\n325,12;20\nEND IONS')
     tab.annotate()
     assert tab.spectrum.request['mzs'] == [384.15, 325.12] and tab.spectrum.request['intensities'] == [100.0, 20.0]
+    # The tolerance and fragment types are in the form, not above the spectrum, and a changed setting annotates again with the whole form
+    assert tab.isAncestorOf(tab.spectrum.tolerance) and not tab.spectrum.isAncestorOf(tab.spectrum.tolerance) and not tab.spectrum.isAncestorOf(tab.spectrum.fragment_types)
+    gui._set_combo(tab.charge, -2)
+    tab.spectrum.tolerance.setValue(0.2)
+    app.processEvents()
+    assert tab.spectrum.request['charge'] == -2 and tab.spectrum.request['tolerance'] == 0.2
+
+
+def test_gui_crumbs_log(app):
+    import time
+    from candycrunch import gui
+    # An annotation of the CandyCrumbs tab goes to the log once, with what it was made with and its summary; drawn again (a resized panel), it is not written again
+    tab, logged = gui.CrumbsTab(gui.GlycanImages()), []
+    tab.log.connect(logged.append)
+    tab.structure.setText('Fuc(a1-2)Gal(b1-3)GalNAc')
+    tab.peaks.setPlainText('384.15\t100\n325.12\t20')
+    tab.annotate()
+    end = time.time() + 120
+    while not logged and time.time() < end:
+        app.processEvents()
+        time.sleep(0.05)
+    assert len(logged) == 1 and logged[0].startswith('CandyCrumbs tab: Fuc(a1-2)Gal(b1-3)GalNAc on 2 peaks (charge -1, ') and 'peaks annotated' in logged[0], logged
+    tab.spectrum.resubmit()
+    app.processEvents()
+    assert len(logged) == 1
 
 
 def test_gui_save_image(app, tmp_path, monkeypatch):

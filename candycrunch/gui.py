@@ -100,6 +100,7 @@ MZDATA_ANALYZER_TRAPS = ast.literal_eval(_constants['MZDATA_ANALYZER_TRAPS'])
 NAME_HINTS = {'glycan_class': {'N': r'n-?glycans?|ng|n(?![a-z0-9])', 'O': r'o-?glycans?|og|o(?![a-z0-9])|mucins?', 'lipid': r'gsls?|glycosphingolipids?|glycolipids?|gangliosides?',
                                'free': r'milk|hmos?'},
               'modification': {'reduced': r'(?<!non-)reduced|alditols?', 'unreduced': r'un-?reduced|non-?reduced', '2AB': r'2-?ab', '2AA': r'2-?aa', 'procainamide': r'procainamide',
+                               'RFMS': r'rapi-?fluor\w*|rfms', 'InstantPC': r'instant-?pc',
                                'PA': r'pa-?label\w*|pyridylamin\w*|2-?aminopyridin\w*', 'benzyl': r'benzyl\w*|bn-?galnac|cora',
                                'glycolate+lactate': r'bleach\w*|hypochlorit\w*|ca-?clo|oxidative\w*'},
               'sample_prep': {'permethylated': r'permethyl\w*', 'deuteropermethylated': r'deutero-?permethyl\w*', 'peracetylated': r'peracetyl\w*'}, 'lc': {'PGC': r'pgc', 'C18': r'c18', 'other': r'hilic', 'infusion': r'(?:direct-?)?infusions?|infused'}}
@@ -112,7 +113,7 @@ CLASS_ORDER = ['N', 'O', 'free', 'lipid']
 # 'unreduced' exists only in the app: wrap_inference takes a free reducing end as a custom label without mass (its reducing end check calls that 'unreduced');
 # reducing ends side by side are one choice, joined by '+' (wrap_inference takes them as a list, the first being the run's own)
 REDUCING_ENDS = [('Reduced (alditol)', 'reduced'), ('Unreduced (free reducing end)', 'unreduced'), ('2-AB', '2AB'), ('2-AA', '2AA'), ('Procainamide', 'procainamide'),
-                 ('PA (2-aminopyridine)', 'PA'), ('Reduced with NaBD4 (alditol-d1)', 'reduced_D'), ('APTS', 'APTS'), ('Aminoxy TMT', 'aminoxyTMT'),
+                 ('RapiFluor-MS', 'RFMS'), ('InstantPC', 'InstantPC'), ('PA (2-aminopyridine)', 'PA'), ('Reduced with NaBD4 (alditol-d1)', 'reduced_D'), ('APTS', 'APTS'), ('Aminoxy TMT', 'aminoxyTMT'),
                  ('Girard P', 'GirardP'), ('Benzyl glycoside (e.g., CORA)', 'benzyl'), ('Oxidative release (glycolic acid on Ser, lactic acid on Thr)', 'glycolate+lactate'),
                  ('Other label (enter its mass)', 'custom')]
 SAMPLE_PREPS = [('Underivatized', 'underivatized'), ('Permethylated', 'permethylated'), ('Deuteropermethylated (CD3)', 'deuteropermethylated'), ('Peracetylated', 'peracetylated')]
@@ -1163,7 +1164,8 @@ class Annotator(QObject):
                         if stale():
                             continue
                     diagnostic = sorted({s[0] for e in support['residues'] for s in e['support']} | {s[0] for c in support['candidates'] for s in c['support']} |
-                                        {e['linkage'][0] for e in support['residues'] if request['ion_trap'] and e.get('linkage') and e['linkage'][2] == 'a2-3'}) if support else None
+                                        {e['linkage'][0] for e in support['residues'] if request['ion_trap'] and e.get('linkage') and e['linkage'][2] == 'a2-3'} |
+                                        ({support['bisect'][0]} if request['ion_trap'] and support.get('bisect') and support['bisect'][2] == 'bisected' else set())) if support else None
                     mirror, m = None, request.get('mirror')
                     if m:
                         mirror_key = key + repr(sorted((k, v) for k, v in m.items() if k != 'title'))
@@ -1552,8 +1554,12 @@ class SpectrumPanel(QWidget):
     ms3_clicked = Signal(int)
     # (structure, fragment residues, residue of the cleaved linkage) while the mouse is on a supporting peak's marker, None when it leaves it
     support_hovered = Signal(object)
+    # (request, summary) once a spectrum is drawn, also from the cache, and (request, the error) where CandyCrumbs could not annotate it
+    annotated = Signal(object, str)
 
-    def __init__(self, palette = PALETTE):
+    def __init__(self, palette = PALETTE, settings = True):
+        """settings: whether the tolerance and fragment types sit in the panel's row of controls and annotate again when changed; False leaves both to the
+        owner (the CandyCrumbs tab's form)"""
         super().__init__()
         self.annotator, self.request, self.latest, self.canvas, self.toolbar, self.drawn = Annotator(), None, 0, None, None, None
         self.palette = palette
@@ -1561,6 +1567,8 @@ class SpectrumPanel(QWidget):
         self.annotator.done.connect(self.show_figure)
         self.annotator.prefetched.connect(self.store)
         self.fragment_html, self.hover_targets, self.label_targets, self.stick_targets, self.hovered, self.toggles = '', [], [], [], None, {}
+        # The fragment table's peaks per spectrum shown, the supporting peaks listed above it, and the column it is sorted by (its index, whether descending)
+        self.fragment_sections, self.support_html, self.fragment_sort = [], '', (0, False)
         self.controls = QHBoxLayout()
         self.controls.setContentsMargins(6, 4, 6, 0)
         self.summary = _label('', 'hint')
@@ -1590,16 +1598,18 @@ class SpectrumPanel(QWidget):
         self.save.setEnabled(False)
         self.save.clicked.connect(self.save_image)
         self.controls.addStretch(1)
-        self.controls.addWidget(QLabel('Tolerance'))
-        self.controls.addWidget(self.tolerance)
-        self.controls.addWidget(self.unit)
+        if settings:
+            self.controls.addWidget(QLabel('Tolerance'))
+            self.controls.addWidget(self.tolerance)
+            self.controls.addWidget(self.unit)
         # The fragment settings and Save image… follow the tolerance where the row has room for them and take a row of their own where it has not
         # (resizeEvent): in one row they kept the window at least 1381 px wide, wider than a laptop screen at 125% or 150% scaling
         self.more = QWidget()
         more = QHBoxLayout(self.more)
         more.setContentsMargins(0, 0, 0, 0)
-        more.addWidget(QLabel('Fragments'))
-        more.addWidget(self.fragment_types)
+        if settings:
+            more.addWidget(QLabel('Fragments'))
+            more.addWidget(self.fragment_types)
         more.addWidget(self.cartoons)
         more.addWidget(self.save)
         # Never a minimum width of the row it is in; the panel is as wide as these controls on their own
@@ -1638,15 +1648,33 @@ class SpectrumPanel(QWidget):
         layout.addWidget(self.stack, 1)
         self.fragments = QTextBrowser()
         self.fragments.setOpenLinks(False)
-        # The fragment table's rows (fragment_frame), for Copy table and Export table… in its right-click menu
+        # A column's title is a link that sorts the table by it
+        self.fragments.anchorClicked.connect(self.sort_fragments)
+        # The fragment table's rows (fragment_frame), for Copy table and Save table… in its right-click menu and Save table… above it
         self.fragment_records = []
         self.fragments.setContextMenuPolicy(Qt.CustomContextMenu)
         self.fragments.customContextMenuRequested.connect(self.fragments_menu)
-        self.tolerance.valueChanged.connect(self.resubmit)
+        # Saving the table was only in right-click menus, where people did not find it; the Fragments tab (fragment_page) shows it as the spectrum shows Save image…
+        self.export = QPushButton('Save table…')
+        self.export.setToolTip('Saves this fragment table as Excel or CSV, its rows in the order shown; right-click the table to copy it instead')
+        self.export.setEnabled(False)
+        self.export.clicked.connect(self.export_fragments)
+        self.fragment_page = QWidget()
+        page = QVBoxLayout(self.fragment_page)
+        page.setContentsMargins(0, 0, 0, 0)
+        page.setSpacing(2)
+        buttons = QHBoxLayout()
+        buttons.setContentsMargins(6, 4, 6, 0)
+        buttons.addStretch(1)
+        buttons.addWidget(self.export)
+        page.addLayout(buttons)
+        page.addWidget(self.fragments, 1)
         self.unit.currentIndexChanged.connect(lambda: self.set_tolerance(self.tolerance.value() * (1000 if self.unit.currentData() == 'ppm' else 1e-3), self.unit.currentData()))
-        self.unit.currentIndexChanged.connect(self.resubmit)
+        if settings:
+            self.tolerance.valueChanged.connect(self.resubmit)
+            self.unit.currentIndexChanged.connect(self.resubmit)
+            self.fragment_types.currentIndexChanged.connect(self.resubmit)
         self.cartoons.toggled.connect(self.resubmit)
-        self.fragment_types.currentIndexChanged.connect(self.resubmit)
         # Labels and cartoons are placed for one figure size, so a resized panel gets a freshly laid out spectrum once resizing stops
         self.relayout = QTimer(self)
         self.relayout.setSingleShot(True)
@@ -1739,6 +1767,7 @@ class SpectrumPanel(QWidget):
         self.request, self.spec, self.hover_targets, self.label_targets, self.stick_targets, self.drawn = None, None, [], [], [], None
         self.fragment_records = []
         self.save.setEnabled(False)
+        self.export.setEnabled(False)
         self.clear_highlight()
         self.latest = self.annotator.counter + 1
         self.message.setText(text)
@@ -1767,12 +1796,14 @@ class SpectrumPanel(QWidget):
             # Nothing of the spectrum shown before stays: its fragment table, or Save image…, which would save that spectrum
             self.drawn, self.fragment_records = None, []
             self.save.setEnabled(False)
+            self.export.setEnabled(False)
             self.fragments.setHtml(f'<p style="color:{MUTED}">CandyCrumbs could not annotate this spectrum with {self.request["structure"]}</p>')
             self.message.setText(f'CandyCrumbs could not annotate this spectrum with {self.request["structure"]}. Check its notation: IUPAC-condensed, a composition such as Hex3HexNAc2, or a glycopeptide.\n\n{error}')
             if self.toolbar is not None:
                 self.toolbar.hide()
             self.stack.setCurrentWidget(self.message)
             self.summary.setText('')
+            self.annotated.emit(self.request, f'could not annotate: {error}')
             return
         self.store(self.request['key'], figure, hit_dict, support)
         entry = self.cache[self.request['key']]
@@ -1843,11 +1874,11 @@ class SpectrumPanel(QWidget):
             self.stick_targets.append((figure.ms3_artists[1], tips))
 
         def fragment_rows(found, peak_d, spectrum = None):
-            """The fragment table's rows of a spectrum's annotated peaks, as HTML and as records (fragment_frame; spectrum: which one, where a mirror is
-            shown), and the tooltip of each peak"""
-            rows, records, tips, base = [], [], {}, max(peak_d.values()) or 1
+            """The fragment table's rows of a spectrum's annotated peaks, a group per peak of its HTML rows and records (fragment_frame; spectrum: which one,
+            where a mirror is shown), so that sorting keeps a peak's other candidates under it, and the tooltip of each peak"""
+            groups, tips, base = [], {}, max(peak_d.values()) or 1
             for mz in sorted(found):
-                hit = found[mz]
+                hit, rows, records = found[mz], [], []
                 for n, (names, theo, z) in enumerate(zip(hit['Domon-Costello nomenclatures'], hit['Theoretical fragment masses'], hit['Fragment charges'])):
                     # CandyCrumbs gives a multiply charged fragment as its singly charged mass, so it is turned into the m/z it is observed at
                     theo = (theo + np.sign(z) * (abs(z) - 1) * PROTON_MASS) / abs(z)
@@ -1863,18 +1894,17 @@ class SpectrumPanel(QWidget):
                                                                                 (f', z = {z}' if abs(z) > 1 else '') + ')' if n == 0 else
                                                                                 f'<br><span style="color:{MUTED}">or {domon_costello_to_html(flat)}: {theo:.4f}' +
                                                                                 (f', z = {z}' if abs(z) > 1 else '') + '</span>')
-            return rows, records, tips
+                if records:
+                    groups.append((rows, records))
+            return groups, tips
 
-        rows, self.fragment_records, tips = fragment_rows(hits, peaks, 'upper' if mirror is not None else None)
+        groups, tips = fragment_rows(hits, peaks, 'upper' if mirror is not None else None)
         # a mirrored spectrum's rows follow under a row naming it
-        mirror_rows, mirror_records, mirror_tips = fragment_rows(mirror_hits, mirror_peaks, f'mirrored: {mirror.get("title") or "second spectrum"}') if mirror is not None else ([], [], {})
-        if mirror is not None:
-            rows += [f'<tr style="background:{WASH}"><td colspan="7"><b>Mirrored: {html.escape(mirror.get("title") or "second spectrum")}</b></td></tr>'] + mirror_rows
-            self.fragment_records += mirror_records
-        self.fragment_html = (f'<table cellspacing="0" cellpadding="3" width="100%"><tr style="background:{WASH}"><th align="left">Observed m/z</th>'
-                              f'<th align="right">Rel. int. (%)</th><th align="left">Fragment</th><th align="left">Theoretical m/z</th><th align="right">Error (Da)</th>'
-                              f'<th align="right">Error (ppm)</th><th align="right">z</th></tr>{"".join(rows)}</table>')
-        self.fragments.setHtml(self.fragment_html)
+        mirror_groups, mirror_tips = fragment_rows(mirror_hits, mirror_peaks, f'mirrored: {mirror.get("title") or "second spectrum"}') if mirror is not None else ([], {})
+        self.fragment_sections = [(None, groups)] + ([(f'<tr style="background:{WASH}"><td colspan="7"><b>Mirrored: {html.escape(mirror.get("title") or "second spectrum")}</b></td></tr>', mirror_groups)]
+                                                     if mirror is not None else [])
+        self.support_html = ''
+        self.show_fragments()
         # Hovering a fragment label shows the observed and theoretical m/z of its peak, and hovering a cartoon that of the peaks it stands for
         fragments = getattr(figure.axes[0], 'cartoon_fragments', {})
         self.label_targets = [(LabelTarget(figure.axes[0], label), [(None, tips[label['xy'][0]] + (f'<br>Click to {"hide" if fragments[label["xy"][0]][1] else "draw"} its cartoon' if label['xy'][0] in fragments else ''),
@@ -1885,6 +1915,7 @@ class SpectrumPanel(QWidget):
         self.label_targets += [(LabelTarget(figure.axes[0], box), [(None, '<br>'.join([tips[mz] for mz in box['peaks'] if mz in tips] + ['Click to hide this cartoon']), box['fragment'])])
                                for box in figure.axes[0].cartoon_boxes]
         self.show_support(support)
+        self.annotated.emit(self.request, self.summary.text())
         # Once laid out; the press that asked for this spectrum took the tooltip away, and a new canvas has no cursor yet
         QTimer.singleShot(0, self.hover_again)
 
@@ -1939,7 +1970,7 @@ class SpectrumPanel(QWidget):
         menu.addAction('Copy image', lambda: self.save_image(clipboard = True))
         menu.addAction('Save image…', lambda: self.save_image())
         menu.addAction('Edit image…', lambda: self.save_image(edit = True))
-        menu.addAction('Export fragment table…', self.export_fragments)
+        menu.addAction('Save fragment table…', self.export_fragments)
         menu.addAction('Show the whole spectrum', self.toolbar.home)
         if self.toggles:
             menu.addAction('Reset fragment cartoons', self.reset_cartoons)
@@ -1948,6 +1979,31 @@ class SpectrumPanel(QWidget):
     def reset_cartoons(self):
         self.toggles = {}
         self.resubmit()
+
+    def sort_fragments(self, url):
+        """A click on a column's title (its link, the column's index) sorts the fragment table by it, a second click the other way round; relative intensity
+        starts from the most intense peak, the other columns from the smallest value"""
+        column = int(url.toString())
+        self.fragment_sort = (column, not self.fragment_sort[1] if column == self.fragment_sort[0] else column == 1)
+        self.show_fragments()
+
+    def show_fragments(self):
+        """The fragment table under the supporting peaks, where those are listed: each spectrum's annotated peaks with their other candidates under them, sorted
+        by the column of fragment_sort, whose title has an arrow; fragment_records, which Copy table and Save table… take, in the same order"""
+        column, descending = self.fragment_sort
+        columns = [('Observed m/z', 'left', 'Observed m/z'), ('Rel. int. (%)', 'right', 'Relative intensity (%)'), ('Fragment', 'left', 'Fragment'),
+                   ('Theoretical m/z', 'left', 'Theoretical m/z'), ('Error (Da)', 'right', 'Error (Da)'), ('Error (ppm)', 'right', 'Error (ppm)'), ('z', 'right', 'z')]
+        rows, self.fragment_records = [], []
+        for title, groups in self.fragment_sections:
+            rows += [title] if title else []
+            for group_rows, records in sorted(groups, key = lambda group: group[1][0][columns[column][2]], reverse = descending):
+                rows += group_rows
+                self.fragment_records += records
+        heads = ''.join(f'<th align="{align}"><a href="{i}" style="color:{INK}; text-decoration:none">{name}{(" ▼" if descending else " ▲") if i == column else ""}</a></th>'
+                        for i, (name, align, _) in enumerate(columns))
+        self.fragment_html = f'<table cellspacing="0" cellpadding="3" width="100%"><tr style="background:{WASH}">{heads}</tr>{"".join(rows)}</table>'
+        self.fragments.setHtml(self.support_html + self.fragment_html)
+        self.export.setEnabled(bool(self.fragment_records))
 
     def fragment_frame(self):
         """The fragment table shown, a row per fragment of an annotated peak; its Spectrum column only where a mirrored spectrum is shown"""
@@ -1959,7 +2015,7 @@ class SpectrumPanel(QWidget):
         menu = self.fragments.createStandardContextMenu()
         menu.addSeparator()
         menu.addAction('Copy table', lambda: QApplication.clipboard().setText(self.fragment_frame().to_csv(sep = '\t', index = False))).setEnabled(bool(self.fragment_records))
-        menu.addAction('Export table…', self.export_fragments).setEnabled(bool(self.fragment_records))
+        menu.addAction('Save table…', self.export_fragments).setEnabled(bool(self.fragment_records))
         menu.exec(self.fragments.viewport().mapToGlobal(position))
 
     def export_fragments(self):
@@ -1986,7 +2042,8 @@ class SpectrumPanel(QWidget):
         partly = sum(bool(e['support'] and e['open']) for e in tested)
         read, linkage = _neu5ac_readings(support, self.request['ion_trap'])
         self.summary.setText(self.summary.text() + f'; {sum(bool(e["support"]) and not e["open"] for e in tested)} of {len(tested)} residue{"s" if len(tested) != 1 else ""} placed by diagnostic fragments' + (f', {partly} narrowed down' if partly else '') +
-                             ''.join(f'; Neu5Ac linkage reads {v[2]}' + ('' if v[3] else ', not as shown') for v in read.values()))
+                             ''.join(f'; Neu5Ac linkage reads {v[2]}' + ('' if v[3] else ', not as shown') for v in read.values()) +
+                             (f"; D ion reads {support['bisect'][2]}" + ('' if support['bisect'][3] else ', not as shown') if self.request['ion_trap'] and support.get('bisect') else ''))
         self.summary.setToolTip(self.summary.text())
         self.hover_targets += getattr(self.canvas.figure, 'support_markers', [])
         rows = [f'<tr><td>{e["name"]}</td><td>{"<br>".join([f"{s[0]:.2f} {domon_costello_to_html(list(s[2]))} = {s[3]}" for s in e["support"][:3]] + [linkage.get(id(e))] * (id(e) in read and read[id(e)][3])) or "none"}</td>'
@@ -1995,12 +2052,14 @@ class SpectrumPanel(QWidget):
                 for e in tested + [e for e in support['residues'] if id(e) in read and e not in tested]]
         rows += [f'<tr><td>vs {c["structure"]}</td><td>{"<br>".join(f"{s[0]:.2f} {domon_costello_to_html(list(s[2]))}" for s in c["support"][:3]) or "none"}</td><td></td>'
                  f'<td style="color:{CANDY}">{"<br>".join(f"{a[0]:.2f} {domon_costello_to_html(list(a[2]))}" for a in c["against"][:3])}</td></tr>' for c in support['candidates']]
-        self.fragments.setHtml(f'<p><b>Supported by</b> <span style="color:{MUTED}">(intense peaks of a single glycosidic cleavage that no other placement of the residue, '
-                               f'or the other candidate, can form with up to two cleavages; marked lilac in the spectrum, peaks that fit only the alternative in red'
-                               f'{"; the linkage of a lone Neu5Ac from how intense [M-H-Neu5Ac]<sup>-</sup> is, 15% of the base peak or more for a2-3 in ion-trap CID" if read else ""})'
-                               f'</span></p><table cellspacing="0" cellpadding="3" width="100%"><tr style="background:{WASH}"><th align="left">Residue</th>'
-                               f'<th align="left">Supporting peaks</th><th align="left">Not told apart from</th><th align="left">Peaks against</th></tr>{"".join(rows)}'
-                               f'</table><br>' + self.fragment_html)
+        self.support_html = (f'<p><b>Supported by</b> <span style="color:{MUTED}">(intense peaks of a single glycosidic cleavage that no other placement of the residue, '
+                             f'or the other candidate, can form with up to two cleavages; marked lilac in the spectrum, peaks that fit only the alternative in red'
+                             f'{"; the linkage of a lone Neu5Ac from how intense [M-H-Neu5Ac]<sup>-</sup> is, 15% of the base peak or more for a2-3 in ion-trap CID" if read else ""}'
+                             f'{"; a bisecting GlcNAc from D-18 against Harvey&#39;s D ion (the 6-arm with the core Man), 80% of the two or more in ion-trap CID" if self.request["ion_trap"] and support.get("bisect") else ""})'
+                             f'</span></p><table cellspacing="0" cellpadding="3" width="100%"><tr style="background:{WASH}"><th align="left">Residue</th>'
+                             f'<th align="left">Supporting peaks</th><th align="left">Not told apart from</th><th align="left">Peaks against</th></tr>{"".join(rows)}'
+                             f'</table><br>')
+        self.fragments.setHtml(self.support_html + self.fragment_html)
 
     def zoom(self, event):
         """The mouse wheel zooms into m/z around the pointer and out again; the toolbar's Home and Back return as from its own zoom"""
@@ -3025,7 +3084,7 @@ class ResultsView(QWidget):
         self.ms3_panel.controls.insertWidget(1, self.ms3_fragment)
         QWidget.setTabOrder(self.ms3_fragment, self.ms3_panel.tolerance)
         self.ms3_tab.addWidget(self.ms3_panel)
-        self.ms3_tab.addWidget(self.ms3_panel.fragments)
+        self.ms3_tab.addWidget(self.ms3_panel.fragment_page)
         self.ms3_tab.setSizes([320, 120])
         self.map, self.across, self.quant = ChartView(palette = PALETTE), ChartView(palette = PALETTE), QuantPanel()
         # a right click saves or edits either chart, in any format viscose writes; the map drawn again on a light page (in a dark window, its grays were the
@@ -3035,7 +3094,7 @@ class ResultsView(QWidget):
         self.tabs = QTabWidget()
         self.tabs.setDocumentMode(True)
         self.tabs.addTab(self.spectrum, 'MS2 spectrum')
-        self.tabs.addTab(self.spectrum.fragments, 'Fragments')
+        self.tabs.addTab(self.spectrum.fragment_page, 'Fragments')
         self.tabs.addTab(self.ms3_tab, 'MS3 spectrum')
         self.tabs.setTabVisible(2, False)
         self.tabs.addTab(self.quant, 'Quantification')
@@ -4137,7 +4196,8 @@ class ResultsView(QWidget):
             return
         # The settings by the names the app gives them; the report adds what the runs tell (ion mode, mass analyzers, activation)
         named = lambda choices, value: next((label for label, v in choices if v == value), str(value))
-        lower = lambda text: text[0].lower() + text[1:] if len(text) > 1 and text[1].islower() else text
+        # (a first word with capitals inside, as RapiFluor-MS or InstantPC, keeps its case)
+        lower = lambda text: text[0].lower() + text[1:] if len(text) > 1 and text[1].islower() and text.split(' ')[0][1:].islower() else text
         classes, ends = settings.get('glycan_class', 'O'), settings.get('modification', 'reduced')
         ends = '+'.join(ends) if isinstance(ends, (list, tuple)) else ends
         end = (lower(named(REDUCING_ENDS, 'unreduced')) if not settings.get('mass_tag') else f"label of {settings['mass_tag']} Da") if ends == 'custom' else lower(named(REDUCING_ENDS, ends))
@@ -4256,6 +4316,7 @@ class ResultsView(QWidget):
 
 class CrumbsTab(QWidget):
     """Stand-alone CandyCrumbs: annotate any peak list with any glycan, composition, or glycopeptide"""
+    log = Signal(str)
 
     def __init__(self, images):
         super().__init__()
@@ -4312,6 +4373,16 @@ class CrumbsTab(QWidget):
         form.addRow('Tag mass', self.mass_tag)
         form.addRow('Derivatization', self.sample_prep)
         form.addRow('Sialic acid linkage', self.sialic)
+        # The tolerance and fragment types set the annotation as the settings here do, so they are in this form rather than above the spectrum
+        self.spectrum = SpectrumPanel(settings = False)
+        tolerance = QWidget()
+        tolerance.setToolTip(self.spectrum.tolerance.toolTip())
+        row = QHBoxLayout(tolerance)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addWidget(self.spectrum.tolerance, 1)
+        row.addWidget(self.spectrum.unit)
+        form.addRow('Fragment tolerance', tolerance)
+        form.addRow('Fragment types', self.spectrum.fragment_types)
         form.addRow('Max. cleavages', self.cleavages)
         form.addRow('Fragmentation', self.fragmentation)
         form.addRow('MS3 precursor', self.ms3_precursor)
@@ -4320,11 +4391,10 @@ class CrumbsTab(QWidget):
         self.go = QPushButton('Annotate spectrum')
         self.go.setObjectName('run')
         layout.addWidget(self.go)
-        self.spectrum = SpectrumPanel()
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
         tabs.addTab(self.spectrum, 'Annotated spectrum')
-        tabs.addTab(self.spectrum.fragments, 'Fragments')
+        tabs.addTab(self.spectrum.fragment_page, 'Fragments')
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(form_widget)
         splitter.addWidget(tabs)
@@ -4347,12 +4417,36 @@ class CrumbsTab(QWidget):
         self.structure.returnPressed.connect(self.annotate)
         self.modification.currentIndexChanged.connect(lambda: form.setRowVisible(self.mass_tag, self.modification.currentData() == 'custom'))
         self.go.clicked.connect(self.annotate)
+        # Once a spectrum is annotated, a changed setting annotates it again, as the tolerance and fragment types did above the spectrum, so the spectrum never
+        # shows other settings than the form; through a timer, so that load, which sets them all and then annotates, annotates once
+        self.again = QTimer(self)
+        self.again.setSingleShot(True)
+        self.again.setInterval(0)
+        self.again.timeout.connect(self.annotate)
+        for box in (self.charge, self.modification, self.sample_prep, self.sialic, self.fragmentation, self.carrier, self.spectrum.unit, self.spectrum.fragment_types):
+            box.currentIndexChanged.connect(lambda: self.spectrum.spec is not None and self.again.start())
+        for box in (self.mass_tag, self.cleavages, self.ms3_precursor, self.spectrum.tolerance):
+            box.valueChanged.connect(lambda: self.spectrum.spec is not None and self.again.start())
         # Ctrl+Enter annotates from anywhere in the tab, also from the peak list, where Enter starts a new line
         QShortcut(QKeySequence('Ctrl+Return'), self, self.annotate).setContext(Qt.WidgetWithChildrenShortcut)
         self.go.setToolTip(f'Annotates the peaks with the structure ({QKeySequence("Ctrl+Return").toString(QKeySequence.NativeText)})')
         images.ready.connect(lambda key: key[:2] == (self.structure.text().strip(), False) and self.update_preview())
         self.support_highlight = None
         self.spectrum.support_hovered.connect(lambda highlight: (setattr(self, 'support_highlight', highlight), self.update_preview()))
+        # The inputs of the annotation last written to the log
+        self.logged = None
+        self.spectrum.annotated.connect(self.log_annotation)
+
+    def log_annotation(self, request, summary):
+        """Writes an annotation to the log (View > Log): what it was made with, as CandyCrumbs takes it, and the summary shown above the spectrum; once per
+        input, as a resized panel or a toggled cartoon draws it again"""
+        inputs = {k: v for k, v in request.items() if k not in ('figsize', 'cartoons', 'toggles', 'palette', 'key')}
+        if inputs == self.logged:
+            return
+        self.logged = inputs
+        settings = ([f'charge {request["charge"]:+d}', request['sample_prep']] + ([f'mass tag {request["mass_tag"]:.4f} Da'] if request['mass_tag'] else []) +
+                    [f'tolerance {request["ppm"]:g} ppm' if request['ppm'] is not None else f'tolerance {request["tolerance"]:g} Da'] + [f'{k} = {v}' for k, v in request['kwargs'].items()])
+        self.log.emit(f'CandyCrumbs tab: {request["structure"]} on {len(request["mzs"])} peaks ({", ".join(settings)}): {summary}\n')
 
     def update_preview(self):
         text = self.structure.text().strip()
@@ -4400,6 +4494,8 @@ class CrumbsTab(QWidget):
         # A number typed into a spin box counts once the box loses focus or takes Enter (no keyboard tracking), which Ctrl+Return does not do
         if isinstance(QApplication.focusWidget(), (QSpinBox, QDoubleSpinBox)):
             QApplication.focusWidget().interpretText()
+        # (after the line above, whose new value asks for an annotation too) this one reads every setting changed since the last
+        self.again.stop()
         # Columns are split at tabs or semicolons, else at spaces, else at commas (CSV). Within a column, a comma is a decimal comma where its line has no '.'
         # (Excel or CSV in comma-decimal locales: 1234,5678<Tab>100, also space-separated) and a thousands separator where it has one (Excel's 1,250,000 gave 1,
         # and 1,204.0874 m/z 1), the later of a point and a comma is the decimal mark (1.250,5), and spaces within a tab-separated column separate thousands
@@ -5413,6 +5509,7 @@ class MainWindow(QMainWindow):
         self.compare.changed.connect(lambda: setattr(self.results, 'dirty', True))
         self.compare.status.connect(lambda text: self.statusBar().showMessage(text, 6000))
         self.compare.log.connect(self.append_log)
+        self.crumbs.log.connect(self.append_log)
         self.settings.inputs['taxonomy_level'].currentTextChanged.connect(self.load_taxa)
         self.taxa_ready.connect(lambda taxa: self.settings.taxa.setModel(QStringListModel(taxa, self.settings.taxa)))
         self.references_ready.connect(lambda: self.results.row is not None and self.results.update_detail())

@@ -1689,7 +1689,8 @@ def ion_trace(ms1, mz, rt, half_width = 0.75, ppm = 7.0):
     return out
 
 
-def isolation_window_precursors(ms1, rt, mz, charge, width, min_share = 0.2, charges = range(2, 9), ppm = 10.0, averaged = 6, isotope_spacing = ISOTOPE_SPACING):
+def isolation_window_precursors(ms1, rt, mz, charge, width, min_share = 0.2, charges = range(2, 9), ppm = 10.0, averaged = 6, isotope_spacing = ISOTOPE_SPACING,
+                                center = None):
     """the other precursors an MS2 scan isolated with its own (a chimeric spectrum): the isotope envelopes in its isolation window in the survey scan before it besides the
     precursor's, each with its charge (the most isotope peaks on either side of its strongest peak in the window, a tie to the higher charge), monoisotopic m/z
     (averaged_precursor_mz) and share (its intensity in the window over the precursor's). The window is centered on the precursor's most intense isotope peak, the peak the
@@ -1702,6 +1703,7 @@ def isolation_window_precursors(ms1, rt, mz, charge, width, min_share = 0.2, cha
     | mz (float): monoisotopic m/z of its precursor
     | charge (int): the precursor's charge
     | width (float): the isolation window's width in m/z
+    | center (float): the window's center, for a data-independent window whose mz and charge are None; default:None (center on the precursor's isolated peak)
     | min_share (float): smallest share an envelope must have; default:0.2
     | charges (iterable): the charges an envelope may have; default:2 to 8
     | ppm (float): half-width of a peak's window; default:10.0
@@ -1733,16 +1735,25 @@ def isolation_window_precursors(ms1, rt, mz, charge, width, min_share = 0.2, cha
                 return True
         return False
 
-    own = envelope(mz, charge)
-    if not own.any():
-        return out
-    # the isolated peak is the strongest of the precursor's from its monoisotopic one up
-    peaks = own & (scan_mz >= mz * (1 - ppm * 1e-6))
-    center = scan_mz[peaks][np.argmax(scan_int[peaks])] if peaks.any() else mz
-    window = (scan_mz >= center - width / 2) & (scan_mz <= center + width / 2)
-    total = float(scan_int[own & window].sum())
-    used |= own
-    seen = [(mz, charge)]
+    if mz is None:
+        # a data-independent window: no precursor of its own to centre on or measure against, but the file holds the centre, so take it as given, keep every
+        # envelope in the window and express each share against the window's whole intensity
+        if center is None:
+            raise ValueError("isolation_window_precursors needs either a precursor m/z or, for a DIA window, its center")
+        window = (scan_mz >= center - width / 2) & (scan_mz <= center + width / 2)
+        total = float(scan_int[window].sum())
+        seen = []
+    else:
+        own = envelope(mz, charge)
+        if not own.any():
+            return out
+        # the isolated peak is the strongest of the precursor's from its monoisotopic one up
+        peaks = own & (scan_mz >= mz * (1 - ppm * 1e-6))
+        center = scan_mz[peaks][np.argmax(scan_int[peaks])] if peaks.any() else mz
+        window = (scan_mz >= center - width / 2) & (scan_mz <= center + width / 2)
+        total = float(scan_int[own & window].sum())
+        used |= own
+        seen = [(mz, charge)]
     if total <= 0:
         return out
     for p in np.flatnonzero(window & ~used)[np.argsort(-scan_int[window & ~used], kind = 'stable')]:
@@ -2199,7 +2210,7 @@ def process_for_inference(df, glycan_class, mode = 'negative', modification = 'r
    | df (dataframe): condensed dataframe from condense_dataframe
    | glycan_class (int or list): 0 = O-linked, 1 = N-linked, 2 = lipid/free, or one such code per row
    | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default: 'negative'
-   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
+   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
    | lc (string): type of liquid chromatography; options are 'PGC', 'C18', and 'other' (any other value, such as 'infusion', is read as 'other'); default:'PGC'
    | trap (string): mass analyzer of the MS2 spectra (the survey scan analyzer is read from the file); options are 'linear', 'orbitrap', 'amazon', and 'other'; default:'linear'
    | rt_max_default (float): minimum maximum retention time to normalize to; default: 30.0
@@ -2426,7 +2437,7 @@ def mass_check(mass, glycan, mode = 'negative', modification = 'reduced', sample
    | mass (float): observed m/z
    | glycan (string): glycan in IUPAC-condensed nomenclature
    | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default: 'negative'
-   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
+   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
    | mass_tag (float): label mass to add when calculating possible m/z (the mass of a 'custom' label); default:None
    | double_thresh (float): mass threshold over which to consider doubly-charged ions; default:900
@@ -3982,7 +3993,7 @@ def domain_filter(df_out, glycan_class, mode = 'negative', modification = 'reduc
    | df_out (dataframe): df_out generated within wrap_inference
    | glycan_class (string or list): glycan class of the run, options are "O", "N", "lipid", "free", or a list of several measured together
    | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default: 'negative'
-   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
+   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
    | max_charge (int): maximum signed charge to consider for composition matching etc.; default:-3
    | mass_tolerance (float): the general mass tolerance that is used for composition matching; default:0.5
@@ -4270,7 +4281,7 @@ def impute(df_out, pred_thresh, mode = 'negative', modification = 'reduced', sam
     | df_out (dataframe): prediction dataframe generated within wrap_inference
     | pred_thresh (float): confidence given to an imputed prediction
     | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default:'negative'
-    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
+    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
     | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
     | mass_tag (float): mass of custom reducing end tag that should be considered if relevant; default:0.0
     | glycan_class (string or list): glycan class of the run, options are "O", "N", "lipid", "free", or a list of several measured together; default:"O"
@@ -5338,7 +5349,7 @@ def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_cl
     | glycan_class (string or list): glycan class of the run, options are "O", "N", "lipid", "free", or a list of several measured together
     | df_use (dataframe): sugarbase-like database of glycans with species associations etc.
     | mode (string): mass spectrometry mode, either 'negative' or 'positive'
-    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'
+    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'
     | mass_tag (float): mass of custom reducing end tag that should be considered if relevant
     | filter_out (set): set of monosaccharide or modification types that is used to filter out compositions (e.g., if you know there is no Pen)
     | mass_tolerance (float): the general mass tolerance (in Da) that is used for composition matching
@@ -5439,7 +5450,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
     | df_out (dataframe): a dataframe of augmented predictions
     | get_missing (bool): whether to also organize spectra without a matching prediction but a valid composition
     | mode (string): mass spectrometry mode, either 'negative' or 'positive'
-    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'
+    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'
     | mass_tag (float): mass of custom reducing end tag that should be considered if relevant
     | ppm_thresh (float): ppm error threshold; the file's own robust ppm error spread can only make it stricter
     | rt_diff (float): maximum retention time difference (in minutes) for combining adduct species of one glycan
@@ -6388,9 +6399,12 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
             names = [re.sub(r'_(\d+)_(.).*', lambda m: m[1] + m[2].lower(), s[2][0]) for s in e['support'][:2]]
             texts += [e['name'] + ' (' + ', '.join(f'{s[0]:.1f} {n}' for s, n in zip(e['support'], names)) + ')'] if names else []
             texts += [f"against {e['name']} ({a[0]:.1f} fits {a[4]})" for a in e['against'][:1]]
-        # the linkage of a lone Neu5Ac read from how intense [M-H-Neu5Ac]- is, after the residue counts, which it is not part of
+        # the linkage of a lone Neu5Ac read from how intense [M-H-Neu5Ac]- is, and the bisect from D-18 against Harvey's D ion, after the residue counts, which
+        # they are not part of
         readings = [f"Neu5Ac linkage reads {e['linkage'][2]}" + ('' if e['linkage'][3] else ', not as shown') + f" ([M-H-Neu5Ac]- {e['linkage'][0]:.1f} at {e['linkage'][1]:.0%})"
                     for e in support['residues'] if ion_trap and e.get('linkage')]
+        readings += [f"D ion reads {support['bisect'][2]}" + ('' if support['bisect'][3] else ', not as shown') +
+                     f" (D-18 {support['bisect'][0]:.1f} at {support['bisect'][1]:.0%} of D + D-18)"] if ion_trap and support.get('bisect') else []
         supported_by.append('; '.join(([f"{sum(bool(e['support']) for e in tested)}/{len(tested)} residues supported" + (': ' + '; '.join(texts) if texts else '')] if tested else []) + readings))
     df_out['supported_by'] = supported_by
     # One calibrated confidence per structure (the probability that it is the peak's glycan, see confidence.py) takes the place of the scores it is built
@@ -7021,7 +7035,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
    | bin_num (int): number of bins for binning; don't change; default: 2048
    | max_charge (int): maximum signed charge to consider for composition matching etc.; default:-3
    | frag_num (int): how many top fragments to show in df_out per spectrum; default:100
-   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom', or a list of them for
+   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom', or a list of them for
    |                       glycans of several reducing ends in one run (e.g., ['glycolate', 'lactate'] for O-glycans released oxidatively from Ser and Thr),
    |                       the first being the run's own: the others are searched in runs of their own, a spectrum keeps the reducing end whose structure its
    |                       fragments explain best, and the rows name it in a column reducing_end; default:'reduced'
@@ -8635,7 +8649,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
    | bin_num (int): number of bins for binning; don't change; default: 2048
    | max_charge (int): maximum signed charge to consider for composition matching etc.; default:-3
    | frag_num (int): how many top fragments to show in df_out per spectrum; default:100
-   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom', or a list of them for
+   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom', or a list of them for
    |                       glycans of several reducing ends in one run (e.g., ['glycolate', 'lactate'] for O-glycans released oxidatively from Ser and Thr),
    |                       the first being the run's own: the others are searched in runs of their own, a spectrum keeps the reducing end whose structure its
    |                       fragments explain best, and the rows name it in a column reducing_end; default:'reduced'
@@ -9674,7 +9688,7 @@ def supplement_prediction(df_in, glycan_class, mode = 'negative', modification =
    | df_in (pandas dataframe): output file produced by wrap_inference
    | glycan_class (string): glycan class as string, options are "O", "N", "lipid", "free"
    | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default: 'negative'
-   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
+   | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated
    | mass_tag (float): mass of custom reducing end tag that should be considered if relevant; default:None\n
    | Returns:

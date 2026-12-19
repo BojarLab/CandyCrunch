@@ -528,7 +528,8 @@ def write_report(report, filepath, drawings = True, spectra = True):
             except Exception:
                 support = None
             diagnostic = sorted({s[0] for e in support['residues'] for s in e['support']} | {s[0] for c in support['candidates'] for s in c['support']} |
-                                {e['linkage'][0] for e in support['residues'] if a['ion_trap'] and e.get('linkage') and e['linkage'][2] == 'a2-3'}) if support else None
+                                {e['linkage'][0] for e in support['residues'] if a['ion_trap'] and e.get('linkage') and e['linkage'][2] == 'a2-3'} |
+                                ({support['bisect'][0]} if a['ion_trap'] and support.get('bisect') and support['bisect'][2] == 'bisected' else set())) if support else None
             _, ax = plot_annotated_spectrum(a['structure'], list(a['peaks']), list(a['peaks'].values()), mass_threshold = a['tolerance'], charge = a['charge'],
                                             mass_tag = a['mass_tag'], sample_prep = a['sample_prep'], hit_dict = hits, diagnostic = diagnostic, figsize = (9, 3.6),
                                             label_fontsize = 7)
@@ -547,7 +548,8 @@ REDUCING_END_GROUPS = {'free': '', 'glycosylaminitol': 'NH3-O', 'glycosylamine':
 # CandyCrunch's settings in the terms of GlycoPOST's MIRAGE 2025 submission form (project type Glycomics MS 2025), its dropdown entries where it has them
 MIRAGE_SAMPLES = {'N': 'N-linked oligosaccharides', 'O': 'O-linked oligosaccharides', 'free': 'Oligosaccharides', 'lipid': 'Glycolipids'}
 MIRAGE_ENDS = {'reduced': 'Reduction to alditols', 'reduced_D': 'Reduction to alditols with borodeuteride', '2AA': '2-AA label', '2AB': '2-AB label',
-               'procainamide': 'Procainamide label', 'PA': '2-PA label (pyridylamination)', 'APTS': 'APTS label', 'aminoxyTMT': 'aminoxyTMT label',
+               'procainamide': 'Procainamide label', 'PA': '2-PA label (pyridylamination)', 'APTS': 'APTS label', 'RFMS': 'RapiFluor-MS label',
+               'InstantPC': 'InstantPC label', 'aminoxyTMT': 'aminoxyTMT label',
                'GirardP': "Girard's reagent P label", 'benzyl': 'Benzyl glycosides', 'glycolate': 'Oxidative release (glycolic acid of Ser)',
                'lactate': 'Oxidative release (lactic acid of Thr)', 'custom': 'Free reducing end'}
 MIRAGE_PREPS = {'permethylated': 'Permethylation', 'deuteropermethylated': 'Permethylation (deuterated)', 'peracetylated': 'Peracetylation'}

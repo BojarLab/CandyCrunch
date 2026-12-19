@@ -619,6 +619,22 @@ def test_supporting_ions():
     assert [(c['structure'], [s[0] for s in c['support']], c['against']) for c in out['candidates']] == [(isomer, [510.19], [])]
 
 
+def test_supporting_ions_bisect():
+    # Harvey's D ion of A2G2 (the 6-arm with the core b-Man, 688.23) against its D-18 (670.22): the non-bisected glycan keeps D, the bisected one sheds its
+    # bisecting GlcNAc with water from its own D ion (891.31), which lands on 670.22; no reading where the two stay below 5% of the base peak, in positive
+    # mode, derivatized, or on a hybrid or antenna-less 6-arm
+    a2g2 = 'Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    a2g2b = 'Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)Man(a1-6)][GlcNAc(b1-4)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    plain, shed = {688.23: 40.0, 670.22: 10.0, 1638.6: 100.0}, {688.23: 4.0, 670.22: 60.0, 1841.7: 100.0}
+    assert supporting_ions(a2g2, plain, charge = -1)['bisect'] == (670.22, 0.2, 'not bisected', True)
+    assert supporting_ions(a2g2b, shed, charge = -1)['bisect'] == (670.22, 0.938, 'bisected', True)
+    assert supporting_ions(a2g2, shed, charge = -1)['bisect'][2:] == ('bisected', False)
+    assert supporting_ions(a2g2b, {688.23: 2.0, 670.22: 2.0, 1841.7: 100.0}, charge = -1)['bisect'] is None
+    assert supporting_ions(a2g2b, shed, charge = 1)['bisect'] is None and supporting_ions(a2g2b, shed, charge = -1, sample_prep = 'permethylated')['bisect'] is None
+    assert supporting_ions('GlcNAc(b1-2)Man(a1-3)[Man(a1-3)[Man(a1-6)]Man(a1-6)][GlcNAc(b1-4)]Man(b1-4)GlcNAc(b1-4)GlcNAc', shed, charge = -1)['bisect'] is None
+    assert supporting_ions('GlcNAc(b1-2)Man(a1-3)[Man(a1-6)][GlcNAc(b1-4)]Man(b1-4)GlcNAc(b1-4)GlcNAc', {323.1: 5.0, 305.1: 60.0, 1100.0: 100.0}, charge = -1)['bisect'] is None
+
+
 def test_candycrumbs_chance_filter():
     # At a wide tolerance simplify does not pick a cross-ring with a neutral loss (a chance match); the full option list (simplify = False) and
     # chance_filter = False keep it, and at an accurate tolerance the filter is off
@@ -684,6 +700,20 @@ def test_candycrumbs_label_chain_ions(modification):
     if modification == '2AB':
         assert abs(get_fragment_mass('GlcNAc(b1-4)GlcNAc', 'I_03X0-C2H5NO-H2O', -1, mass_tag) - 173.0720) < 1e-3
         assert domon_costello_to_label(['I_03X0-C2H5NO-H2O']) == '^{0,3}X_{0} - C_{2}H_{5}NO - H_{2}O'
+
+
+def test_candycrumbs_rfms_reporters():
+    # RapiFluor-MS's urea gives the protonated isocyanate of its amine (313.1659) and that minus diethylamine (240.0768) in positive mode, by mass_tag
+    # (GPST000705's HCD spectra of FA2 at [M+2H]2+); a glycan without the label, negative mode and disable_global_mods give neither
+    mass_tag = calculate_adduct_mass(modification_formula_dict['RFMS'])
+    masses = [313.1659, 240.0768]
+    reporters = lambda **kwargs: {name for v in CandyCrumbs(IGG_G0F, masses, 0.003, simplify = False, **kwargs).values() if v
+                                  for d in v['Domon-Costello nomenclatures'] for name in d if name.startswith('I_')}
+    assert reporters(charge = 1, mass_tag = mass_tag) == {'I_C17H21N4O2', 'I_C13H10N3O2'}
+    assert not reporters(charge = 1, mass_tag = 0.0) and not reporters(charge = 1, mass_tag = mass_tag, disable_global_mods = True)
+    assert not reporters(charge = -1, mass_tag = mass_tag)
+    assert all(abs(get_fragment_mass(IGG_G0F, name, 1, mass_tag) - m) < 1e-4 for name, m in zip(('I_C17H21N4O2', 'I_C13H10N3O2'), masses))
+    assert domon_costello_to_label(['I_C17H21N4O2']) == 'C_{17}H_{21}N_{4}O_{2}^{+}'
 
 
 # Settings that take generate_atomic_frags through its paths: cross-rings, global modifications (metal cation pairs, hydrogen shifts, CO2/SO4 of acidic
