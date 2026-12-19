@@ -2397,7 +2397,17 @@ def test_qtof_mzml(tmp_path):
     assert len(df.attrs['ms1'][0]) == 1 and np.allclose(df['m/z'], 608.3163, atol = 1e-4) and np.allclose(df['intensity'], 1.51e6)
     # TOF MS2 keep their 100 most intense peaks, and the unfragmented envelope of a precursor with a charge state goes
     assert [len(p) for p in df['peak_d']] == [100, 100] and not any(608.2 < m < 609.5 for m in df['peak_d'][1])
-    assert df.attrs['detected_trap'] == 'other' and df.attrs['detected_ms1_trap'] == 'tof'
+    assert df.attrs['detected_trap'] == 'other' and df.attrs['detected_ms1_trap'] == 'tof' and df.attrs['tof_peaks'] == 100
+    # tof_peaks None keeps them all, most intense first, of which the default's 100 are the first; a .cc keeps them all and is read as the raw file is
+    whole = process_mzML_stack(str(path), intensity = True, extract_ms1 = True, tof_peaks = None)
+    assert [len(p) for p in whole['peak_d']] == [321, 320] and whole.attrs['tof_peaks'] is None
+    assert all(list(w.items())[:100] == list(p.items()) and list(w.values()) == sorted(w.values(), reverse = True) for w, p in zip(whole['peak_d'], df['peak_d']))
+    extract_spectra(str(path), str(tmp_path / 'qtof.cc'), 'cc')
+    raw, cc = load_spectra_filepath(str(path)), load_spectra_filepath(str(tmp_path / 'qtof.cc'))
+    assert [list(p.items()) for p in cc['peak_d']] == [list(p.items()) for p in raw['peak_d']] and cc.attrs['tof_peaks'] == 100
+    kept = load_spectra_filepath(str(tmp_path / 'qtof.cc'), tof_peaks = None, peak_arrays = True)
+    assert [m.tolist() for m in kept['peak_mz']] == [list(p) for p in whole['peak_d']] and kept.attrs['tof_peaks'] is None
+    assert [m.tolist() for m in load_spectra_filepath(str(tmp_path / 'qtof.cc'), tof_peaks = 30, peak_arrays = True)['peak_mz']] == [list(p)[:30] for p in whole['peak_d']]
 
 
 def test_agilent_mgf(tmp_path):

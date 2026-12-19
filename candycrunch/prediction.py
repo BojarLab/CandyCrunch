@@ -416,12 +416,13 @@ def refine_tof_precursors(ms1, mzs, rts, scans, charges):
 
 
 def process_mzML_stack(filepath, num_peaks = 1000,
-                       ms_level = 2, intensity = False, extract_ms1 = False):
+                       ms_level = 2, intensity = False, extract_ms1 = False, tof_peaks = TIMS_MS2_PEAKS):
     """function extracting all MS/MS spectra from .mzML file\n
    | Arguments:
    | :-
    | filepath (string): absolute filepath to the .mzML file
    | num_peaks (int): max number of peaks to extract from spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS2 spectrum of a TOF instrument keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | ms_level (int): which MS^n level to extract; default:2
    | intensity (bool): whether to extract precursor ion intensity from spectra; default:False
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
@@ -504,8 +505,10 @@ def process_mzML_stack(filepath, num_peaks = 1000,
                 peaks = peaks[(peaks[:, 0] < iso_mz - window.get('MS:1000828', 0)) | (peaks[:, 0] > upper)]
             # dict(zip()) over the two columns is the same dict as dict() over the rows, without a row view per peak (~2.5x faster)
             # TOF MS2 spectra hold hundreds to thousands of centroids, mostly single ions, against the 10-50 peaks of the ion trap spectra the model was
-            # trained on; their 100 most intense peaks gave more glycans, with fewer false ones, on timsTOF data
-            mz_i_dict = dict(zip(*peaks[peaks[:, 1].argsort(kind = 'stable')][-(min(num_peaks, TIMS_MS2_PEAKS) if tof else num_peaks):].T))
+            # trained on; their 100 most intense peaks gave more glycans, with fewer false ones, on timsTOF data (TIMS_MS2_PEAKS, the default tof_peaks). They
+            # are kept most intense first, as every TOF reader keeps them, so that the first tof_peaks of a .cc holding more are the reader's
+            ordered = peaks[peaks[:, 1].argsort(kind = 'stable')]
+            mz_i_dict = dict(zip(*(ordered[-min(num_peaks, tof_peaks or num_peaks):][::-1] if tof else ordered[-num_peaks:]).T))
             if mz_i_dict:
                 if not spectrum['precursor'] or unactivated(next((cv.get('value', '') for cv in spectrum['element'].iter(f'{ns}cvParam')
                                                                    if cv.get('accession') == 'MS:1000512'), '')):
@@ -614,6 +617,8 @@ def process_mzML_stack(filepath, num_peaks = 1000,
     df_out.attrs['detected_mode'] = detected_mode
     df_out.attrs['detected_trap'] = detected_trap
     df_out.attrs['detected_ms1_trap'] = detected_ms1_trap
+    if 'analyzer' in df_out and df_out['analyzer'].eq('tof').any():
+        df_out.attrs['tof_peaks'] = tof_peaks
     if extract_ms1:
         df_out.attrs['ms1'] = ms1
     return df_out
@@ -912,12 +917,13 @@ def process_raw_stack(filepath, num_peaks = 1000, ms_level = 2, intensity = Fals
     return df_out
 
 
-def process_mzdata_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False):
+def process_mzdata_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, tof_peaks = TIMS_MS2_PEAKS):
     """function extracting all MS/MS spectra from an mzData file (e.g., Agilent MassHunter's MzDataExport of a Q-TOF run)\n
    | Arguments:
    | :-
    | filepath (string): absolute filepath to the mzData file
    | num_peaks (int): max number of peaks to extract from spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS2 spectrum of a TOF instrument keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | intensity (bool): whether to extract precursor ion intensity from spectra; default:False
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
@@ -981,7 +987,7 @@ def process_mzdata_stack(filepath, num_peaks = 1000, intensity = False, extract_
             # the monoisotopic peak, which the isolation target often lies above, up to 6 isotopes above the target
             peaks = peaks[(peaks[:, 0] < mono - 0.05) | (peaks[:, 0] > max(mz, mono) + 6 * ISOTOPE_SPACING / charge + 0.05)]
         # TOF MS2 spectra hold over a thousand centroids, mostly single ions, of which the 100 most intense are kept, as for Q-TOF mzML
-        n_top, negated = min(num_peaks, TIMS_MS2_PEAKS) if trap == 'other' else num_peaks, -peaks[:, 1]
+        n_top, negated = min(num_peaks, tof_peaks or num_peaks) if trap == 'other' else num_peaks, -peaks[:, 1]
         # (of the peaks at or above the n_top-th most intense, in the stable order of all of them, so equal intensities keep their order; with a NaN
         # cut, fewer than n_top peaks have an intensity, and all are sorted)
         if n_top and len(negated) > n_top and not np.isnan(cut := np.partition(negated, n_top - 1)[n_top - 1]):
@@ -999,17 +1005,20 @@ def process_mzdata_stack(filepath, num_peaks = 1000, intensity = False, extract_
     df_out['header_shift'] = df_out['header_shift'] - df_out['m/z']
     df_out.attrs['detected_mode'] = detected_mode
     df_out.attrs['detected_trap'], df_out.attrs['detected_ms1_trap'] = trap or None, 'tof' if trap == 'other' else trap or None
+    if trap == 'other':
+        df_out.attrs['tof_peaks'] = tof_peaks
     if extract_ms1:
         df_out.attrs['ms1'] = ms1
     return df_out
 
 
-def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False):
+def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, tof_peaks = TIMS_MS2_PEAKS):
     """function extracting all MS/MS spectra from a Bruker timsTOF .d folder (DDA-PASEF, with an analysis.tdf)\n
    | Arguments:
    | :-
    | filepath (string): absolute path to the .d folder
    | num_peaks (int): max number of peaks to extract from spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS2 spectrum keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | intensity (bool): whether to extract precursor ion intensity from spectra; default:False
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
@@ -1195,7 +1204,7 @@ def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
         # Bruker only writes a monoisotopic m/z and charge it determined; without them the precursor is its largest isotope peak, which gets refined
         # from the survey frame like other undetermined precursors
         frame_id = parent if parent in frames else ms2_frames[pid]
-        order = np.argsort(peaks[:, 1], kind = 'stable')[::-1][:min(num_peaks, TIMS_MS2_PEAKS)]
+        order = np.argsort(peaks[:, 1], kind = 'stable')[::-1][:min(num_peaks, tof_peaks or num_peaks)]
         peak_ds.append(dict(zip(peaks[order, 0].tolist(), peaks[order, 1].tolist())))
         mzs.append(float(mono) if mono and charge else float(largest))
         charges.append(int(charge) if mono and charge else None)
@@ -1216,6 +1225,7 @@ def process_tdf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
     df_out.attrs['detected_mode'] = detected_mode
     df_out.attrs['detected_trap'] = 'other'
     df_out.attrs['detected_ms1_trap'] = 'tof'
+    df_out.attrs['tof_peaks'] = tof_peaks
     if extract_ms1:
         df_out.attrs['ms1'] = ms1
     return df_out
@@ -1328,12 +1338,13 @@ def process_yep_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
 
 
 def process_masshunter_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, spectra = None, mz_tolerance = 0.05, walk_charges = (1, 2, 3),
-                             charge_1 = False):
+                             charge_1 = False, tof_peaks = TIMS_MS2_PEAKS):
     """function extracting all MS/MS spectra from an Agilent MassHunter .d folder (Q-TOF; AcqData with MSScan.bin and MSPeak.bin)\n
    | Arguments:
    | :-
    | filepath (string): absolute path to the .d folder
    | num_peaks (int): max number of peaks to extract from spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS2 spectrum keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | intensity (bool): whether to extract precursor ion intensity from spectra; default:False
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False
    | spectra (iterable): the spectra of another Q-TOF reader (dicts as read_masshunter yields them, read_baf's, read_tsf's, read_waters'), to process instead of the folder's; default:None
@@ -1363,7 +1374,7 @@ def process_masshunter_stack(filepath, num_peaks = 1000, intensity = False, extr
             # As for Q-TOF mzML: the unfragmented precursor envelope is not a fragment, and the 100 most intense centroids are kept; with a charge state it is cut
             # from 0.05 below the isolation target, as the monoisotopic peak often lies a few ppm below it
             peaks = peaks[(peaks[:, 0] < mz - (0.05 if charge else 0)) | (peaks[:, 0] > mz + (6 * ISOTOPE_SPACING / charge + 0.05 if charge else 0))]
-            top = peaks[np.argsort(peaks[:, 1], kind = 'stable')[::-1][:min(num_peaks, TIMS_MS2_PEAKS)]]
+            top = peaks[np.argsort(peaks[:, 1], kind = 'stable')[::-1][:min(num_peaks, tof_peaks or num_peaks)]]
             peak_ds.append(dict(zip(top[:, 0].tolist(), top[:, 1].tolist())))
             mzs.append(mz)
             rts.append(scan['rt'])
@@ -1392,17 +1403,19 @@ def process_masshunter_stack(filepath, num_peaks = 1000, intensity = False, extr
     df_out.attrs['detected_mode'] = detected_mode
     # As for Agilent and Bruker Q-TOF mzML: MS2 analyzer 'other', survey scans 'tof'
     df_out.attrs['detected_trap'], df_out.attrs['detected_ms1_trap'] = 'other', 'tof'
+    df_out.attrs['tof_peaks'] = tof_peaks
     if extract_ms1:
         df_out.attrs['ms1'] = ms1
     return df_out
 
 
-def process_baf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False):
+def process_baf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, tof_peaks = TIMS_MS2_PEAKS):
     """function extracting all MS/MS spectra from a Bruker Q-TOF .d folder (maXis, impact, compact, micrOTOF-Q; with an analysis.baf)\n
    | Arguments:
    | :-
    | filepath (string): absolute path to the .d folder
    | num_peaks (int): max number of peaks to extract from spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS2 spectrum keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | intensity (bool): whether to extract precursor ion intensity from spectra; default:False
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
@@ -1410,15 +1423,16 @@ def process_baf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
    | Returns a pandas dataframe of spectra as process_masshunter_stack, from the line (centroided) spectra the instrument stores next to its profile spectra
    """
     # Bruker's isolation mass and charge states (1 for undetermined) behave like MassHunter's, so the Q-TOF conventions of that stack hold
-    return process_masshunter_stack(filepath, num_peaks = num_peaks, intensity = intensity, extract_ms1 = extract_ms1, spectra = read_baf(filepath))
+    return process_masshunter_stack(filepath, num_peaks = num_peaks, intensity = intensity, extract_ms1 = extract_ms1, spectra = read_baf(filepath), tof_peaks = tof_peaks)
 
 
-def process_tsf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False):
+def process_tsf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, tof_peaks = TIMS_MS2_PEAKS):
     """function extracting all MS/MS spectra from a Bruker timsTOF .d folder acquired without ion mobility (timsTOF fleX in ESI mode; with an analysis.tsf)\n
    | Arguments:
    | :-
    | filepath (string): absolute path to the .d folder
    | num_peaks (int): max number of peaks to extract from spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS2 spectrum keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | intensity (bool): whether to extract precursor ion intensity from spectra; default:False
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
@@ -1428,15 +1442,17 @@ def process_tsf_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1
     # Without ion mobility a timsTOF acquires data-dependent MS/MS as Bruker's Q-TOFs do (a trigger mass on the monoisotopic survey line and, where
     # determined, a charge state per MS/MS frame), so the Q-TOF conventions of the MassHunter stack hold; but as in a timsTOF's analysis.tdf, a charge it
     # did not determine is NULL, so its charge 1 is kept (235 of 239 charge 1 triggers on a singly charged glycan target of a GSL run, 329 of 329 for charge 2)
-    return process_masshunter_stack(filepath, num_peaks = num_peaks, intensity = intensity, extract_ms1 = extract_ms1, spectra = read_tsf(filepath), charge_1 = True)
+    return process_masshunter_stack(filepath, num_peaks = num_peaks, intensity = intensity, extract_ms1 = extract_ms1, spectra = read_tsf(filepath), charge_1 = True,
+                                    tof_peaks = tof_peaks)
 
 
-def process_waters_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False):
+def process_waters_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, tof_peaks = TIMS_MS2_PEAKS):
     """function extracting all MS/MS spectra from a Waters MassLynx .raw folder (Q-TOF DDA runs, e.g., SYNAPT or Xevo G2 Fast DDA)\n
    | Arguments:
    | :-
    | filepath (string): absolute path to the .raw folder
    | num_peaks (int): max number of peaks to extract from spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS2 spectrum keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | intensity (bool): whether to extract precursor ion intensity from spectra; default:False
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
@@ -1447,15 +1463,16 @@ def process_waters_stack(filepath, num_peaks = 1000, intensity = False, extract_
     # above its survey centroid (real-time peak detection; median 0.03), and glycan runs hold many 3+ precursors, so it is refined within 0.08 m/z and walks
     # the 3+ spacing too: of the expert-assigned MS2 spectra of a SYNAPT XS N-glycan run, 79% got their monoisotopic precursor with 0.05 m/z and z = 1, 2, 96% so
     return process_masshunter_stack(filepath, num_peaks = num_peaks, intensity = intensity, extract_ms1 = extract_ms1, spectra = read_waters(filepath),
-                                    mz_tolerance = 0.08, walk_charges = (1, 2, 3))
+                                    mz_tolerance = 0.08, walk_charges = (1, 2, 3), tof_peaks = tof_peaks)
 
 
-def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False):
+def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, tof_peaks = TIMS_MS2_PEAKS):
     """function extracting all MS/MS spectra from a SCIEX .wiff file (TripleTOF, QSTAR, or ZenoTOF information-dependent acquisition; its .wiff.scan beside it)\n
    | Arguments:
    | :-
    | filepath (string): absolute path to the .wiff file
    | num_peaks (int): max number of peaks to extract from spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS2 spectrum keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | intensity (bool): whether to extract precursor ion intensity from spectra; default:False
    | extract_ms1 (bool): whether to extract MS1 data for XIC area quantification; default:False\n
    | Returns:
@@ -1477,7 +1494,7 @@ def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms
             mz = scan['precursor']['mz']
             # As for Q-TOF mzML: without a charge state the unfragmented precursor envelope is not known, and the 100 most intense centroids are kept
             peaks = peaks[(peaks[:, 0] < mz) | (peaks[:, 0] > mz)]
-            top = peaks[np.argsort(peaks[:, 1], kind = 'stable')[::-1][:min(num_peaks, TIMS_MS2_PEAKS)]]
+            top = peaks[np.argsort(peaks[:, 1], kind = 'stable')[::-1][:min(num_peaks, tof_peaks or num_peaks)]]
             peak_ds.append(dict(zip(top[:, 0].tolist(), top[:, 1].tolist())))
             # SCIEX stores no charge state: of the charges IDA selects from, the precursor takes the one whose isotope spacing chains the most intensity upward
             # from its survey centroid (up to four peaks, each within 0.02 of one spacing above the last, as survey centroids drift 5-9 ppm an isotope); 1 stays
@@ -1528,6 +1545,7 @@ def process_wiff_stack(filepath, num_peaks = 1000, intensity = False, extract_ms
     df_out.attrs['detected_mode'] = None
     # As for SCIEX Q-TOF mzML: MS2 analyzer 'other', survey scans 'tof'
     df_out.attrs['detected_trap'], df_out.attrs['detected_ms1_trap'] = 'other', 'tof'
+    df_out.attrs['tof_peaks'] = tof_peaks
     if extract_ms1:
         df_out.attrs['ms1'] = ms1
     return df_out
@@ -4620,7 +4638,7 @@ def consensus_spectra(df, ppm = 10.0, gap = 1.0, tolerance = 20.0):
     return pd.DataFrame(out, columns = [*df.columns, 'consensus_scans']).reset_index(drop = True)
 
 
-def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = False):
+def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = False, tof_peaks = TIMS_MS2_PEAKS):
     """loads the MS2 spectra of a run file into the table wrap_inference works on\n
    | Arguments:
    | :-
@@ -4628,7 +4646,9 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
    |                            mgf file, a .zip of one such run (a .d or .raw folder zipped with or without the folder itself), or a .cc/.xlsx file from extract_spectra
    | extract_ms1 (bool): whether to also keep the survey scans (attrs['ms1']), for XIC quantification and precursor refinement; default:False
    | peak_arrays (bool): whether a Thermo .raw file or a .cc gives each spectrum's peaks as two arrays (columns peak_mz and peak_int) instead of a peak
-   |                     dictionary (peak_d), for data-independent runs too large for peak dictionaries; other files keep peak_d; default:False\n
+   |                     dictionary (peak_d), for data-independent runs too large for peak dictionaries; other files keep peak_d; default:False
+   | tof_peaks (int or None): the most intense centroids each MS2 spectrum of a TOF instrument keeps, as the TOF readers cut them (from a .cc written with more,
+   |                          its first ones); None keeps every centroid the file holds, up to the readers' 1,000; default:TIMS_MS2_PEAKS\n
    | Returns:
    | :-
    | Returns a dataframe with one row per MS2 spectrum (reducing_mass, peak_d or with peak_arrays peak_mz and peak_int, RT, precursor_charge, intensity and the spectrum details), with the detected
@@ -4658,7 +4678,8 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
             folder = tempfile.mkdtemp(prefix = 'candycrunch_')
             try:
                 archive.extractall(os.path.join(folder, root) if root else folder)
-                return load_spectra_filepath(os.path.join(folder, *next(iter(runs)).split('/')), extract_ms1 = extract_ms1, peak_arrays = peak_arrays)
+                return load_spectra_filepath(os.path.join(folder, *next(iter(runs)).split('/')), extract_ms1 = extract_ms1, peak_arrays = peak_arrays,
+                                             tof_peaks = tof_peaks)
             finally:
                 shutil.rmtree(folder, ignore_errors = True)
                 if os.path.exists(folder):
@@ -4678,7 +4699,7 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
             except (gzip.BadGzipFile, EOFError, zlib.error) as e:
                 raise ValueError(f"{os.path.basename(spectra_filepath)} is not a complete gzip file ({e}); it may have been cut short while being copied or "
                                  f"downloaded") from e
-            return load_spectra_filepath(os.path.join(folder, name), extract_ms1 = extract_ms1)
+            return load_spectra_filepath(os.path.join(folder, name), extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
         finally:
             shutil.rmtree(folder, ignore_errors = True)
             if os.path.exists(folder):
@@ -4687,20 +4708,23 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
     if ext == ".d":
         # timsTOF folders hold an analysis.tdf (an analysis.tsf without ion mobility), the ion traps (esquire, HCT, amaZon) an Analysis.yep, Bruker Q-TOF runs an
         # analysis.baf, Agilent MassHunter runs (Q-TOF) an AcqData/MSScan.bin
-        stack = (process_yep_stack if os.path.exists(os.path.join(spectra_filepath, 'Analysis.yep')) else process_masshunter_stack
-                 if os.path.exists(os.path.join(spectra_filepath, 'AcqData', 'MSScan.bin')) else process_baf_stack
+        if os.path.exists(os.path.join(spectra_filepath, 'Analysis.yep')):
+            return process_yep_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
+        stack = (process_masshunter_stack if os.path.exists(os.path.join(spectra_filepath, 'AcqData', 'MSScan.bin')) else process_baf_stack
                  if os.path.exists(os.path.join(spectra_filepath, 'analysis.baf')) else process_tsf_stack
                  if os.path.exists(os.path.join(spectra_filepath, 'analysis.tsf')) else process_tdf_stack)
-        return stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
+        return stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
     if ext in (".mzml", ".mzxml"):
         try:
-            return (process_mzML_stack if ext == ".mzml" else process_mzXML_stack)(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
+            if ext == ".mzml":
+                return process_mzML_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
+            return process_mzXML_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
         except SyntaxError as e:
             # The XML parser's ParseError (a SyntaxError) does not say that the file is incomplete or no mzML/mzXML at all
             raise ValueError(f"{os.path.basename(spectra_filepath)} is not a complete {'mzML' if ext == '.mzml' else 'mzXML'} file ({e}); it may have been cut "
                              f"short while being copied or converted") from e
     if ext == ".wiff":
-        return process_wiff_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
+        return process_wiff_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
     # SCIEX OS also writes a run as .wiff2, an encrypted SQLite database (past its header's page size, every byte reads as random)
     if ext == ".wiff2":
         raise ValueError(f"{os.path.basename(spectra_filepath)} is a SCIEX .wiff2 file, which is encrypted; read the run's .wiff (with its .wiff.scan) where SCIEX OS "
@@ -4708,7 +4732,7 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
     if ext == ".raw":
         # Waters MassLynx runs are .raw folders, Thermo runs .raw files
         if os.path.isdir(spectra_filepath):
-            return process_waters_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
+            return process_waters_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
         return process_raw_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, peak_arrays = peak_arrays)
     if ext in (".mzdata", ".xml"):
         # mzData, PSI's format before mzML (Agilent MassHunter's MzDataExport writes run.mzdata.xml); any other .xml is no spectra file
@@ -4716,7 +4740,7 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
             mzdata = ext == ".mzdata" or b'<mzData' in f.read(4096)
         if mzdata:
             try:
-                return process_mzdata_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
+                return process_mzdata_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
             except SyntaxError as e:
                 raise ValueError(f"{os.path.basename(spectra_filepath)} is not a complete mzData file ({e}); it may have been cut short while being copied or "
                                  f"downloaded") from e
@@ -4790,6 +4814,17 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
         loaded_file = pd.DataFrame({c: spectra[c] if c in spectra else arrays[f'col{i}'] if f'col{i}' in arrays else meta['json_columns'][c]
                                     for i, col in enumerate(meta['columns']) for c in (('peak_mz', 'peak_int') if col == 'peak_d' and peak_arrays else (col,))})
         loaded_file.attrs.update(meta['attrs'])
+        # A .cc records the cut its TOF reader made (attrs tof_peaks; none before, nor from mzXML, whose TOF spectra were never cut); one holding more of a TOF
+        # spectrum's centroids than asked gives its first ones, which are the reader's cut, as TOF readers keep them most intense first
+        held = loaded_file.attrs.get('tof_peaks', tof_peaks)
+        if tof_peaks is not None and (held is None or held > tof_peaks):
+            rows = np.flatnonzero(loaded_file['analyzer'].eq('tof').to_numpy())
+            for col in (('peak_mz', 'peak_int') if peak_arrays else ('peak_d',)):
+                values = loaded_file[col].to_numpy().copy()
+                for k in rows:
+                    values[k] = values[k][:tof_peaks] if peak_arrays else dict(zip(list(values[k])[:tof_peaks], list(values[k].values())[:tof_peaks]))
+                loaded_file[col] = values
+            loaded_file.attrs['tof_peaks'] = tof_peaks
         if extract_ms1 and 'ms1_rt' in arrays:
             loaded_file.attrs['ms1'] = (arrays['ms1_rt'], arrays['ms1_mz'], arrays['ms1_int'], np.concatenate([[0], np.cumsum(arrays['ms1_n'], dtype = np.int64)]))
         return loaded_file
@@ -4899,7 +4934,8 @@ def extract_spectra(spectra_filepath, output_filepath = None, file_format = 'xls
     stem = os.path.splitext(stem)[0] if stem == os.path.normpath(spectra_filepath) else stem
     # A whole run goes into a .cc from peak arrays, which a data-independent run needs (its peak dictionaries would take ~15 GB) and which give the file the
     # dictionaries would
-    df = load_spectra_filepath(spectra_filepath, extract_ms1 = cc, peak_arrays = cc and region is None)
+    # (a .cc keeps every centroid of a TOF spectrum, up to 1,000, which the loader cuts to the tof_peaks asked when the file is read; an .xlsx holds the default's)
+    df = load_spectra_filepath(spectra_filepath, extract_ms1 = cc, peak_arrays = cc and region is None, tof_peaks = None if cc else TIMS_MS2_PEAKS)
     if df.empty and not (cc and df.attrs.get('ms1') is not None and len(df.attrs['ms1'][0])):
         # An empty .xlsx would only fail later as a run without glycan peaks; a .cc still holds the survey scans of a run without MS2, such as a wash
         raise ValueError(f"{os.path.basename(os.path.normpath(spectra_filepath))} has no MS2 spectra with a precursor m/z, so there is nothing to extract (full-MS "
