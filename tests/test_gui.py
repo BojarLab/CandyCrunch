@@ -959,13 +959,45 @@ def test_gui_filter_refresh_and_pasted_peaks(app):
     tab.structure.setText('Fuc(a1-2)Gal(b1-3)GalNAc')
     tab.peaks.setPlainText('BEGIN IONS\nTITLE=run.1234.1234.2\nPEPMASS=530.19 120000\nCHARGE=1-\nm/z\tintensity\n384.15\t100\n325,12;20\nEND IONS')
     tab.annotate()
-    assert tab.spectrum.request['mzs'] == [384.15, 325.12] and tab.spectrum.request['intensities'] == [100.0, 20.0]
+    assert tab.spectrum.request['mzs'] == [325.12, 384.15] and tab.spectrum.request['intensities'] == [20.0, 100.0]
     # The tolerance and fragment types are in the form, not above the spectrum, and a changed setting annotates again with the whole form
     assert tab.isAncestorOf(tab.spectrum.tolerance) and not tab.spectrum.isAncestorOf(tab.spectrum.tolerance) and not tab.spectrum.isAncestorOf(tab.spectrum.fragment_types)
     gui._set_combo(tab.charge, -2)
     tab.spectrum.tolerance.setValue(0.2)
     app.processEvents()
     assert tab.spectrum.request['charge'] == -2 and tab.spectrum.request['tolerance'] == 0.2
+
+
+def test_gui_crumbs_peak_table(app):
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtGui import QKeySequence
+    from PySide6.QtTest import QTest
+    from candycrunch import gui
+    # The peaks are a table: a click on a column's title sorts it (Intensity from the most intense first), Ctrl+V puts a pasted list in place of its peaks,
+    # Ctrl+C copies the selected ones and Delete removes them, a peak typed into the empty last row is added, and the annotation takes the peaks in m/z order
+    tab = gui.CrumbsTab(gui.GlycanImages())
+    tab.resize(1200, 800)
+    tab.show()
+    app.processEvents()
+    table, model = tab.peaks, tab.peaks.model()
+    gui.QApplication.clipboard().setText('m/z\tintensity\n384.15\t100\n204.09\t40\n530,19\t60\n')
+    QTest.keySequence(table, QKeySequence.Paste)
+    assert model.rows == [[204.09, 40.0], [384.15, 100.0], [530.19, 60.0]]
+    header = table.horizontalHeader()
+    title = QPoint(header.sectionViewportPosition(1) + 10, header.height() // 2)
+    QTest.mouseClick(header.viewport(), Qt.LeftButton, Qt.NoModifier, title)
+    assert [row[1] for row in model.rows] == [100.0, 60.0, 40.0]
+    QTest.mouseClick(header.viewport(), Qt.LeftButton, Qt.NoModifier, title)
+    assert [row[1] for row in model.rows] == [40.0, 60.0, 100.0]
+    table.selectRow(0)
+    QTest.keySequence(table, QKeySequence.Copy)
+    assert gui.QApplication.clipboard().text() == '204.0900\t40'
+    QTest.keyClick(table, Qt.Key_Delete)
+    assert [row[0] for row in model.rows] == [530.19, 384.15]
+    assert model.setData(model.index(2, 0), '1038,5') and model.rows[-1] == [1038.5, 100.0] and model.rowCount() == 4
+    tab.structure.setText('Gal(b1-3)GalNAc')
+    tab.annotate()
+    assert tab.spectrum.request['mzs'] == [384.15, 530.19, 1038.5] and tab.peaks.toPlainText().splitlines()[0] == '384.1500\t100'
 
 
 def test_gui_crumbs_log(app):

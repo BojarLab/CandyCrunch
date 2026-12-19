@@ -4314,6 +4314,146 @@ class ResultsView(QWidget):
         QMessageBox.information(self, 'Add glycans', '\n'.join(messages))
 
 
+def _parse_peaks(text):
+    """The peaks of a pasted peak list, [m/z] or [m/z, intensity] per line. Columns are split at tabs or semicolons, else at spaces, else at commas (CSV).
+    Within a column, a comma is a decimal comma where its line has no '.' (Excel or CSV in comma-decimal locales: 1234,5678<Tab>100, also space-separated) and
+    a thousands separator where it has one (Excel's 1,250,000 gave 1, and 1,204.0874 m/z 1), the later of a point and a comma is the decimal mark (1.250,5), and
+    spaces within a tab-separated column separate thousands (1 250 000). Lines that start with text are no peaks (headers, and the TITLE=, PEPMASS=, CHARGE=
+    lines of a pasted mgf spectrum, whose numbers became peaks)"""
+    peaks = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not re.match(r'\.?\d', line):
+            continue
+        numbers = []
+        for field in re.split(r'[\t;]+', line) if re.search(r'[\t;]', line) else re.split(r'\s+', line) if re.search(r'\s', line) else line.split(','):
+            field = re.sub(r'\s', '', field).strip(',')
+            mark = ',' if field.rfind(',') > field.rfind('.') and ('.' not in line or '.' in field) else '.'
+            numbers += [float(x) for x in re.findall(r'\d+(?:\.\d+)?(?:[eE][-+]?\d+)?', field.replace('.' if mark == ',' else ',', '').replace(',', '.'))]
+        peaks.append(numbers[:2])
+    return [p for p in peaks if p and p[0] > 0]
+
+
+class PeakModel(QAbstractTableModel):
+    """The CandyCrumbs tab's peaks, [m/z, intensity] per row (rows), and an empty last row into which a peak is typed"""
+
+    def __init__(self):
+        super().__init__()
+        self.rows = []
+
+    def set(self, rows):
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    def rowCount(self, parent = QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows) + 1
+
+    def columnCount(self, parent = QModelIndex()):
+        return 0 if parent.isValid() else 2
+
+    def headerData(self, section, orientation, role = Qt.DisplayRole):
+        if orientation != Qt.Horizontal:
+            return None
+        if role == Qt.DisplayRole:
+            return ('m/z', 'Intensity')[section]
+        # The first click on Intensity sorts from the most intense peak, on m/z from the lowest
+        if role == Qt.InitialSortOrderRole:
+            return (Qt.AscendingOrder, Qt.DescendingOrder)[section].value
+        return None
+
+    def data(self, index, role = Qt.DisplayRole):
+        if index.row() == len(self.rows):
+            return None
+        if role == Qt.TextAlignmentRole:
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role in (Qt.DisplayRole, Qt.EditRole):
+            value = self.rows[index.row()][index.column()]
+            return f'{value:.4f}' if index.column() == 0 else f'{value:.6g}'
+        return None
+
+    def flags(self, index):
+        return Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsEditable
+
+    def setData(self, index, value, role = Qt.EditRole):
+        """A typed number, with a decimal point or comma; an m/z typed into the empty last row adds a peak of intensity 100, as a pasted peak without one gets"""
+        text = str(value).strip()
+        try:
+            number = float(text.replace(',', '') if '.' in text else text.replace(',', '.'))
+        except ValueError:
+            return False
+        if number < 0 or (number == 0 and index.column() == 0) or (index.row() == len(self.rows) and index.column() == 1):
+            return False
+        if index.row() == len(self.rows):
+            self.beginInsertRows(QModelIndex(), len(self.rows) + 1, len(self.rows) + 1)
+            self.rows.append([number, 100.0])
+            self.endInsertRows()
+            self.dataChanged.emit(self.index(index.row(), 0), self.index(index.row(), 1))
+            return True
+        self.rows[index.row()][index.column()] = number
+        self.dataChanged.emit(index, index)
+        return True
+
+    def sort(self, column, order = Qt.AscendingOrder):
+        """By m/z (column 0) or intensity (1), ties in their order before; the empty row stays last, and selected peaks stay selected"""
+        self.layoutAboutToBeChanged.emit()
+        moved = sorted(range(len(self.rows)), key = lambda i: self.rows[i][column], reverse = order == Qt.DescendingOrder)
+        position = {old: new for new, old in enumerate(moved)}
+        self.rows = [self.rows[i] for i in moved]
+        old = self.persistentIndexList()
+        self.changePersistentIndexList(old, [self.index(position.get(i.row(), i.row()), i.column()) for i in old])
+        self.layoutChanged.emit()
+
+
+class PeakTable(QTableView):
+    """The CandyCrumbs tab's peaks as a table, in place of a text box that could not be sorted: a click on m/z or Intensity sorts it (Intensity from the most
+    intense peak first), Ctrl+V puts a pasted peak list (_parse_peaks) in place of its peaks, Ctrl+C copies the selected peaks and Delete removes them, and a
+    peak is typed into the empty last row. setPlainText and toPlainText as the text box had them, toPlainText in m/z order whatever the table shows"""
+
+    def __init__(self):
+        super().__init__()
+        self.setModel(PeakModel())
+        self.verticalHeader().hide()
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed | QAbstractItemView.AnyKeyPressed)
+        self.setSortingEnabled(True)
+        self.sortByColumn(0, Qt.AscendingOrder)
+        self.setToolTip('Click m/z or Intensity to sort the peaks. Ctrl+V puts a pasted peak list in place of these peaks (m/z, then intensity if you have it, '
+                        'columns separated by tabs, commas, or spaces, as copied from Excel or a spectrum viewer); Ctrl+C copies the selected peaks, Delete '
+                        'removes them, and a peak is typed into the empty last row')
+
+    def setPlainText(self, text):
+        self.model().set([numbers + [100.0] * (len(numbers) == 1) for numbers in _parse_peaks(text)])
+        header = self.horizontalHeader()
+        self.sortByColumn(header.sortIndicatorSection(), header.sortIndicatorOrder())
+
+    def toPlainText(self):
+        return '\n'.join(f'{mz:.4f}\t{intensity:.6g}' for mz, intensity in sorted(self.model().rows))
+
+    def keyPressEvent(self, event):
+        rows = sorted({index.row() for index in self.selectionModel().selectedRows()} - {len(self.model().rows)})
+        if event.matches(QKeySequence.Paste) and _parse_peaks(QApplication.clipboard().text()):
+            self.setPlainText(QApplication.clipboard().text())
+        elif event.matches(QKeySequence.Copy) and rows:
+            QApplication.clipboard().setText('\n'.join(f'{self.model().rows[r][0]:.4f}\t{self.model().rows[r][1]:.6g}' for r in rows))
+        elif event.key() in (Qt.Key_Delete, Qt.Key_Backspace) and rows and self.state() != QAbstractItemView.EditingState:
+            self.model().set([row for i, row in enumerate(self.model().rows) if i not in rows])
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        # How to fill it, below its empty row, while it holds no peaks (the text box's placeholder)
+        if not self.model().rows:
+            painter = QPainter(self.viewport())
+            painter.setPen(self.palette().placeholderText().color())
+            painter.drawText(self.viewport().rect().adjusted(6, self.rowHeight(0) + 6, -6, -6), Qt.AlignLeft | Qt.AlignTop | Qt.TextWordWrap,
+                             'Paste a peak list here (Ctrl+V): m/z, then intensity if you have it, columns separated by tabs, commas, or spaces, so pasting '
+                             'straight from Excel or a spectrum viewer works. Or type a peak into the empty row.')
+            painter.end()
+
+
 class CrumbsTab(QWidget):
     """Stand-alone CandyCrumbs: annotate any peak list with any glycan, composition, or glycopeptide"""
     log = Signal(str)
@@ -4336,9 +4476,7 @@ class CrumbsTab(QWidget):
         self.preview.setMinimumHeight(70)
         layout.addWidget(self.preview)
         layout.addWidget(_label('Peaks'))
-        self.peaks = QPlainTextEdit()
-        self.peaks.setPlaceholderText('One peak per line: m/z, then intensity if you have it.\nColumns can be separated by tabs, commas, or spaces, so '
-                                      'pasting straight from Excel or a spectrum viewer works.')
+        self.peaks = PeakTable()
         layout.addWidget(self.peaks, 1)
         form = QFormLayout()
         # Up to 8 as in the Predict tab; glycopeptides often carry 5+ and more
@@ -4496,22 +4634,7 @@ class CrumbsTab(QWidget):
             QApplication.focusWidget().interpretText()
         # (after the line above, whose new value asks for an annotation too) this one reads every setting changed since the last
         self.again.stop()
-        # Columns are split at tabs or semicolons, else at spaces, else at commas (CSV). Within a column, a comma is a decimal comma where its line has no '.'
-        # (Excel or CSV in comma-decimal locales: 1234,5678<Tab>100, also space-separated) and a thousands separator where it has one (Excel's 1,250,000 gave 1,
-        # and 1,204.0874 m/z 1), the later of a point and a comma is the decimal mark (1.250,5), and spaces within a tab-separated column separate thousands
-        # (1 250 000). Lines that start with text are no peaks (headers, and the TITLE=, PEPMASS=, CHARGE= lines of a pasted mgf spectrum, whose numbers became peaks)
-        peaks = []
-        for line in self.peaks.toPlainText().splitlines():
-            line = line.strip()
-            if not re.match(r'\.?\d', line):
-                continue
-            numbers = []
-            for field in re.split(r'[\t;]+', line) if re.search(r'[\t;]', line) else re.split(r'\s+', line) if re.search(r'\s', line) else line.split(','):
-                field = re.sub(r'\s', '', field).strip(',')
-                mark = ',' if field.rfind(',') > field.rfind('.') and ('.' not in line or '.' in field) else '.'
-                numbers += [float(x) for x in re.findall(r'\d+(?:\.\d+)?(?:[eE][-+]?\d+)?', field.replace('.' if mark == ',' else ',', '').replace(',', '.'))]
-            peaks.append(numbers[:2])
-        peaks = [p for p in peaks if p and p[0] > 0]
+        peaks = sorted(self.peaks.model().rows)
         structure = self.structure.text().strip()
         if not structure or not peaks:
             self.spectrum.show_message('Enter a structure and at least one peak')
@@ -4547,7 +4670,7 @@ class CrumbsTab(QWidget):
             kwargs['metal_cations'] = self.carrier.currentData()
         if self.loaded and self.loaded[:2] == (structure, self.peaks.toPlainText()):
             kwargs.update(self.loaded[2])
-        self.spectrum.annotate(structure, [p[0] for p in peaks], [p[1] if len(p) > 1 else 100.0 for p in peaks],
+        self.spectrum.annotate(structure, [p[0] for p in peaks], [p[1] for p in peaks],
                                self.charge.currentData(), _mass_tag(settings), self.sample_prep.currentData(), **kwargs)
 
 
