@@ -2772,6 +2772,50 @@ def test_spectra_scan_activation(tmp_path):
     assert load_spectra_filepath(str(mgf_path))['scan'].tolist() == [1234]
 
 
+def test_electron_capture_activation(tmp_path):
+    # An activation cell added to the instrument (an Omnitrap, an ExD cell) has its host record its scans as HCD at the few volts that carry the ions through; electron
+    # capture leaves the charge-reduced precursor in many of them, so a run whose low-energy scans hold it reads them as ECD, while HCD at its usual energies, or at
+    # a low energy without it (UVPD, EID, the lowest energy of a ramp), stays HCD
+    def cv(acc, name, value = ''):
+        return f'<cvParam cvRef="MS" accession="{acc}" name="{name}" value="{value}"/>'
+    precursor_mz, charge = 878.69, 3
+    reduced = (precursor_mz * charge + ELECTRON_MASS) / 2
+    def spectrum(i, rt, energy = None, peaks = ((204.0867, 100.0), (1189.512, 50.0), (1392.591, 80.0))):
+        arrays = ''.join(f'<binaryDataArray encodedLength="0">{cv("MS:1000523", "64-bit float")}{cv("MS:1000576", "no compression")}{cv(acc, name)}'
+                         f'<binary>{base64.b64encode(np.array(values, dtype = "<f8").tobytes()).decode()}</binary></binaryDataArray>'
+                         for acc, name, values in (('MS:1000514', 'm/z array', [m for m, _ in peaks]), ('MS:1000515', 'intensity array', [x for _, x in peaks])))
+        precursor = (f'<precursorList count="1"><precursor><selectedIonList count="1"><selectedIon>{cv("MS:1000744", "selected ion m/z", precursor_mz)}'
+                     f'{cv("MS:1000041", "charge state", charge)}</selectedIon></selectedIonList><activation>{cv("MS:1000422", "")}{cv("MS:1000045", "collision energy", energy)}'
+                     '</activation></precursor></precursorList>') if energy is not None else ''
+        return (f'<spectrum index="{i}" id="controllerType=0 controllerNumber=1 scan={i + 1}" defaultArrayLength="{len(peaks)}">'
+                f'{cv("MS:1000511", "ms level", 1 if energy is None else 2)}{cv("MS:1000130", "positive scan")}<scanList count="1"><scan><cvParam cvRef="MS" '
+                f'accession="MS:1000016" name="scan start time" value="{rt}" unitName="minute"/></scan></scanList>{precursor}'
+                f'<binaryDataArrayList count="2">{arrays}</binaryDataArrayList></spectrum>')
+    def write(name, energy, held):
+        # a survey scan, then 20 MS2 scans of the precursor, the first held of them with its charge-reduced form ([M+3H]2+., the second one hydrogen atom heavier)
+        scans = [spectrum(0, 10.0)] + [spectrum(i + 1, 10.0 + 0.01 * (i + 1), energy, ((204.0867, 100.0), (1189.512, 50.0), (1392.591, 80.0)) +
+                                                 (((reduced + HYDROGEN_MASS / 2 * (i == 1), 10.0),) if i < held else ())) for i in range(20)]
+        path = tmp_path / name
+        path.write_text(f'<?xml version="1.0" encoding="utf-8"?><mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0"><run id="r"><spectrumList count="{len(scans)}">' +
+                        ''.join(scans) + '</spectrumList></run></mzML>')
+        return str(path)
+    ecd = write('ecd.mzML', 3.0, 4)
+    df = load_spectra_filepath(ecd)
+    assert len(df) == 20 and df['activation'].eq('ECD').all() and df['collision_energy'].isna().all()
+    # The .cc export keeps what was read
+    assert load_spectra_filepath(extract_spectra(ecd, file_format = 'cc'))['activation'].eq('ECD').all()
+    # HCD at its usual energy keeps its activation whatever its peaks, and so does a low energy whose scans hold no charge-reduced precursor
+    assert load_spectra_filepath(write('hcd.mzML', 30.0, 4))['activation'].eq('HCD').all()
+    df = load_spectra_filepath(write('low.mzML', 3.0, 0))
+    assert df['activation'].eq('HCD').all() and df['collision_energy'].eq(3.0).all()
+    # The share is counted on scans of charge 2+: one of 21 holding it is below ELECTRON_CAPTURE_SHARE, two are not; peak arrays read as peak dictionaries
+    table = lambda held: pd.DataFrame({'m/z': [precursor_mz] * 21, 'peak_mz': [np.array([204.0867, reduced][:1 + (i < held)]) for i in range(21)],
+                                       'peak_int': [np.array([100.0, 10.0][:1 + (i < held)]) for i in range(21)], 'precursor_charge': [charge] * 21,
+                                       'activation': ['HCD'] * 21, 'collision_energy': [3.0] * 21, 'polarity': ['+'] * 21})
+    assert electron_capture_activation(table(1))['activation'].eq('HCD').all()
+    assert electron_capture_activation(table(2))['activation'].eq('ECD').all()
+
+
 def test_ms3_spectra(tmp_path):
     # Thermo DDA isolates the base peak of an MS2 spectrum for MS3; the MS3 precursors are listed latest stage first, each referencing its parent
     # scan, so MS3 spectra end up with their MS2 spectrum (in .xlsx exports, too), and files without MS3 get no column

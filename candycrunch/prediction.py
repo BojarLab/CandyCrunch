@@ -32,7 +32,7 @@ from glycowork.motif.graph import subgraph_isomorphism, glycan_to_nxGraph, compa
 from glycowork.motif.processing import enforce_class, canonicalize_iupac, get_class, is_composition
 from glycowork.motif.annotate import get_molecular_properties
 from glycowork.motif.tokenization import (composition_to_mass as glycowork_composition_to_mass, get_ion_mzs,
-                                          glycan_to_composition, PROTON_MASS,
+                                          glycan_to_composition, PROTON_MASS, HYDROGEN_MASS, ELECTRON_MASS,
                                           glycan_to_mass, modification_formula_dict, calculate_adduct_mass, get_formula,
                                           mz_to_composition, structure_to_basic, mass_dict, SIALIC_KEYS,
                                           sialic_linkage_splits, resolve_sialic_linkages, _carboxyl_sites)
@@ -4669,6 +4669,58 @@ def consensus_spectra(df, ppm = 10.0, gap = 1.0, tolerance = 20.0):
     return pd.DataFrame(out, columns = [*df.columns, 'consensus_scans']).reset_index(drop = True)
 
 
+# Scans written as collisional at a collision energy too low to fragment come from an activation cell added to the instrument (an Omnitrap, an ExD cell), which its
+# host records as HCD or CID at the few volts or percent that carry the ions through. Electron capture leaves the charge-reduced precursor in many of them, which
+# collisional activation, UV photodissociation, and electron-induced dissociation hardly make: in PXD071023 (an Omnitrap on an Exploris 480, every scan written as
+# HCD at 3 V, nothing in the file naming the activation), the MS2 scans of charge 2+ holding it at 2% of the base peak or more were 41% and 74% for ECD, 13% and
+# 66% for activated-ion ECD, 0.3-1.5% for EID (eight runs), and 0.4-0.9% for UVPD (fifteen), against 0.8% and 1.4% for stepped HCD at its usual energies, 0-0.3%
+# for HCD at NCE 5 (MSV000091172), and 65% and 36% for an ion trap's ETD and EThcD
+LOW_COLLISION_ENERGY = 5.0
+ELECTRON_CAPTURE_SHARE = 0.05
+
+
+def electron_capture_activation(df, ppm = 20, floor = 0.02):
+    """reads a run's scans written as collisional at a collision energy too low to fragment as ECD where its charge-reduced precursors show electron capture\n
+   | Arguments:
+   | :-
+   | df (dataframe): a run's spectra as its reader gives them (m/z, peak_d or peak_mz and peak_int, precursor_charge, activation, collision_energy, polarity)
+   | ppm (float): mass tolerance of the charge-reduced precursor in ppm; default:20
+   | floor (float): the share of a scan's base peak the charge-reduced precursor reaches; default:0.02\n
+   | Returns:
+   | :-
+   | Returns df with its positive-mode scans written as HCD or CID at LOW_COLLISION_ENERGY or less read as ECD, without a collision energy as an ECD scan has none,
+   | where ELECTRON_CAPTURE_SHARE of those of charge 2+ hold the charge-reduced precursor ([M+zH](z-1)+. or (z-2)+., or one hydrogen atom heavier or lighter);
+   | else df as it was
+   """
+    if 'collision_energy' not in df or 'activation' not in df:
+        return df
+    positive = df['polarity'].ne('-').to_numpy() if 'polarity' in df else np.full(len(df), df.attrs.get('detected_mode') != 'negative')
+    low = df['activation'].isin(['HCD', 'CID']).to_numpy() & (pd.to_numeric(df['collision_energy'], errors = 'coerce').to_numpy(dtype = float) <= LOW_COLLISION_ENERGY) & positive
+    charges = pd.to_numeric(df['precursor_charge'], errors = 'coerce').fillna(0).to_numpy()
+    rows = np.flatnonzero(low & (charges >= 2))
+    if not len(rows):
+        return df
+    shifts = np.array([0.0, HYDROGEN_MASS, -HYDROGEN_MASS])
+    held = 0
+    for k in rows:
+        if 'peak_d' in df:
+            peaks = df['peak_d'].iat[k]
+            mzs, ints = np.fromiter(peaks, float, len(peaks)), np.fromiter(peaks.values(), float, len(peaks))
+        else:
+            mzs, ints = np.asarray(df['peak_mz'].iat[k], float), np.asarray(df['peak_int'].iat[k], float)
+        if not len(mzs):
+            continue
+        z, mass = int(charges[k]), float(df['m/z'].iat[k]) * charges[k]
+        targets = np.concatenate([(mass + (z - r) * ELECTRON_MASS + shifts) / r for r in range(z - 1, max(z - 3, 0), -1)])
+        near = (np.abs(mzs[:, None] - targets) <= targets * ppm * 1e-6).any(axis = 1)
+        held += bool(near.any() and ints[near].max() >= floor * ints.max())
+    if held < ELECTRON_CAPTURE_SHARE * len(rows):
+        return df
+    df['activation'] = df['activation'].where(~low, 'ECD')
+    df['collision_energy'] = df['collision_energy'].where(~low, None)
+    return df
+
+
 def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = False, tof_peaks = TIMS_MS2_PEAKS):
     """loads the MS2 spectra of a run file into the table wrap_inference works on\n
    | Arguments:
@@ -4683,8 +4735,18 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
    | Returns:
    | :-
    | Returns a dataframe with one row per MS2 spectrum (reducing_mass, peak_d or with peak_arrays peak_mz and peak_int, RT, precursor_charge, intensity and the spectrum details), with the detected
-   | ion mode, analyzers, acquisition (DIA for a data-independent Thermo run) and file metadata in attrs
+   | ion mode, analyzers, acquisition (DIA for a data-independent Thermo run) and file metadata in attrs; scans written as collisional at an energy too low to
+   | fragment are read as ECD where the run's charge-reduced precursors show electron capture (electron_capture_activation)
    """
+    loaded = _read_spectra_file(spectra_filepath, extract_ms1 = extract_ms1, peak_arrays = peak_arrays, tof_peaks = tof_peaks)
+    # A .cc, .pkl, or .xlsx holds what the loader of its time made of the run file
+    if os.path.splitext(os.path.normpath(spectra_filepath))[1].lower() in ('.cc', '.pkl', '.xlsx'):
+        return loaded
+    return electron_capture_activation(loaded)
+
+
+def _read_spectra_file(spectra_filepath, extract_ms1 = False, peak_arrays = False, tof_peaks = TIMS_MS2_PEAKS):
+    """the spectra of a run file as its reader gives them (load_spectra_filepath)"""
     # A timsTOF .d is a folder, which may come with a trailing separator
     if not os.path.exists(spectra_filepath):
         raise FileNotFoundError(f"{spectra_filepath} does not exist; check the path")
@@ -4934,7 +4996,7 @@ try:
     SPECTRA_LOADER = hashlib.sha1(''.join([inspect.getsource(inspect.getmodule(read_mzml))] + [inspect.getsource(f) for f in (
         refine_precursor_mz, refine_tof_precursors, process_mzML_stack, process_mzXML_stack, process_raw_stack, process_tdf_stack, process_yep_stack,
         process_masshunter_stack, process_baf_stack, process_tsf_stack, process_waters_stack, process_wiff_stack,
-        process_mzdata_stack, load_spectra_filepath)]).encode()).hexdigest()[:12]
+        process_mzdata_stack, load_spectra_filepath, _read_spectra_file, electron_capture_activation)]).encode()).hexdigest()[:12]
 except (OSError, TypeError):
     SPECTRA_LOADER = None
 # Minutes around a peak that extract_spectra(region = ...) keeps, for misprediction reports: tails and neighboring isomers of PGC peaks lie within it
