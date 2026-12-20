@@ -9,7 +9,7 @@ Anonymous usage statistics
 When CandyCrunch starts and when it closes, it sends one short message: its version, a random number created on this computer to tell installations apart, when it started, how long it ran, whether it closed normally or crashed, and how many errors occurred. Nothing about you, your data or your results. Help > Send anonymous usage statistics switches this off.
 
 Updates
-On Windows, CandyCrunch asks GitHub at every start whether a newer version exists. The request carries nothing about you or your data.
+CandyCrunch asks GitHub at every start whether a newer version exists, and downloads an update from GitHub when you install it. The requests carry nothing about you or your data.
 
 Reports and usage statistics go to Sentry (sentry.io), which keeps them in the European Union. Only the CandyCrunch developers (Bojar Lab, University of Gothenburg) read them, to fix errors and improve CandyCrunch. If Sentry cannot be reached, a report opens as a prefilled GitHub issue in your browser instead, which you can read before submitting it yourself. Like any server, Sentry and GitHub see the IP address your computer connects from.
 

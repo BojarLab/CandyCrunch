@@ -64,13 +64,17 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
    | settings (dict): settings of the batch to list in the report (e.g., glycan class, LC, mass analyzer); default:None
    | drawings (bool): whether the glycans sheet shows an SNFG drawing of each glycan; default:True
    | linked_slope (float): slope of a feature's log ratio to the standard against the log glycan amount below which it is part of the standard; default:0.3
-   | spectra (bool): whether the workbook has a sheet of each glycan's annotated MS2 spectrum, where runs holds the spectra; default:True\n
+   | spectra (bool): whether the workbook has a sheet of each glycan's annotated MS2 spectrum, where runs holds the spectra; default:True
+   | mass_tag (float): mass of a 'custom' reducing-end label, as given to wrap_inference_batch; default:None
+   | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization of the runs, as given to wrap_inference_batch; default:None\n
    | Returns:
    | :-
    | Returns a dict of dataframes: 'glycans' (one row per glycan by mass, isomers by retention time, then one column per sample), 'motifs', 'samples',
    | 'peaks' (in the same order), and 'spectra' (per glycan with a spectrum, in the order of glycans: the sample and peak of its evidence, and what annotating
    | its spectrum takes)
    """
+    if features.empty:
+        raise ValueError('No run of the batch has a glycan peak, so there is no glycan profile to report.')
     from glycowork.motif.processing import canonicalize_composition, get_class
     from glycowork.motif.tokenization import composition_to_mass, get_formula, get_ion_mzs, modification_formula_dict
     from glycowork.motif.annotate import quantify_motifs
@@ -128,6 +132,8 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
         by_run = dict(zip(run_labels(spectra_filepaths), spectra_filepaths))
         for r in run_cols:
             df = load_spectra_filepath(by_run[r], extract_ms1 = True)
+            if df.attrs.get('ms1') is None:
+                raise ValueError(f"The internal standard is measured in the runs' MS1 survey scans, which {r} does not hold (as .mgf files and .xlsx spectra tables do not).")
             ms1, trap = df.attrs['ms1'][:4], df.attrs.get('detected_ms1_trap') in ('linear', 'amazon')
             analyzers[r] = (df.attrs.get('detected_ms1_trap'), df.attrs.get('detected_trap'))
             # Each feature's RT in this run: that of the run's row of it where the run reports it (of its structure, or composition, the one nearest to it on
@@ -610,7 +616,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
     calibrations = [t.attrs['precursor_calibration'] for t in runs.values() if t.attrs.get('precursor_calibration')]
     fragment_tolerances = sorted({f'{ppm:g} ppm' if ppm else f'{da:.2f} Da' for da, ppm in (t.attrs['fragment_tolerance'] for t in runs.values() if t.attrs.get('fragment_tolerance'))
                                   if da or ppm})
-    formats = sorted({os.path.basename(f.rstrip('/\\')).split('.', 1)[-1].lower() for f in files or [] if '.' in os.path.basename(f.rstrip('/\\'))})
+    formats = sorted({os.path.basename(f.rstrip('/\\')).split('.', 1)[-1].lower() for f in map(os.fspath, files or []) if '.' in os.path.basename(f.rstrip('/\\'))})
     taxon = str(s['taxonomy_filter']).replace('_', ' ')
     adducts = {'Negative': '[M-nH]n-, and formate, acetate, and HCO3- adducts', 'Positive': '[M+nH]n+, and Na+, K+, and NH4+ adducts'}
     user_adducts = [s['adducts']] if isinstance(s['adducts'], str) else list(s['adducts'] or [])

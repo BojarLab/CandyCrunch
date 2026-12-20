@@ -103,9 +103,54 @@ def test_gui_glycan_database(app, tmp_path, monkeypatch):
     assert 'notaglycan' in warned[0] and panel.values()['glycan_database'] is None and panel.database.currentData() is None
 
 
+def test_gui_main_window(app, tmp_path, monkeypatch):
+    """The window as the app opens it (MainWindow, which no test built before) with its own worker process: the example run of the start page is
+    predicted and shown, saved, listed as recent and opened again, a run canceled, and closing the window keeps its layout and ends the worker; its settings go to a
+    file of the test's own, and it sends no usage session or crash report"""
+    import sys
+    import threading
+    import time
+    from PySide6.QtCore import QEventLoop, QSettings
+    from candycrunch import gui
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / 'settings'))
+    monkeypatch.setattr(gui, 'REPORT_DSN', '')
+    # (the window takes over both exception hooks, which monkeypatch puts back)
+    monkeypatch.setattr(sys, 'excepthook', sys.excepthook)
+    monkeypatch.setattr(threading, 'excepthook', threading.excepthook)
+    shown, path = [], tmp_path / 'example.candycrunch'
+    for kind in ('information', 'warning', 'critical'):
+        monkeypatch.setattr(gui.QMessageBox, kind, lambda *args, kind = kind: shown.append((kind, args[2])))
+    monkeypatch.setattr(gui.QMessageBox, 'question', lambda *args: gui.QMessageBox.Yes if 'Quit' in args[2] else gui.QMessageBox.Discard)
+    monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: (str(path), ''))
+    window = gui.MainWindow([])
+    try:
+        assert window.store.fileName().startswith(tmp_path.as_posix())
+        window.welcome_text.linkActivated.emit('example')
+        window.run()
+        deadline = time.time() + 300
+        while (window.run_pending or window.runner.busy) and time.time() < deadline:
+            app.processEvents(QEventLoop.AllEvents, 100)
+        peaks = window.results.proxy.rowCount()
+        assert window.status_text.text().startswith('Finished in') and peaks > 0 and window.pages.currentWidget() is window.results and window.save_action.isEnabled()
+        assert window.save_session() and path.exists() and 'example – CandyCrunch' in window.windowTitle() and window.recent_results() == [str(path)]
+        window.open_session(str(path))
+        assert window.results.proxy.rowCount() == peaks and window.session_path == str(path) and not [text for kind, text in shown if kind == 'critical']
+        # Cancel ends the worker mid-run and starts another, the results shown staying
+        first = window.runner.process
+        window.run()
+        window.cancel()
+        assert window.status_text.text() == 'Run canceled' and not first.is_alive() and window.runner.process.is_alive() and window.pages.currentWidget() is window.results
+    finally:
+        window.close()
+        QSettings.setDefaultFormat(QSettings.NativeFormat)
+    assert not window.runner.process.is_alive() and window.store.value('geometry') is not None and 'glycan_class' in window.store.value('settings')
+
+
 def test_gui_add_glycans(app, tmp_path, monkeypatch):
     """Add glycans… quantifies a transition list into the results shown (fill_transitions, in a thread): rescaled abundances and new rows with their
     curation columns, curation done meanwhile kept, the feature table's new cells and features, and what each run gave"""
+    import time
     import numpy as np
     from PySide6.QtCore import QEventLoop
     import candycrunch.prediction
@@ -119,6 +164,8 @@ def test_gui_add_glycans(app, tmp_path, monkeypatch):
     features = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc'], 'm/z': [384.15], 'RT': [11.0], 'charge': [-1], 'composition': [{'Hex': 1, 'HexNAc': 1}], 'GlyTouCan_ID': [''],
                              'n_files_ms2': [2], 'a': [100.0], 'b': [100.0], 'evidence_a': ['ms2'], 'evidence_b': ['ms2']})
     view = gui.ResultsView(gui.GlycanImages())
+    # (run b's results hold no abundances, as an .mgf run's, and come back as they were)
+    tables['b'] = (tables['b'][0].drop(columns = 'rel_abundance'), tables['b'][1])
     view.set_results({'files': files, 'settings': {**gui.DEFAULTS, 'glycan_class': 'O'}, 'tables': tables, 'features': features})
     seen = []
 
@@ -142,21 +189,48 @@ def test_gui_add_glycans(app, tmp_path, monkeypatch):
     monkeypatch.setattr(gui.QMessageBox, 'critical', lambda parent, title, text: shown.append(text))
     view.fill_glycans()
     assert not view.add_glycans.isEnabled()
-    # (curation while the runs are read)
+    # (curation, and run b integrated again, while the runs are read)
     view.payload['tables']['a'][0].loc[0, 'curation'] = 'checked'
-    while not shown:
+    view.payload['features'].loc[0, 'b'] = 90.0
+    end = time.time() + 120
+    while not shown and time.time() < end:
         app.processEvents(QEventLoop.AllEvents, 50)
     table, spectra = view.payload['tables']['a']
     assert seen[0][0][0]['glycan'] == {'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1} and seen[0][1:] == (files, 'O') and view.add_glycans.isEnabled() and view.dirty
     assert list(table['rel_abundance']) == [80.0, 20.0] and list(table['curation']) == ['checked', ''] and list(table['excluded']) == [False, False] and spectra == [{204.09: 50.0}, None]
     feats = view.payload['features']
     assert list(feats['a']) == [80.0, 20.0] and list(feats['curation']) == ['', ''] and feats['evidence_a'].iloc[1] == 'ms1_only' and shown[0].startswith('a: 1 quantified')
+    assert 'rel_abundance' not in view.payload['tables']['b'][0].columns and feats['b'].iloc[0] == 90.0
     # a list that cannot be read is named, and nothing runs
     warned = []
     monkeypatch.setattr(gui.QMessageBox, 'warning', lambda parent, title, text: warned.append(text))
     path.write_text('Molecule Name,Explicit Retention Time\nnotaglycan,5.0\n')
     view.fill_glycans()
     assert 'notaglycan' in warned[0] and len(seen) == 1
+
+def test_gui_add_glycans_to_empty_runs(app, monkeypatch):
+    """Add glycans… into runs and a feature table without rows (a batch of survey scans only): the new rows and features as they are, numbers kept numbers,
+    without pandas' FutureWarning on concatenating onto an empty table"""
+    import warnings
+    from candycrunch import gui
+    columns = ['top1_pred', 'confidence', 'predictions', 'composition', 'num_spectra', 'charge', 'RT', 'abundance', 'rel_abundance', 'notes', 'GlyTouCan_ID']
+    features = pd.DataFrame(columns = ['top1_pred', 'm/z', 'RT', 'charge', 'composition', 'GlyTouCan_ID', 'n_files_ms2', 'flag', 'a', 'b', 'evidence_a', 'evidence_b'])
+    view = gui.ResultsView(gui.GlycanImages())
+    view.set_results({'files': ['a.mzML', 'b.mzML'], 'settings': dict(gui.DEFAULTS), 'tables': {r: (pd.DataFrame(columns = columns, index = pd.Index([], name = 'm/z')), []) for r in 'ab'},
+                      'features': features})
+    row = pd.DataFrame({'m/z': [384.15], 'top1_pred': ['Gal(b1-3)GalNAc'], 'confidence': [float('nan')], 'predictions': [[]], 'composition': [{'Hex': 1, 'HexNAc': 1}],
+                        'num_spectra': [0], 'charge': [-1], 'RT': [11.0], 'abundance': [5000.0], 'rel_abundance': [100.0], 'notes': ['MS1 only'], 'GlyTouCan_ID': ['']})
+    new = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc'], 'm/z': [384.15], 'RT': [11.0], 'charge': [-1], 'composition': [{'Hex': 1, 'HexNAc': 1}], 'GlyTouCan_ID': [''],
+                        'n_files_ms2': [0], 'flag': [''], 'a': [100.0], 'b': [100.0], 'evidence_a': ['ms1_only'], 'evidence_b': ['ms1_only']})
+    monkeypatch.setattr(gui.QMessageBox, 'information', lambda *args: None)
+    with warnings.catch_warnings():
+        warnings.simplefilter('error', FutureWarning)
+        view.add_filled(view.payload, ({r: (row, [None]) for r in 'ab'}, new, ['a: 1 quantified', 'b: 1 quantified']), '')
+    table, spectra = view.payload['tables']['a']
+    feats = view.payload['features']
+    assert view.dirty and len(table) == 1 and spectra == [None] and table['charge'].dtype.kind == 'i' and table['RT'].dtype.kind == 'f' and list(table['curation']) == ['']
+    assert len(feats) == 1 and feats['a'].dtype.kind == 'f' and feats['evidence_a'].iloc[0] == 'ms1_only' and view.dataset.findData(gui.FEATURES) >= 0
+
 
 def test_gui_sorts_by_mass_and_compare_names(app):
     from candycrunch import gui
@@ -373,6 +447,10 @@ def test_gui_chromatogram_click_shows_its_peak(app):
     x, y = canvas.figure.axes[0].page(12.03, 5e4)
     view.quant.pick(SimpleNamespace(x = x, y = y))
     assert view.row == 1 and view.quant_source == ('a', 1)
+    # A press beside the chromatogram, on the survey scan, reads no time
+    shown, (x0, y0, w, h) = len(messages), canvas.figure.axes[1].rect
+    view.quant.pick(SimpleNamespace(x = x0 + w / 2, y = y0 + h / 2))
+    assert view.row == 1 and view.quant_source == ('a', 1) and len(messages) == shown
     # The peak shown says so, and a peak that no row reports is named in the status line
     view.quant.picked.emit(0, 11.98)
     assert view.row == 1 and 'the one shown' in messages[-1]
@@ -509,6 +587,57 @@ def test_gui_ms3(app):
     assert view.tabs.currentWidget() is view.ms3_tab and view.ms3_panel.request['kwargs']['ms3_precursor'] == \
            view.ms3_groups[1][0]
     assert 'ms3' not in view.export_frame(view.current_frame()).columns
+
+
+def test_gui_survey_scans_only(app, tmp_path, monkeypatch):
+    """A run of survey scans only (full-MS profiling) has no MS2 to predict from, so its empty results open, the message saying why, and Add glycans…
+    quantifies a transition list's glycans in them, as the transitions setting of wrap_inference does (test_transitions_without_ms2)"""
+    import re
+    import sys
+    import threading
+    import time
+    from pathlib import Path
+    from PySide6.QtCore import QEventLoop, QSettings
+    from candycrunch import gui
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / 'settings'))
+    monkeypatch.setattr(gui, 'REPORT_DSN', '')
+    monkeypatch.setattr(sys, 'excepthook', sys.excepthook)
+    monkeypatch.setattr(threading, 'excepthook', threading.excepthook)
+    shown = []
+    for kind in ('information', 'warning', 'critical'):
+        monkeypatch.setattr(gui.QMessageBox, kind, lambda *args, kind = kind: shown.append((kind, args[2])))
+    monkeypatch.setattr(gui.QMessageBox, 'question', lambda *args: gui.QMessageBox.Yes if 'Quit' in args[2] else gui.QMessageBox.Discard)
+    # GPST000029's survey scans, as a full-MS profiling run gives them
+    text = (Path(__file__).parents[1] / 'packaging' / 'self_test.mzML').read_text(encoding = 'utf-8')
+    blocks = re.findall(r'<spectrum .*?</spectrum>', text, re.S)
+    path, listed = tmp_path / 'survey.mzML', tmp_path / 'transitions.csv'
+    path.write_text(text[:text.index(blocks[0])] + ''.join(b for b in blocks if re.search(r'accession="MS:1000511"[^>]*value="1"', b)) +
+                    text[text.index(blocks[-1]) + len(blocks[-1]):], encoding = 'utf-8')
+    listed.write_text('Molecule Name,Explicit Retention Time\nFuc(a1-2)Gal(b1-3)GalNAc,26.72\nFuc(a1-2)Gal(b1-3)[GlcNAc(b1-6)]GalNAc,27.6\n', encoding = 'utf-8')
+    monkeypatch.setattr(gui.QFileDialog, 'getOpenFileName', lambda *args, **kwargs: (str(listed), ''))
+    window = gui.MainWindow([])
+    try:
+        window.settings.add_paths([str(path)], detect = False)
+        window.run()
+        deadline = time.time() + 300
+        while (window.run_pending or window.runner.busy) and time.time() < deadline:
+            app.processEvents(QEventLoop.AllEvents, 100)
+        assert window.pages.currentWidget() is window.results and window.results.proxy.rowCount() == 0 and window.results.add_glycans.isEnabled()
+        assert shown == [('information', "CandyCrunch found no glycan peaks, as survey.mzML has no MS2 spectra. Glycans you know are in the samples are quantified from "
+                                         "their survey scans with Add glycans… and a transition list.")]
+        window.results.fill_glycans()
+        deadline = time.time() + 120
+        while not window.results.add_glycans.isEnabled() and time.time() < deadline:
+            app.processEvents(QEventLoop.AllEvents, 100)
+        app.processEvents()
+        table = window.results.payload['tables']['survey'][0]
+        # (the run with its MS2 spectra integrates them to 42,096 and 11,184)
+        assert window.results.proxy.rowCount() == 2 and list(table['top1_pred']) == ['Fuc(a1-2)Gal(b1-3)GalNAc', 'Fuc(a1-2)Gal(b1-3)[GlcNAc(b1-6)]GalNAc']
+        assert table['abundance'].round(-2).tolist() == [42100, 11200] and window.results.dirty
+    finally:
+        window.close()
+        QSettings.setDefaultFormat(QSettings.NativeFormat)
 
 
 def test_gui_quantification(app):
@@ -998,6 +1127,13 @@ def test_gui_crumbs_peak_table(app):
     tab.structure.setText('Gal(b1-3)GalNAc')
     tab.annotate()
     assert tab.spectrum.request['mzs'] == [384.15, 530.19, 1038.5] and tab.peaks.toPlainText().splitlines()[0] == '384.1500\t100'
+    # A peak still being typed counts on Ctrl+Return, which leaves its editor open
+    table.setCurrentIndex(model.index(model.rowCount() - 1, 0))
+    table.edit(table.currentIndex())
+    QTest.keyClicks(table.indexWidget(table.currentIndex()), '204.09')
+    tab.annotate()
+    assert tab.spectrum.request['mzs'] == [204.09, 384.15, 530.19, 1038.5]
+    assert not model.setData(model.index(0, 0), 'nan') and not model.setData(model.index(0, 1), 'inf')
 
 
 def test_gui_crumbs_log(app):
@@ -1153,6 +1289,7 @@ def test_gui_reports(app, monkeypatch):
     # A data file goes as bytes, untouched
     assert gui._send_report({'event_id': 'b' * 32}, {'peak_data.cc': b'\x00\x01cc'})
     server.shutdown()
+    server.server_close()
     # A session update is an envelope of one 'session' item, stamped with the time it is sent
     header, item, payload = posts[1][2].split(b'\n')
     assert 'event_id' not in json.loads(header) and json.loads(item)['type'] == 'session' and json.loads(payload)['status'] == 'exited' and 'timestamp' in json.loads(payload)
@@ -1185,6 +1322,75 @@ def test_gui_reports(app, monkeypatch):
     except PermissionError as error:
         values = gui._exception_values(error)
     assert 'rgen' not in gui._scrub(json.dumps({'exception': {'values': values}})) and 'rgen' not in gui._scrub(values[-1]['value'])
+
+
+def test_gui_main_window_reports(app, tmp_path, monkeypatch):
+    """What the window does when something goes wrong, with nothing leaving the computer: an error its exception hook catches is sent at once as a crash
+    report where the user chose that, once per kind of error and without the names of the runs; offered in the report form where they did not choose;
+    only told in the status bar where they declined; a report that cannot be sent opens as a GitHub issue, the home folder shortened to ~. Release
+    health counts the errors, ends a window that never closed as crashed, and ends this window's session when it closes"""
+    import json
+    import os
+    import shutil
+    import sys
+    import threading
+    import time
+    from types import SimpleNamespace
+    from PySide6.QtCore import QEventLoop, QSettings
+    from candycrunch import gui
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / 'settings'))
+    monkeypatch.setattr(gui, 'REPORT_DSN', 'https://key@sentry.invalid/1')
+    monkeypatch.setattr(sys, 'excepthook', sys.excepthook)
+    monkeypatch.setattr(threading, 'excepthook', threading.excepthook)
+    sessions, reports, forms, opened, shown, told = [], [], [], [], [], []
+    monkeypatch.setattr(gui, '_send_session', lambda update: sessions.append(update) or SimpleNamespace(join = lambda timeout = None: None))
+    monkeypatch.setattr(gui, '_send_report', lambda event, files = None: reports.append((event, files)) or False)
+    monkeypatch.setattr(gui.QDesktopServices, 'openUrl', lambda url: opened.append(url.toString()))
+    monkeypatch.setattr(gui.QMessageBox, 'information', lambda *args: shown.append(args[2]))
+    run = tmp_path / 'patient_042.xlsx'
+    shutil.copy(gui.EXAMPLE_RUN, run)
+    store = QSettings()
+    store.setValue('sessions/1', json.dumps([{'sid': 'a', 'did': 'b', 'init': True, 'status': 'ok', 'errors': 2, 'attrs': {}}, time.time()]))
+    store.setValue('crash_reports', 'always')
+    del store
+    window = gui.MainWindow([], ended = {1: True})
+    try:
+        # (the run without its settings check, a process the test would not wait for)
+        window.settings.add_paths([str(run)], detect = False)
+        assert [s['status'] for s in sessions] == ['crashed', 'ok'] and sessions[0]['errors'] == 3 and sessions[1]['init'] and window.store.value('sessions/1') is None
+        for _ in range(2):
+            try:
+                {}['top1_pred']
+            except KeyError:
+                sys.excepthook(*sys.exc_info())
+            deadline = time.time() + 10
+            while not reports and time.time() < deadline:
+                app.processEvents(QEventLoop.AllEvents, 50)
+            app.processEvents(QEventLoop.AllEvents, 50)
+            told.append(window.statusBar().currentMessage())
+        event, files = reports[0]
+        assert len(reports) == 1 and event['exception']['values'][-1]['type'] == 'KeyError' and event['extra']['runs'][0]['files'][0].startswith('.xlsx, ')
+        assert 'patient_042' not in json.dumps(event) and 'Traceback' in files['log.txt'] and window.session['errors'] == 2
+        assert 'A crash report was sent' in told[0] and told[1].startswith("Something went wrong (KeyError: 'top1_pred')") and 'crash report' not in told[1]
+        # asked where the user did not choose, told where they declined
+        monkeypatch.setattr(window, 'open_report', lambda *args, **kwargs: forms.append(args))
+        for choice, error in (('', ValueError), ('never', TypeError)):
+            window.store.setValue('crash_reports', choice)
+            try:
+                raise error('no glycan peaks')
+            except error:
+                sys.excepthook(*sys.exc_info())
+            app.processEvents(QEventLoop.AllEvents, 50)
+        assert len(forms) == 1 and forms[0][0] == 'ValueError: no glycan peaks' and len(reports) == 1 and window.statusBar().currentMessage().startswith('Something went wrong')
+        # unsent, it opens as a GitHub issue, the full report on the clipboard
+        home = os.path.expanduser('~')
+        window.report_sent(False, (event, {'log.txt': f'Reading {home}{os.sep}patient_042.mzML'}, None))
+        assert opened[0].startswith(gui.ISSUES_URL) and 'KeyError' in opened[0] and shown and home not in app.clipboard().text() and '~' in app.clipboard().text()
+    finally:
+        window.close()
+        QSettings.setDefaultFormat(QSettings.NativeFormat)
+    assert sessions[-1]['status'] == 'exited' and sessions[-1]['errors'] == 4 and not window.runner.process.is_alive()
 
 
 def test_gui_models_and_misprediction_report(app, tmp_path, monkeypatch):
@@ -1261,6 +1467,63 @@ def test_gui_models_and_misprediction_report(app, tmp_path, monkeypatch):
     assert not send.isEnabled() and dialog.correct.text() == 'Gal(b1-4)GlcNAc' and dialog.include_data.isChecked()
     gui._set_combo(dialog.problem, 'structure')
     assert send.isEnabled()
+
+
+def test_gui_main_window_edges(app, tmp_path, monkeypatch):
+    """The window where a run or its results go wrong: a run stopped by the user's error (a file it cannot read) is told in a message box, any other
+    error (the worker gone) offered as a crash report; results dropped on the window with a file it cannot read are opened and the file passed over;
+    results that cannot be read or written are told and change nothing; dark mode draws the results again"""
+    import os
+    import shutil
+    import sys
+    import threading
+    from PySide6.QtCore import QMimeData, QPointF, QSettings, QUrl, Qt
+    from PySide6.QtGui import QDropEvent
+    from candycrunch import gui
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / 'settings'))
+    monkeypatch.setattr(gui, 'REPORT_DSN', '')
+    monkeypatch.setattr(sys, 'excepthook', sys.excepthook)
+    monkeypatch.setattr(threading, 'excepthook', threading.excepthook)
+    shown, reported = [], []
+    for kind in ('information', 'warning', 'critical'):
+        monkeypatch.setattr(gui.QMessageBox, kind, lambda *args, kind = kind: shown.append((kind, args[2])))
+    monkeypatch.setattr(gui.QMessageBox, 'question', lambda *args: gui.QMessageBox.Yes if 'Quit' in args[2] else gui.QMessageBox.Discard)
+    window = gui.MainWindow([])
+    monkeypatch.setattr(window, 'report_error', lambda *args, **kwargs: reported.append((args, kwargs)))
+    try:
+        window.runner.report = {'values': [{'type': 'ValueError', 'value': 'x.mzML is not a complete mzML file', 'stacktrace': {'frames': []}}]}
+        window.failed('Traceback (most recent call last):\nValueError: x.mzML is not a complete mzML file\n')
+        assert shown == [('warning', 'x.mzML is not a complete mzML file')] and window.status_text.text().startswith('CandyCrunch stopped') and not reported
+        window.runner.report = {'files': {'worker_crash.txt': 'Exit code -9'}}
+        window.failed('The prediction process stopped unexpectedly, most likely because it ran out of memory.')
+        assert reported == [(('The prediction process stopped unexpectedly, most likely because it ran out of memory.', None, {'worker_crash.txt': 'Exit code -9'}),
+                             {'box': True})]
+        path, run, other = tmp_path / 'saved.candycrunch', tmp_path / 'run.xlsx', tmp_path / 'notes.pdf'
+        shutil.copy(gui.EXAMPLE_RUN, run)
+        other.write_bytes(b'%PDF')
+        table = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc'], 'predictions': [[('Gal(b1-3)GalNAc', 0.9)]], 'composition': [{'Hex': 1, 'HexNAc': 1}], 'num_spectra': [3],
+                              'charge': [-1], 'RT': [11.0], 'rel_abundance': [100.0]}, index = pd.Index([384.15], name = 'm/z'))
+        with open(path, 'wb') as file:
+            gui._SessionPickler(file).dump({'experiments': [{'name': 'Experiment 1', 'files': [str(run)], 'settings': dict(gui.DEFAULTS), 'tables': {'run': (table, [{}])},
+                                                             'features': None}], 'finished': '2026-12-20 03:40'})
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path)), QUrl.fromLocalFile(str(other))])
+        window.dropEvent(QDropEvent(QPointF(10, 10), Qt.CopyAction, mime, Qt.LeftButton, Qt.NoModifier))
+        assert os.path.normpath(window.session_path) == str(path) and window.results.proxy.rowCount() == 1 and window.settings.paths() == [str(run)]
+        assert window.statusBar().currentMessage().startswith('No new runs added')
+        (tmp_path / 'bad.candycrunch').write_bytes(b'not results')
+        window.open_session(str(tmp_path / 'bad.candycrunch'))
+        assert shown[-1][0] == 'critical' and 'bad.candycrunch' in shown[-1][1] and os.path.normpath(window.session_path) == str(path)
+        monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: (str(tmp_path / 'missing' / 'x.candycrunch'), ''))
+        assert not window.save_session(True) and shown[-1][0] == 'critical' and os.path.normpath(window.session_path) == str(path)
+        window.set_theme(True)
+        assert gui.THEME['name'] == 'dark' and window.store.value('theme') == 'dark' and window.results.proxy.rowCount() == 1
+    finally:
+        window.set_theme(False)
+        window.close()
+        QSettings.setDefaultFormat(QSettings.NativeFormat)
+    assert gui.THEME['name'] == 'light' and not window.runner.process.is_alive()
 
 
 def test_gui_progress_wrappers(monkeypatch):
@@ -1374,6 +1637,28 @@ def test_gui_exd_runs_annotate_with_their_activation(app, monkeypatch):
     assert 'disable_A_cross_rings' not in panel.make_request('Gal(b1-4)Glc', [100.0], [1.0], 1, 2.0, 'permethylated', fragmentation_method = 'EED')['kwargs']
 
 
+def test_gui_export_all(app, tmp_path, monkeypatch):
+    """Save all tables… of a batch writes its feature table and a table per run next to it, as candycrunch_predict does: excluded rows left out, a formula
+    after each composition, and the curation column only where something was curated"""
+    from candycrunch import gui
+    tables = {r: (pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc', 'Gal(b1-4)GlcNAc'], 'predictions': [[('Gal(b1-3)GalNAc', 0.9)], [('Gal(b1-4)GlcNAc', 0.9)]],
+                                'composition': [{'Hex': 1, 'HexNAc': 1}] * 2, 'num_spectra': [3, 2], 'charge': [-1, -1], 'RT': [11.0, 14.0], 'rel_abundance': [60.0, 40.0],
+                                'notes': ['', ''], 'ppm_error': [1.0, 1.0], 'GlyTouCan_ID': ['', '']}, index = pd.Index([384.15, 384.15], name = 'm/z')),
+                  [{204.09: 50.0}, {204.09: 40.0}]) for r in ('a', 'b')}
+    features = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc', 'Gal(b1-4)GlcNAc'], 'm/z': [384.15, 384.15], 'RT': [11.0, 14.0], 'charge': [-1, -1],
+                             'composition': [{'Hex': 1, 'HexNAc': 1}] * 2, 'GlyTouCan_ID': ['', ''], 'n_files_ms2': [2, 2], 'a': [60.0, 40.0], 'b': [60.0, 40.0],
+                             'evidence_a': ['ms2', 'ms2'], 'evidence_b': ['ms2', 'ms2']})
+    view = gui.ResultsView(gui.GlycanImages())
+    view.set_results({'files': ['a.mzML', 'b.mzML'], 'settings': dict(gui.DEFAULTS), 'tables': tables, 'features': features})
+    view.payload['tables']['b'][0].loc[1, 'excluded'] = True
+    view.payload['tables']['a'][0].loc[0, 'curation'] = 'checked'
+    monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: (str(tmp_path / 'all.csv'), gui.EXCEL[0]))
+    view.export_all()
+    written, a, b = (pd.read_csv(tmp_path / f'all{suffix}.csv') for suffix in ('', '_a', '_b'))
+    assert len(written) == 2 and list(written['composition']) == list(a['composition']) and list(written.columns).index('formula') == list(written.columns).index('composition') + 1
+    assert len(a) == 2 and list(a['curation'].fillna('')) == ['checked', ''] and len(b) == 1 and 'curation' not in b.columns and 'excluded' not in a.columns
+
+
 def test_gui_crumbs_settings_and_filtered_export(app, tmp_path, monkeypatch):
     from candycrunch import gui
     table = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc', 'Gal(b1-4)GlcNAc'], 'predictions': [[('Gal(b1-3)GalNAc', 0.9), ('Gal(b1-4)GlcNAc', 0.05)], [('Gal(b1-4)GlcNAc', 0.9)]],
@@ -1407,6 +1692,29 @@ def test_gui_crumbs_settings_and_filtered_export(app, tmp_path, monkeypatch):
     view.filter('')
     view.export_table()
     assert len(pd.read_csv(path)) == 2
+
+
+def test_gui_compare_export(app, tmp_path, monkeypatch):
+    """Save comparison… writes the comparison of three groups with its post-hoc tests, each pair's two-group test, the abundances compared and the groups:
+    as sheets of one workbook, or as .csv files beside each other"""
+    import numpy as np
+    from candycrunch import gui
+    from candycrunch.differential import compare_groups
+    rng = np.random.default_rng(0)
+    glycans = ['Gal(b1-3)GalNAc', 'Neu5Ac(a2-3)Gal(b1-3)GalNAc', 'Fuc(a1-2)Gal(b1-3)GalNAc', 'GlcNAc(b1-6)[Gal(b1-3)]GalNAc', 'Gal(b1-4)GlcNAc(b1-6)[Gal(b1-3)]GalNAc']
+    runs = {f'{g}{k}': rng.uniform(5, 30, len(glycans)) * ([1, 3, 1, 1, 1] if g == 'b' else 1) for g in 'abc' for k in range(3)}
+    features = pd.DataFrame({'top1_pred': glycans, 'm/z': np.linspace(384.15, 749.3, 5), 'RT': np.linspace(10, 20, 5), 'charge': [-1] * 5, 'composition': [{'Hex': 1}] * 5,
+                             **runs, **{f'evidence_{r}': ['ms2'] * 5 for r in runs}})
+    tab = gui.CompareTab(gui.GlycanImages())
+    tab.result = compare_groups(features, {r: r[0] for r in runs})
+    for name, filter_ in (('cmp.xlsx', gui.EXCEL[0]), ('cmp.csv', gui.CSV[0])):
+        monkeypatch.setattr(gui.QFileDialog, 'getSaveFileName', lambda *args, **kwargs: (str(tmp_path / name), filter_))
+        tab.export_results()
+    with pd.ExcelFile(tmp_path / 'cmp.xlsx') as workbook:
+        assert workbook.sheet_names == ['Comparison', 'Post-hoc tests', 'b vs a', 'c vs a', 'c vs b', 'Abundances (%)', 'Groups']
+        assert len(pd.read_excel(workbook, 'Groups')) == 9
+    assert sorted(os.listdir(tmp_path)) == ['cmp.csv', 'cmp.xlsx', 'cmp_b_vs_a.csv', 'cmp_c_vs_a.csv', 'cmp_c_vs_b.csv', 'cmp_posthoc.csv']
+    assert len(pd.read_csv(tmp_path / 'cmp.csv')) == 5
 
 
 def test_gui_spectrum_palette(app):

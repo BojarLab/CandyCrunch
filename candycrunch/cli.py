@@ -48,14 +48,14 @@ def build_parser():
     parser.add_argument('--taxonomy_filter', help='Taxon at --taxonomy_level to restrict database searches to (e.g., Mammalia for Class, Homo_sapiens for Species); default: Mammalia', type=str, required=False)
     parser.add_argument('--glycan_database', help='Your own glycan database: .txt, .csv, .tsv, or .xlsx files of glycans, one per line or row, and/or glycans themselves, space-separated: structures (IUPAC-condensed, WURCS, GlycoCT, GlyTouCan IDs) and compositions (e.g., H5N4F1 or Hex5HexNAc4dHex1); also finds structures the model does not know, by their fragments; default: none (glycowork\'s database)', type=str, nargs='+', required=False)
     parser.add_argument('--database_mode', help='only: --glycan_database in place of glycowork\'s database, so that only its glycans are reported; add: beside it; default: only', type=str, choices=['only', 'add'], required=False)
-    parser.add_argument('--transitions', help='Transition list of glycans you know are in the samples, each at a retention time: a .csv, .tsv, or .xlsx file (a Skyline transition list works) with a glycan (structure or composition, e.g., H5N4F1) or a precursor m/z with its charge, an RT in minutes, and optionally an RT window (default 1 min); each one a run does not report is quantified from its survey scans, as a row noted "from the transition list"', type=str, required=False)
+    parser.add_argument('--transitions', help='Transition list of glycans you know are in the samples, each at a retention time: a .csv, .tsv, or .xlsx file (a Skyline transition list works) with a glycan (structure or composition, e.g., H5N4F1) or a precursor m/z with its charge, an RT in minutes, and optionally an RT window (default 1 min); each one a run does not report is quantified from its survey scans, as a row noted "from the transition list", and a run of survey scans only (full-MS profiling, no MS2 spectra) is the rows of its list', type=str, required=False)
     parser.add_argument('--intra_cat_thresh', help='Several files only: minutes the RT of a structure can differ from the mean of its group; default: 1.0', type=float, default=1.0)
     parser.add_argument('--top_n_isomers', help='Several files only: number of isomer groups to retain per composition in each file; default: 5', type=int, default=5)
     parser.add_argument('--n_jobs', help='Number of processes: files processed in parallel, and fragment scoring and supporting peaks within a file; default: 1', type=int, default=1)
     parser.add_argument('--plot_glycans', help='Whether to save the output as .xlsx with SNFG glycan images for all top1 predictions; default: False', type=str_to_bool, required=False)
     parser.add_argument('--composition_format', help="How the output tables write compositions: dict ({'Hex': 5, 'HexNAc': 4, 'dHex': 1}), names (Hex5HexNAc4dHex1), or letters (H5N4F1; A Neu5Ac, G Neu5Gc, S sulfate); default: dict", type=str, choices=['dict', 'names', 'letters'], default='dict')
     parser.add_argument('--report', help='Several files only: also write a report of the batch for the people whose samples it measured, an .xlsx workbook with the glycan profile of every sample (with SNFG drawings and the diagnostic ions of each structure), glycowork\'s motifs per sample, sample checks, every peak with what it is, and the annotated MS2 spectrum of each glycan', type=str, required=False)
-    parser.add_argument('--internal_standard', help='With --report: internal standards spiked into every sample, space-separated, each a composition, optionally with its charge and RT in minutes (e.g., H5N3A2 or H5N3A2,-2,17.1); the first is the reference of every sample\'s glycan amount, and of an ion that comes with it at a constant ratio only what a sample holds clearly above that background stays in the profile', type=str, nargs='+', required=False)
+    parser.add_argument('--internal_standard', help='With --report: internal standards spiked into every sample (measured in the MS1 survey scans, which .mgf files and .xlsx spectra tables do not hold), space-separated, each a composition, optionally with its charge and RT in minutes (e.g., H5N3A2 or H5N3A2,-2,17.1); the first is the reference of every sample\'s glycan amount, and of an ion that comes with it at a constant ratio only what a sample holds clearly above that background stays in the profile', type=str, nargs='+', required=False)
     parser.add_argument('--mirage', help="Also write the results as MIRAGE asks glycomics MS data to be reported, an .xlsx workbook for GlycoPOST (project type Glycomics MS 2025) and other MIRAGE repositories: the values of GlycoPOST's MIRAGE presets, every glycan peak with its m/z, charge, theoretical m/z, mass error, structure features, and evidence, and for several files each glycan's abundances across them with their variance and outliers", type=str, required=False)
     parser.add_argument('--output', help='Output file path ending in .csv or .xlsx', type=str, required=True)
     return parser
@@ -106,6 +106,8 @@ def main(argv=None):
         parser.error(f"not found: {', '.join(missing)}")
     if args.report and len(filepaths) < 2:
         parser.error('--report needs several files (a batch)')
+    if args.internal_standard and any(f.lower().endswith(('.mgf', '.mgf.gz', '.xlsx')) for f in filepaths):
+        parser.error('--internal_standard is measured in the MS1 survey scans, which .mgf files and .xlsx spectra tables do not hold')
     standards = []
     for value in args.internal_standard or []:
         from candycrunch.reporting import read_standard
@@ -121,9 +123,13 @@ def main(argv=None):
         parser.error('--mass_tag and --modification custom go together (glycans with a free reducing end: --modification unreduced)')
     if args.max_charge == 0:
         parser.error('--max_charge has to be at least 1 (the ion mode is set by --mode)')
-    for name in ('ppm_thresh', 'fragment_tolerance', 'fragment_ppm'):
+    if args.rt_max and (args.rt_min or 0) >= args.rt_max:
+        parser.error(f'--rt_min ({args.rt_min or 0:g}) has to be below --rt_max ({args.rt_max:g})')
+    for name in ('ppm_thresh', 'fragment_tolerance', 'fragment_ppm', 'rt_diff'):
         if getattr(args, name) is not None and getattr(args, name) <= 0:
             parser.error(f'--{name} has to be above 0')
+    if args.top_n_isomers < 1:
+        parser.error('--top_n_isomers has to be at least 1')
     # Each --glycan_database value is a file of glycans or a glycan, read now, so that a glycan it cannot read ends the run before it starts
     if args.glycan_database:
         from candycrunch.utils import read_glycan_database
@@ -185,7 +191,9 @@ def main(argv=None):
             plot_glycans_excel(df_flat, os.path.splitext(path)[0] + '.xlsx', glycan_col_num='top1_pred')
         elif path.endswith('.xlsx'):
             write_excel(df_flat, path)
-    if args.report:
+    if args.report and combined_batch.empty:
+        print(f'No report written to {args.report}: no run of the batch has a glycan peak.')
+    elif args.report:
         from candycrunch.reporting import glycan_report
         modification, sample_prep, classes = args_dict.get('modification') or 'reduced', args_dict.get('sample_prep') or 'underivatized', args_dict['glycan_class']
         ends = [(f"label of {args_dict['mass_tag']:g} Da" if args_dict.get('mass_tag') else 'unreduced') if e == 'custom' else e for e in (modification if isinstance(modification, list) else [modification])]

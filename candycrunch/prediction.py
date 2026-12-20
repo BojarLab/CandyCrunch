@@ -2216,7 +2216,9 @@ def process_for_inference(df, glycan_class, mode = 'negative', modification = 'r
    | rt_max_default (float): minimum maximum retention time to normalize to; default: 30.0
    | tta_thresh (float): inputs of spectra whose best annotation_score exceeds this get 3 augmented copies, the others one plain copy (column 'tta'); default: None (all get 3)
    | keep_inputs (bool): whether the returned dataframe keeps each row's encoded spectrum, RT and glycan class (binned_intensities, mz_remainder, RT2,
-   |                     glycan_type) as the model gets them; default:False\n
+   |                     glycan_type) as the model gets them; default:False
+   | rt_cap (float): only spectra before this RT set the maximum RT that RT2 is normalized to (wrap_inference: 0.9 of the last RT of runs over 40 min,
+   |                 whose wash would stretch it); default:None\n
    | Returns:
    | :-
    | (1) the model inputs in batches of 256 (3-copy inputs first, then 1-copy inputs, each in input_id order)
@@ -3308,7 +3310,25 @@ CLASS_CODES = {'O': 0, 'N': 1, 'free': 2, 'lipid': 2}
 
 def glycan_classes(glycan_class):
     # A run holds one glycan class (a string) or several measured together (a list, e.g., ['N', 'O'] for N- and O-glycans released from one sample)
-    return [glycan_class] if isinstance(glycan_class, str) else list(dict.fromkeys(glycan_class))
+    classes = [glycan_class] if isinstance(glycan_class, str) else list(dict.fromkeys(glycan_class))
+    if not classes or any(c not in CLASS_CODES for c in classes):
+        raise ValueError(f"Unknown glycan_class {glycan_class!r}; use 'O', 'N', 'free', or 'lipid', or a list of them for a run of several classes.")
+    return classes
+
+
+LC_TYPES, TRAPS = ('PGC', 'C18', 'other', 'infusion'), ('linear', 'orbitrap', 'amazon', 'other')
+TAXONOMY_LEVELS = ('Species', 'Genus', 'Family', 'Order', 'Class', 'Phylum', 'Kingdom', 'Domain')
+
+
+def setting_values(lc, trap, taxonomy_level):
+    # lc, trap, and taxonomy_level as written in any case: 'pgc' ran as lc 'other' (without the PGC steps), 'Orbitrap' with ion-trap tolerances, and 'class'
+    # failed with KeyError 'class'. Any other lc runs as 'other' (the training data's 'HILIC'), trap 'tof' is 'other' as the loaders call TOF MS2, and
+    # another trap or taxonomy level is named
+    if (matched := 'other' if str(trap).lower() == 'tof' else next((x for x in TRAPS if x == str(trap).lower()), None)) is None:
+        raise ValueError(f"Unknown trap {trap!r}; use 'linear', 'orbitrap', 'amazon', or 'other' (e.g., TOF).")
+    if (level := next((x for x in TAXONOMY_LEVELS if x.lower() == str(taxonomy_level).lower()), None)) is None:
+        raise ValueError(f"Unknown taxonomy_level {taxonomy_level!r}; use one of {', '.join(TAXONOMY_LEVELS)}.")
+    return next((x for x in LC_TYPES if x.lower() == str(lc).lower()), lc), matched, level
 
 
 def in_classes(glycan, classes, conf = None, extra_thresh = 0.3):
@@ -4940,7 +4960,7 @@ def extract_spectra(spectra_filepath, output_filepath = None, file_format = 'xls
    """
     if file_format not in ('xlsx', 'cc'):
         raise ValueError(f"Unknown file_format {file_format!r}; use 'xlsx' or 'cc'.")
-    cc = (output_filepath or '.' + file_format).lower().endswith('.cc')
+    cc = os.fspath(output_filepath or '.' + file_format).lower().endswith('.cc')
     stem = re.sub(r'(?i)(\.(d|raw|wiff|mzml|mzxml|mzdata\.xml|mzdata|mgf)\.(zip|gz)|\.mzdata\.xml)$', '', os.path.normpath(spectra_filepath))
     stem = os.path.splitext(stem)[0] if stem == os.path.normpath(spectra_filepath) else stem
     # A whole run goes into a .cc from peak arrays, which a data-independent run needs (its peak dictionaries would take ~15 GB) and which give the file the
@@ -5048,7 +5068,8 @@ def one_ms1_peak(ms1, mz, rt_a, rt_b, ions = None):
     | ms1 (tuple): flat MS1 data from process_mzML_stack, (rts sorted ascending, mzs, intensities, scan offsets)
     | mz (float): m/z of the ion
     | rt_a, rt_b (float): the two retention times
-    | ions (list): (m/z, charge) of ions whose summed traces of M to M+3 are read in place of the trace of mz; default:None\n
+    | ions (list): (m/z, charge) of ions whose summed traces of M to M+3 are read in place of the trace of mz, where a valley also has to lie 6 noise sigmas (the
+    |              trace's robust scan-to-scan scatter) below the lower maximum to part two peaks; default:None\n
     | Returns:
     | :-
     | Returns True if both lie on one peak, or if fewer than 5 survey scans cover them
@@ -6516,7 +6537,8 @@ def quantify_transitions(df_out, transitions, ms1, mode, modification = 'reduced
     | xic (bool): whether the rows carry extract_xic_areas' record of their integration in a column xic; default:False\n
     | Returns:
     | :-
-    | Returns a tuple of (dataframe of the rows found, as wrap_inference's: num_spectra 0, notes naming the entry; names of the entries the run reports
+    | Returns a tuple of (dataframe of the rows found, as wrap_inference's: num_spectra 0, notes naming the entry, attrs['entries'] the index of each row's
+    | entry in transitions; names of the entries the run reports
     | already; names of the entries without a peak)
     """
     multiplier = -1 if mode == 'negative' else 1
@@ -6638,6 +6660,7 @@ def quantify_transitions(df_out, transitions, ms1, mode, modification = 'reduced
         'notes': [f"{TRANSITION_NOTE} ({transitions[t]['name']})" for t in order]}).set_index('m/z')
     if xic:
         out['xic'] = [[record] for record in details]
+    out.attrs['entries'] = order
     return out, [transitions[t]['name'] for t in reported], missed
 
 
@@ -6650,9 +6673,10 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
     | Arguments:
     | :-
     | tables (dict): result tables of wrap_inference(spectra = True) or wrap_inference_batch(spectra = True) by run (a table, or a tuple of table and spectra;
-    |                m/z as index or column), whose MS1 integrations (column xic) put the new rows on the scale of their abundances
+    |                m/z as index or column), whose MS1 integrations (column xic) put the new rows on the scale of their abundances (a run without rows,
+    |                such as a run of survey scans only, needs none: its new rows sum to 100%)
     | transitions (string or list): a transition list, as read_transition_list reads it
-    | filepaths (list): the runs' spectra files, as given to wrap_inference or wrap_inference_batch
+    | filepaths (list or dict): the runs' spectra files, as given to wrap_inference or wrap_inference_batch, or each run's file by its name
     | features (dataframe): the feature table of wrap_inference_batch; default:None
     | intra_cat_thresh (float): minutes a new row's RT may differ from the feature whose empty cell it fills; default:1.0
     | max_charge, modification, mass_tag, sample_prep, ppm_thresh, sialic_derivatization, adducts: the settings the runs were processed with, as in
@@ -6664,11 +6688,13 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
     """
     transitions = read_transition_list(transitions)
     modification = modification[0] if isinstance(modification, (list, tuple)) else modification
+    # ('custom' labels are described by mass_tag alone, as in wrap_inference; glycowork's mass functions only know the named modifications)
+    modification = None if modification == 'custom' else modification
     if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated') and max_charge > 0:
         adducts = ['Na+']
     context = contextvars.copy_context()
     context.run(RUN_ADDUCTS.set, tuple([adducts] if isinstance(adducts, str) else adducts or ()))
-    paths = dict(zip(run_labels(filepaths) if len(filepaths) > 1 else list(tables)[:1], filepaths))
+    paths = dict(filepaths) if isinstance(filepaths, dict) else dict(zip(run_labels(filepaths) if len(filepaths) > 1 else list(tables)[:1], filepaths))
     features = features.copy() if features is not None else None
     filled, messages, new_features = {}, [], {}
     for run, table in tables.items():
@@ -6676,8 +6702,8 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
         df = df.set_index('m/z') if 'm/z' in df.columns else df.copy()
         # A run's abundances are its rows' MS1 integrations over their sum, one factor for every row
         raw = [sum((d['area'] + sum(o['area'] for o in d['others'])) * d['scale'] for d in x) if isinstance(x, list) and x else np.nan for x in df['xic']] if 'xic' in df.columns else []
-        ratios = [r / a for r, a in zip(raw, df['rel_abundance']) if np.isfinite(r) and a > 0]
-        loaded = load_spectra_filepath(paths[run], extract_ms1 = True) if ratios and run in paths else None
+        ratios = [r / a for r, a in zip(raw, df['rel_abundance']) if np.isfinite(r) and a > 0] if 'rel_abundance' in df.columns else []
+        loaded = load_spectra_filepath(paths[run], extract_ms1 = True) if (ratios or df.empty) and run in paths else None
         ms1 = loaded.attrs.get('ms1') if loaded is not None else None
         charges = df['charge'].dropna()
         mode = ('negative' if (charges < 0).mean() >= 0.5 else 'positive') if len(charges) else 'negative' if max_charge < 0 else 'positive'
@@ -6689,8 +6715,9 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
             peaks = np.repeat(keep, np.diff(ms1[3]).astype(np.intp))
             ms1 = (ms1[0][keep], ms1[1][peaks], ms1[2][peaks], np.concatenate([[0], np.cumsum(np.diff(ms1[3])[keep])]))
         if ms1 is None or not len(ms1[0]):
-            messages.append(f"{run}: " + ("its file is not among the files given" if ratios and run not in paths else "its results hold no MS1 integrations (a run without survey "
-                                          "scans, or results made without spectra = True)" if not ratios else "its file holds no survey scans") + ", so nothing was added.")
+            messages.append(f"{run}: " + ("its file is not among the files given" if (ratios or df.empty) and run not in paths else "its results hold no MS1 integrations (a run "
+                                          "without survey scans, or results made without spectra = True)" if not (ratios or df.empty) else "its file holds no survey scans") +
+                            ", so nothing was added.")
             filled[run] = table
             continue
         if loaded.attrs.get('detected_ms1_trap') == 'tof' and len(ms1[0]) > 2 and not loaded.attrs.get('survey_recalibrated'):
@@ -6706,12 +6733,12 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
         if len(rows):
             # (the glycans keep summing to 100%, in-source fragments on that scale beside them, as finalise_predictions puts them)
             rows['abundance'] = rows['rel_abundance']
-            rows['rel_abundance'] = rows['rel_abundance'] / float(np.median(ratios))
+            rows['rel_abundance'] = rows['rel_abundance'] / float(np.median(ratios)) if ratios else rows['rel_abundance'] / rows['rel_abundance'].sum() * 100
             glycans = ~in_source_rows(df, accurate_ms1)
-            total = df['rel_abundance'][glycans if glycans.any() else ~glycans].sum()
-            factor = total / (total + rows['rel_abundance'].sum())
+            total = df['rel_abundance'][glycans if glycans.any() else ~glycans].sum() if ratios else 0.0
+            factor = total / (total + rows['rel_abundance'].sum()) if ratios else 1.0
             attrs = df.attrs
-            df = pd.concat([df, rows[[c for c in rows.columns if c in df.columns]]])
+            df = rows.reindex(columns = df.columns.union(rows.columns, sort = False)) if df.empty else pd.concat([df, rows[[c for c in rows.columns if c in df.columns]]])
             df['rel_abundance'] = df['rel_abundance'] * factor
             df.attrs = attrs
             spectra = list(spectra) + [None] * len(rows) if spectra is not None else None
@@ -6719,7 +6746,7 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
                 features[run] = features[run] * factor
                 # (a batch's feature RTs are on its reference clock, where a row of this run stands at its own RT with the run's drift added)
                 model = features.attrs.get('rt_drift', {}).get(run)
-                for mz, row in df.iloc[-len(rows):].iterrows():
+                for (mz, row), t in zip(df.iloc[-len(rows):].iterrows(), rows.attrs['entries']):
                     comp = plain_composition(row['composition']) if isinstance(row['composition'], dict) else None
                     rt_ref = row['RT'] + (float(rt_drift(model, [row['RT']], [acidic_count(row['composition'])])[0]) if model else 0.0)
                     open_cells = [(abs(rt - rt_ref), k) for k, (c, rt, v) in enumerate(zip(features['composition'], features['RT'], features[run]))
@@ -6730,7 +6757,7 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
                         if f'evidence_{run}' in features.columns:
                             features.loc[k, f'evidence_{run}'] = 'ms1_only'
                     else:
-                        entry = new_features.setdefault((row['notes'], min((t for t, e in enumerate(transitions) if f"{TRANSITION_NOTE} ({e['name']})" == row['notes']), key = lambda t: abs(transitions[t]['rt'] - row['RT']), default = None)), {'top1_pred': row['top1_pred'], 'm/z': mz, 'RT': [], 'charge': row['charge'], 'composition': row['composition'],
+                        entry = new_features.setdefault(t, {'top1_pred': row['top1_pred'], 'm/z': mz, 'RT': [], 'charge': row['charge'], 'composition': row['composition'],
                                                                        'GlyTouCan_ID': row['GlyTouCan_ID'], 'n_files_ms2': 0, 'flag': ''})
                         entry['RT'].append(rt_ref)
                         entry[run], entry[f'evidence_{run}'] = row['rel_abundance'], 'ms1_only'
@@ -6738,7 +6765,8 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
             df.reset_index() if 'm/z' in table.columns else df)
     if features is not None and new_features:
         added, attrs = pd.DataFrame([{**entry, 'RT': round(float(np.mean(entry['RT'])), 2)} for entry in new_features.values()]), features.attrs
-        features = pd.concat([features, added[[c for c in added.columns if c in features.columns]]], ignore_index = True)
+        features = added[[c for c in added.columns if c in features.columns]].reindex(columns = features.columns) if features.empty else pd.concat(
+            [features, added[[c for c in added.columns if c in features.columns]]], ignore_index = True)
         features.attrs = attrs
     return filled, features, messages
 
@@ -7103,7 +7131,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
    | transitions (string or list): a transition list of glycans known to be in the run, each at a retention time (a .csv, .tsv, or .xlsx file, also as Skyline
    |                               writes them, or a list of dicts; see read_transition_list): each one the run does not report is quantified from its survey
    |                               scans where they show its peak within its RT window (quantify_transitions), as a row without spectra noted 'from the transition
-   |                               list'; default:None
+   |                               list', and a run of survey scans only (full-MS profiling, no MS2 spectra) is the rows of its list; default:None
    | n_jobs (int): number of processes for fragment scoring (CandyCrumbs) and supporting peaks, which are pure Python; the model already uses every core.
    |               The processes stay up for later runs; a script using n_jobs > 1 needs if __name__ == '__main__' on Windows and macOS; default:1
    | return_inputs (bool): whether to return the model's inputs instead of predictions, as a callable model receives them (e.g., to build training data from
@@ -7122,6 +7150,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # A glycan database of the user's is read once, so that the passes below over the run (reducing end and glycan class checks) take it as read
     if database_mode not in ('only', 'add'):
         raise ValueError(f"database_mode {database_mode!r} is neither 'only' (glycan_database in place of glycowork's database) nor 'add' (beside it).")
+    lc, trap, taxonomy_level = setting_values(lc, trap, taxonomy_level)
     glycan_database = read_glycan_database(glycan_database) if glycan_database is not None else None
     transitions = read_transition_list(transitions) if transitions is not None and not _return_intermediate else None
     # For processing the file as another glycan class, if its predictions say that it holds that class rather than glycan_class
@@ -7250,8 +7279,10 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         parts = {a: loaded_file[loaded_file['analyzer'] == a].reset_index(drop = True) for a in loaded_file['analyzer'].dropna().unique()}
         found = {}
         for a, part in parts.items():
-            part.attrs = {**loaded_file.attrs, 'detected_trap': a, 'ms1': ms1}
-            probe = wrap_inference(spectra_filepath, glycan_class, **{**run_args, 'trap': a}, _return_intermediate = True, _loaded = part, _top_clusters = 100)
+            # (the analyzer column names TOF spectra 'tof', which the trap setting calls 'other')
+            trap_a = {'tof': 'other'}.get(a, a)
+            part.attrs = {**loaded_file.attrs, 'detected_trap': trap_a, 'ms1': ms1}
+            probe = wrap_inference(spectra_filepath, glycan_class, **{**run_args, 'trap': trap_a}, _return_intermediate = True, _loaded = part, _top_clusters = 100)
             found[a] = (sum(bool(x) for x in probe['predictions']), len(probe), len(part))
         best = max(found, key = found.get)
         if not _return_intermediate:
@@ -7295,7 +7326,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # their precursor intensities. The acquisition times still select spectra (rt_min, rt_max), without the gradient's defaults (a run's first
     # 2 min, its last tenth)
     infusion = lc == 'infusion' or bool(loaded_file.attrs.get('no_rt'))
-    if infusion and not _return_intermediate and lc != 'infusion':
+    if infusion and not _return_intermediate and lc != 'infusion' and len(loaded_file):
         print(f"{source} gives its spectra no retention times, so it is processed as a direct infusion: every spectrum is one time point, and isomers that "
               f"chromatography would separate are reported once.")
     rt_cap = 0.9 * loaded_file['RT'].max() if not infusion and not rt_max and len(loaded_file) and loaded_file['RT'].max() > 40 else None
@@ -7313,17 +7344,31 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # intense clusters, which leave out a long run's last tenth: a run with all its spectra there heard it once per reducing end probed)
         if not _top_clusters:
             print(f"WARNING: {os.path.basename(spectra_filepath)} has no MS2 spectra with a precursor m/z in its RT range, so it has no glycan peaks "
-                  f"(data-independent acquisition such as Waters MSE has none).")
+                  f"(data-independent acquisition such as Waters MSE has none)" + ("; glycans you know are in it are quantified from its survey scans with a "
+                  "transition list (transitions, --transitions, or the app's Add glycans)" if not transitions and ms1 is not None and len(ms1[0]) else '') + '.')
         df_out = pd.DataFrame(columns = ['predictions', 'composition', 'num_spectra', 'charge', 'RT', 'peak_d', 'annotation_score', 'rel_abundance',
                                          'top_fragments'], index = pd.Index([], name = 'm/z'))
         if _return_intermediate:
             df_out.attrs.update(ms1 = ms1, mode = mode, accurate_ms1 = accurate_ms1)
             return df_out
-        df_out = df_out.drop(columns = ['annotation_score'])
-        df_out.insert(0, 'top1_pred', [])
-        df_out.insert(1, 'confidence', [])
-        df_out['ppm_error'] = []
-        return (df_out, []) if spectra else df_out
+        # The columns of any other run's results, and the glycans of a transition list quantified from the survey scans as in any other run (a full-MS
+        # profiling run is its transition rows), only without the m/z calibration that a run's MS2 precursors give
+        df_out = pd.DataFrame(columns = ['top1_pred', 'confidence', 'predictions', 'composition', 'num_spectra', 'charge', 'RT', 'abundance', 'rel_abundance',
+                                         'top_fragments', 'scans', 'adduct', 'ppm_error', 'notes', 'GlyTouCan_ID', 'supported_by'] +
+                              (['xic', 'confidence_terms'] if spectra else []), index = pd.Index([], name = 'm/z'))
+        if transitions and (ms1 is None or not len(ms1[0])):
+            print(f"WARNING: {os.path.basename(spectra_filepath)} has no survey scans, so its transition list cannot be quantified.")
+        elif transitions:
+            rows, _, missed = quantify_transitions(df_out, transitions, ms1, mode, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
+                                                   mass_tolerance = mass_tolerance, accurate_ms1 = accurate_ms1, sialic_derivatization = sialic_derivatization,
+                                                   max_charge = abs(max_charge), run_anion = run_anion, xic = spectra)
+            print(f"{os.path.basename(spectra_filepath)}: of {len(transitions)} transitions, {len(rows)} quantified from the survey scans" + (
+                  f"; no peak within its window: {', '.join(missed[:10])}{', ...' if len(missed) > 10 else ''}" if missed else '') + '.')
+            if len(rows):
+                df_out = rows.reindex(columns = df_out.columns).assign(abundance = rows['rel_abundance'], rel_abundance = rows['rel_abundance'] / rows['rel_abundance'].sum() * 100)
+        # (with the run's anion, whose adducts Add glycans… then counts as these rows do)
+        df_out.attrs['run_anion'] = run_anion
+        return (df_out, [None] * len(df_out)) if spectra else df_out
     intensity = 'intensity' in loaded_file.columns and not (loaded_file['intensity'] == 0).all() and not loaded_file['intensity'].isnull().all()
     # Prepare file for processing
     loaded_file = loaded_file.dropna(subset = ['peak_d'])
@@ -8715,6 +8760,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     # A glycan database of the user's is read once and goes to every file's run as read
     glycan_database = read_glycan_database(glycan_database) if glycan_database is not None else None
     transitions = read_transition_list(transitions) if transitions is not None else None
+    lc, trap, taxonomy_level = setting_values(lc, trap, taxonomy_level)
     only = glycan_database is not None and database_mode == 'only'
     allowed = listed_glycans(glycan_database)[2] if only else None
     print(f"Your chosen settings are: {'+'.join(classes)} glycans, {mode} ion mode, {'+'.join(e if e and e != 'custom' else ('unreduced' if not mass_tag else f'custom {mass_tag}') for e in ends or [modification])} glycans, {lc} LC, and {trap} mass analyzer. If any of that seems off to you, please restart with correct parameters.")
@@ -8862,9 +8908,21 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     non_empty = {k: v for k, v in inference_dfs.items() if not v.empty}
     if not non_empty:
         ms1_dir.cleanup()
-        empty = pd.DataFrame()
+        # A batch without glycan peaks has runs and a feature table without rows, in the columns of any other, to which Add glycans… can add; one of survey scans
+        # only (full-MS profiling runs) is its transition list: each run's rows quantified as Add glycans… quantifies them (with each run's file by its name, as a
+        # file left out can rename the others), each glycan a feature across the runs
+        blank = pd.DataFrame(columns = ['top1_pred', 'confidence', 'predictions', 'composition', 'num_spectra', 'charge', 'RT', 'abundance', 'rel_abundance', 'top_fragments', 'scans',
+                                        'adduct', 'ppm_error', 'notes', 'GlyTouCan_ID', 'supported_by'] + (['xic', 'confidence_terms'] if spectra else []), index = pd.Index([], name = 'm/z'))
+        blank.attrs['run_anion'] = run_anion
+        empty = pd.DataFrame(columns = ['top1_pred', 'm/z', 'RT', 'charge', 'composition', 'GlyTouCan_ID', 'n_files_ms2', 'flag'] + file_labels + [f'evidence_{k}' for k in file_labels])
+        tables = {k: (blank.copy(), []) for k in file_labels}
+        if transitions:
+            tables, empty, messages = fill_transitions(tables, transitions, dict(zip(file_labels, spectra_filepath_list)), features = empty, intra_cat_thresh = intra_cat_thresh,
+                                                       max_charge = max_charge, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
+                                                       ppm_thresh = ppm_thresh, sialic_derivatization = sialic_derivatization, adducts = adducts)
+            print('\n'.join(messages))
         empty.attrs['overrides'] = overrides
-        return empty, {k: (empty_table.copy(), []) if spectra else empty_table.copy() for k in file_labels}
+        return empty, tables if spectra else {k: v[0] for k, v in tables.items()}
     all_ms2 = concat_files(list(non_empty.values()))
 
     def mass_labels(mzs):
@@ -9330,17 +9388,14 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             print(f"{file_label}: of {len(transitions)} transitions, {len(df_transitions)} quantified from the survey scans, {len(reported)} reported by spectra or gap filling" + (
                 f"; no peak within its window: {', '.join(missed[:10])}{', ...' if len(missed) > 10 else ''}" if missed else '') + '.')
             if len(df_transitions):
-                # (entries of one name, such as two isomers of one composition listed without names, are told apart by RT: keyed by name, both rows took the last
-                # entry's feature, which summed them)
-                entries = defaultdict(list)
-                for t, e in enumerate(transitions):
-                    entries[f"{TRANSITION_NOTE} ({e['name']})"].append(t)
+                # (entries of one name, such as two isomers of one composition listed without names, are told apart by their entry: keyed by name, both rows took
+                # the last entry's feature, which summed them, and by the list RT nearest the row's, both took one entry where the run elutes them later)
                 labels = []
-                for mz, comp, rt, note in zip(df_transitions.index, df_transitions['composition'], df_transitions['RT'], df_transitions['notes']):
+                for mz, comp, rt, t in zip(df_transitions.index, df_transitions['composition'], df_transitions['RT'], df_transitions.attrs['entries']):
                     near = master[[isinstance(c, dict) and isinstance(comp, dict) and plain_composition(c) == plain_composition(comp) for c in master['repr_composition']]] if len(master) else master
                     gap = np.abs(file_rt(near['repr_rt'].values, file_label, near['repr_composition'].values) - rt) if len(near) else np.zeros(0)
                     labels.append((near['mass_label'].iloc[int(np.argmin(gap))], near['category_label'].iloc[int(np.argmin(gap))]) if len(gap) and gap.min() <= intra_cat_thresh else (
-                        round(float(mz), 4), -1 - min(entries[note], key = lambda t: abs(transitions[t]['rt'] - rt))))
+                        round(float(mz), 4), -1 - t))
                 df_transitions = df_transitions.assign(condition_label = file_label, mass_label = [m for m, _ in labels], category_label = [c for _, c in labels])
                 attrs = df_out.attrs
                 df_out = pd.concat([df_out, df_transitions]) if not df_out.empty else df_transitions

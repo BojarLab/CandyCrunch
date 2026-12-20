@@ -82,4 +82,13 @@ jobs:
         pip install --dry-run --ignore-installed "$wheel[gui]"
         pip install --dry-run --ignore-installed --only-binary :all: --python-version 3.12 "$wheel[gui]" "onnxruntime>=1.30"
         pip install --dry-run --ignore-installed --only-binary :all: --python-version 3.14 "$wheel"
+
+    # A dry run only resolves: installing the 3.11 resolution (PyTorch's CPU build, as above) and importing what needs no display checks that main runs
+    # on PyPI's releases (analysis.py reads glycowork's PEPTIDE_MODIFICATIONS at import, so a token of glycowork dev's breaks the import on PyPI's glycowork)
+    - name: Check that CandyCrunch imports with PyPI's releases
+      run: |
+        pip install torch --index-url https://download.pytorch.org/whl/cpu
+        pip install dist/candycrunch-*.whl
+        cd "$RUNNER_TEMP"
+        python -c "import candycrunch.prediction, candycrunch.analysis, candycrunch.reporting, candycrunch.differential, candycrunch.confidence, candycrunch.references, candycrunch.cli"
     

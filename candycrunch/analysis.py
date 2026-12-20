@@ -30,10 +30,10 @@ from glycowork.glycan_data.loader import lib
 
 @lru_cache(maxsize = 4096)
 def map_to_basic(glycoletter, obfuscate_ptm = True):
-    """glycowork's map_to_basic, except that Galf (also modified, Galf3S) and Ins keep their own label: glycowork counts them as Hex, whose pyranose
-    cross-rings a furanose (2,4A/X of other atoms, no 0,4/2,5/3,5 at all) or a cyclitol does not have"""
+    """glycowork's map_to_basic, except that Galf (also modified or prefixed, Galf3S, D-Galf) and Ins keep their own label: glycowork counts them as Hex, whose
+    pyranose cross-rings a furanose (2,4A/X of other atoms, no 0,4/2,5/3,5 at all) or a cyclitol does not have"""
     basic = glycowork_map_to_basic(glycoletter, obfuscate_ptm = obfuscate_ptm)
-    return glycoletter if basic.startswith('Hex') and re.match(r'(Galf|Ins)(?![a-z])', glycoletter) else basic
+    return glycoletter if basic.startswith('Hex') and re.match(r'(?:[DL]-)?Galf(?![a-z])|Ins(?![a-z])', glycoletter) else basic
 
 
 mono_attributes = {
@@ -1964,6 +1964,10 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
                 continue
             if metal_pos is not None and mono_mods[metal_pos] in A_cross_rings and not (global_mod and METAL_GLOBAL_MODS & set(parse_global_mod(global_mod))):
                 continue
+            # A neutral loss leaves an ion larger than itself: C3H8O4 (108.04) off one residue's B, Z or Y ion read m/z 53.00, 96.05 and 114.06 (Gal-GalNAc at
+            # -1), and off its 2,5A ion a negative m/z; CandyCrumbs knows the masses of the fragments, not their atoms, so this stands in for a check of those
+            if global_mod and mass < -sum(m for m in map(mono_attributes['Global']['mass'].get, parse_global_mod(global_mod)) if m < 0):
+                continue
             kept_masses.append(mass)
             kept_fragments.append(Fragment(node_data, succ, nx_mono.graph, mono_mods, [perms[k] for perms, k in zip(atom_dict_perms, option)], global_mod, terminals))
     # the fragments by their mass rounded to 5 decimals, all rounded at once
@@ -3692,6 +3696,9 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
         fragment_masses, intensities = map(list, zip(*sorted(zip(fragment_masses, intensities))))
     else:
         fragment_masses = sorted(fragment_masses)
+    # (compositions returned above, where charge 0 finds nothing, as it did)
+    if not charge:
+        raise ValueError(f'charge is the charge of the precursor ion, negative in negative mode (e.g., -1 or -2), not {charge!r}')
     nx_mono, pep_gr = input_to_graph(input_dict)
     node_labels = node_attributes(nx_mono, 'string_labels')
     if any(map_to_basic(v, obfuscate_ptm = False) not in mono_attributes for v in node_labels.values() if len(v) > 1):
@@ -4234,7 +4241,8 @@ def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance 
             if len(_BISECT_IONS) > 5000:
                 _BISECT_IONS.clear()
             # the D ion of the glycan without a bisecting GlcNAc (B-type mass of the 6-arm with the core b-Man), and whether it has one, for a core b-Man with
-            # a 3- and a 6-Man whose 6-arm holds no other Man and an antenna (complex), of plain residues
+            # a 3- and a 6-Man whose 6-arm holds no other Man and an antenna (complex), of plain residues, and nothing else on the core b-Man (a core Xyl(b1-2) stays on
+            # the D ion, which the reading was not measured on)
             _BISECT_IONS[glycan] = None
             gr = glycan_to_glycangraph(glycan)
             labels = {n: d['string_labels'] for n, d in gr.nodes.items()}
@@ -4243,7 +4251,7 @@ def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance 
                 if parent is None or labels[parent] != 'b1-4' or labels[next(iter(gr.pred[parent]))] != 'GlcNAc':
                     continue
                 arms = {labels[l].split('-')[-1]: next(iter(gr.succ[l])) for l in gr.succ[n]}
-                if labels.get(arms.get('3')) != 'Man' or labels.get(arms.get('6')) != 'Man':
+                if labels.get(arms.get('3')) != 'Man' or labels.get(arms.get('6')) != 'Man' or set(arms) - {'3', '4', '6'}:
                     continue
                 arm, stack = ['Man'], [arms['6']]
                 while stack:
@@ -5267,6 +5275,8 @@ def follow_sigs(df, glycan_list, mz_cap = 3000, max_mz = 3000, min_mz = 39.714, 
     ax = fig.add_axes([0.11, 0.11, 0.7, 0.85])
     for key, data_list in bins.items():
         ax.plot(conf_idx, data_list, label = f'{key:.2f}')
+    ax.set_xlabel('Prediction confidence (upper bound of the range)')
+    ax.set_ylabel("Cohen's d (0 if not significant)")
     ax.legend('right')
     finish(fig, filepath)
     return bins

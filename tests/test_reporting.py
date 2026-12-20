@@ -242,6 +242,17 @@ def test_glycan_report_without_standard():
     report = glycan_report(features, runs, standards = None, drawings = False)
     # Without a standard everything but the flagged glycan is in the profile, and the samples sheet has no amounts
     assert len(report['glycans']) == 8 and 'Glycan signal / standard' not in report['samples'].columns
+    # A batch without a glycan peak in any run (wrap_inference_batch's feature table without columns) has no profile to report
+    with pytest.raises(ValueError, match = 'no glycan profile'):
+        glycan_report(pd.DataFrame(), {run: table.iloc[:0] for run, table in runs.items()})
+
+
+def test_glycan_report_standard_needs_survey_scans(tmp_path, monkeypatch):
+    # .mgf files hold MS2 spectra only, so there are no survey scans to measure the standard in
+    features, runs = batch()
+    monkeypatch.setattr(candycrunch.prediction, 'load_spectra_filepath', lambda path, extract_ms1 = False: pd.DataFrame({'m/z': [500.0], 'RT': [17.0]}))
+    with pytest.raises(ValueError, match = 'survey scans'):
+        glycan_report(features, runs, spectra_filepaths = [str(tmp_path / f'{r}.mgf') for r in AMOUNTS], standards = ['H5N3A2'], drawings = False)
 
 
 def test_mirage_report(tmp_path):
@@ -252,8 +263,9 @@ def test_mirage_report(tmp_path):
     runs['run1']['excluded'] = [k == 0 for k in range(len(runs['run1']))]
     path = str(tmp_path / 'mirage.xlsx')
     features.attrs['rt_reference'] = 'run1'
-    report = mirage_report(runs, path, features = features, settings = {'glycan_class': 'O'}, files = ['C:/runs/a.raw', 'C:/runs/b.mzML'])
-    assert pd.ExcelFile(path).sheet_names == ['About', 'GlycoPOST', 'Annotation', 'Quantification']
+    report = mirage_report(runs, path, features = features, settings = {'glycan_class': 'O'}, files = ['C:/runs/a.raw', tmp_path / 'b.mzML'])
+    with pd.ExcelFile(path) as workbook:
+        assert workbook.sheet_names == ['About', 'GlycoPOST', 'Annotation', 'Quantification']
     # Every glycan peak but the one excluded in curation, with its theoretical m/z, the mass error as measured, and its structure features
     annotation = report['annotation']
     assert len(annotation) == sum(len(t) for t in runs.values()) - 1 and (annotation['MS level'] == 'MS2').all() and (annotation['Mass error (ppm)'] == 2.5).all()
@@ -302,14 +314,15 @@ def test_read_standard():
 
 
 def test_cli_report_options(tmp_path, capsys):
-    a, b = str(tmp_path / 'a.mzML'), str(tmp_path / 'b.mzML')
-    for path in (a, b):
+    a, b, c, d = str(tmp_path / 'a.mzML'), str(tmp_path / 'b.mzML'), str(tmp_path / 'c.mgf'), str(tmp_path / 'd.mgf')
+    for path in (a, b, c, d):
         open(path, 'w').close()
     # the options are checked before any run: a report needs a batch and an .xlsx, a standard needs a report and a composition
     for files, argv, message in (([a], ['--report', str(tmp_path / 'r.xlsx')], 'needs several files'), ([a, b], ['--report', str(tmp_path / 'r.csv')], 'has to end with .xlsx'),
                                  ([a, b], ['--internal_standard', 'H5N3A2'], 'goes with --report'),
                                  ([a], ['--mirage', str(tmp_path / 'm.csv')], '--mirage has to end with .xlsx'), ([a], ['--mirage', str(tmp_path / 'no' / 'm.xlsx')], 'the folder of --mirage'),
-                                 ([a, b], ['--report', str(tmp_path / 'r.xlsx'), '--internal_standard', 'H5N3A2,two'], 'expected a composition')):
+                                 ([a, b], ['--report', str(tmp_path / 'r.xlsx'), '--internal_standard', 'H5N3A2,two'], 'expected a composition'),
+                                 ([c, d], ['--report', str(tmp_path / 'r.xlsx'), '--internal_standard', 'H5N3A2'], 'which .mgf files and .xlsx spectra tables do not hold')):
         with pytest.raises(SystemExit):
             cli.main(['--spectra_filepath', *files, '--glycan_class', 'O', '--output', str(tmp_path / 'out.csv')] + argv)
         assert message in capsys.readouterr().err

@@ -165,6 +165,21 @@ def test_candycrumbs_permethylated_sialic_amides():
     assert 'Y_2_Alpha' in out[582.20]['Domon-Costello nomenclatures'][0]
 
 
+def test_candycrumbs_charge_zero():
+    with pytest.raises(ValueError, match = 'not 0'):
+        CandyCrumbs('Gal(b1-4)GlcNAc', [204.08], 0.5, charge = 0)
+    with pytest.raises(ValueError, match = 'not 0'):
+        CandyCrumbs('VQPFN*Gal(b1-4)GlcNAc*VTQGK', [204.087, 366.14], None, charge = 0, mass_threshold_ppm = 10)
+
+
+def test_candycrumbs_losses_smaller_than_their_ion():
+    # A neutral loss leaves an ion larger than itself: C3H8O4 (108.04) off Gal-GalNAc's B1 and Z1 ions (m/z 53.00, 96.05) is no annotation, the water off
+    # its 0,3A ion and the C3H8O4 off the precursor still are
+    out = CandyCrumbs('Gal(b1-3)GalNAc', [53.00, 71.01, 96.05, 276.11], 0.02, charge = -1)
+    assert out[53.0] is None and out[96.05] is None
+    assert out[71.01]['Domon-Costello nomenclatures'] == [['03A_1_Alpha', 'M_H2O']] and out[276.11]['Domon-Costello nomenclatures'] == [['M_C3H8O4']]
+
+
 def test_candycrumbs_exd_of_sodiated_glycans():
     # EED of sodiated, permethylated, deutero-reduced LNFP isomers (GlycoPOST GPST000543, FTICR, < 1 ppm): the metal carries the charge, so the sodiated
     # internal ion at 268.116 (one GlcNAc, B/Y or C/Z), which only LNFP I, V, and VI make, is named in EED for those and not for LNFP II, and A cross-rings
@@ -211,6 +226,19 @@ def test_candycrumbs_smiles_residues():
     assert [result[m]['Domon-Costello nomenclatures'][0] for m in (191.06, 209.07, 429.13)] == [['B_1_Alpha'], ['C_1_Alpha'], ['Y_2_Alpha']]
     # an anhydro bridge keeps the ring in one piece across it, so 3,6-anhydrogalactose has no cleavage separating C3 from C6
     assert set(smiles_mono_attributes('3,6-Anhydro-L-Gal')['mass']) == {'3,6-Anhydro-L-Gal', '02X', '02A', '15X', '15A', '25A', '25X'}
+    # a D-prefixed furanose keeps the furanose cross-rings (1,4A, no 3,5X), though glycowork's map_to_basic counts D-Galf as Hex
+    masses = [59.0, 73.0, 103.0, 133.0, 207.0, 237.0, 267.0]
+    plain, prefixed = (CandyCrumbs(g, masses, 0.26, charge = -1, mass_tag = 0) for g in ('Galf(b1-3)Man', 'D-Galf(b1-3)Man'))
+    assert [prefixed[m] and prefixed[m]['Domon-Costello nomenclatures'] for m in masses] == [plain[m] and plain[m]['Domon-Costello nomenclatures'] for m in masses]
+    assert plain[133.0]['Domon-Costello nomenclatures'] == [['14A_1_Alpha']] and plain[267.0] is None
+
+
+def test_get_unique_subgraphs():
+    from candycrunch.analysis import get_unique_subgraphs, mono_graph_to_nx, node_attributes
+    # H type 2 (Fuc on Gal) and Lewis x (Fuc on GlcNAc): each has the fucosylated pair the other lacks; a glycan has none the same glycan lacks
+    h2, lex = (mono_graph_to_nx(glycan_to_graph_monos(g)) for g in ('Fuc(a1-2)Gal(b1-4)GlcNAc', 'Gal(b1-4)[Fuc(a1-3)]GlcNAc'))
+    unique = [[sorted(node_attributes(s, 'string_labels').values()) for s in subgraphs] for subgraphs in get_unique_subgraphs(h2, lex)]
+    assert unique == [[['Fuc', 'Gal']], [['Fuc', 'GlcNAc']]] and [len(s) for s in get_unique_subgraphs(h2, h2)] == [0, 0]
 
 
 def test_candycrumbs_floating_parts():
@@ -633,6 +661,8 @@ def test_supporting_ions_bisect():
     assert supporting_ions(a2g2b, shed, charge = 1)['bisect'] is None and supporting_ions(a2g2b, shed, charge = -1, sample_prep = 'permethylated')['bisect'] is None
     assert supporting_ions('GlcNAc(b1-2)Man(a1-3)[Man(a1-3)[Man(a1-6)]Man(a1-6)][GlcNAc(b1-4)]Man(b1-4)GlcNAc(b1-4)GlcNAc', shed, charge = -1)['bisect'] is None
     assert supporting_ions('GlcNAc(b1-2)Man(a1-3)[Man(a1-6)][GlcNAc(b1-4)]Man(b1-4)GlcNAc(b1-4)GlcNAc', {323.1: 5.0, 305.1: 60.0, 1100.0: 100.0}, charge = -1)['bisect'] is None
+    assert supporting_ions('GlcNAc(b1-2)Man(a1-3)[GlcNAc(b1-2)Man(a1-6)][Xyl(b1-2)]Man(b1-4)GlcNAc(b1-4)[Fuc(a1-3)]GlcNAc', {658.22: 100.0, 640.21: 10.0, 508.17: 30.0},
+                           charge = -1)['bisect'] is None
 
 
 def test_candycrumbs_chance_filter():

@@ -731,6 +731,19 @@ def test_glycan_database(tmp_path):
     assert df.loc[np.abs(df.index.values - 530.29) < 0.01, 'top1_pred'].tolist() == ['Fuc(a1-2)Gal(b1-3)GalNAc'] and (np.abs(df.index.values - 895.47) < 0.05).any()
 
 
+def test_cli_value_checks(tmp_path, capsys):
+    from candycrunch import cli
+    # values that leave no spectrum, crash, or report nothing end the run before it starts, saying what is wrong
+    a, b = str(tmp_path / 'a.mzML'), str(tmp_path / 'b.mzML')
+    for path in (a, b):
+        open(path, 'w').close()
+    for argv, message in ((['--rt_min', '30', '--rt_max', '10'], '--rt_min (30) has to be below --rt_max (10)'), (['--rt_max', '-1'], '--rt_min (0) has to be below'),
+                          (['--rt_diff', '0'], '--rt_diff has to be above 0'), (['--top_n_isomers', '0'], '--top_n_isomers has to be at least 1')):
+        with pytest.raises(SystemExit):
+            cli.main(['--spectra_filepath', a, b, '--glycan_class', 'O', '--output', str(tmp_path / 'out.csv')] + argv)
+        assert message in capsys.readouterr().err
+
+
 def test_search_options_keep_the_checks(tmp_path):
     # Without imputation and database search a run only loses what those two add: domain_filter still runs, so a [M+HCO3]- three times stronger than its [M-H]- is
     # never listed at its own m/z, and its spectra count for the row of their glycan nearest in RT. That holds also where the model names none of them: spectra
@@ -756,6 +769,29 @@ def test_search_options_keep_the_checks(tmp_path):
     # (each isomer within the minute gets the adduct spectra of its own peak; before, the first one in RT got all of them)
     at_peak = lambda df: df.loc[(np.abs(df.index.values - mz) < 0.1) & (np.abs(df['RT'].values - rt) < 0.1), 'num_spectra'].sum()
     assert at_peak(out) - at_peak(kept) == ((adduct['RT'] - rt).abs() < 0.5).sum()
+
+
+def test_cli_end_to_end(tmp_path):
+    # The packaged self-test run (GPST000029, O-glycans) through the CLI: one file with its spectra, SNFG drawings and a MIRAGE report, then a batch of two
+    # copies with its feature table, a table per run, compositions as names, a report and a MIRAGE report
+    from candycrunch import cli
+    run = BASE_DIR / 'packaging' / 'self_test.mzML'
+    cli.main(['--spectra_filepath', str(run), '--glycan_class', 'O', '--output', str(tmp_path / 'one.xlsx'), '--spectra', 'True', '--plot_glycans', 'True',
+              '--mirage', str(tmp_path / 'one_mirage.xlsx')])
+    one = pd.read_excel(tmp_path / 'one.xlsx')
+    assert len(one) and {'m/z', 'top1_pred', 'peak_d', 'references'} <= set(one.columns) and 'xic' not in one.columns
+    for name in ('a', 'b'):
+        (tmp_path / f'{name}.mzML').write_bytes(run.read_bytes())
+    cli.main(['--spectra_filepath', str(tmp_path / 'a.mzML'), str(tmp_path / 'b.mzML'), '--glycan_class', 'O', '--output', str(tmp_path / 'batch.csv'),
+              '--report', str(tmp_path / 'report.xlsx'), '--mirage', str(tmp_path / 'batch_mirage.xlsx'), '--composition_format', 'names'])
+    batch, run_a = pd.read_csv(tmp_path / 'batch.csv'), pd.read_csv(tmp_path / 'batch_a.csv')
+    assert len(batch) and {'a', 'b', 'evidence_a', 'references'} <= set(batch.columns) and not batch['composition'].str.contains('{').any()
+    # (the report takes the batch's spectra, which the tables written keep only with --spectra)
+    assert len(run_a) and 'peak_d' not in run_a.columns
+    for path, sheets in (('one_mirage.xlsx', ['About', 'GlycoPOST', 'Annotation']), ('batch_mirage.xlsx', ['About', 'GlycoPOST', 'Annotation', 'Quantification']),
+                         ('report.xlsx', ['About', 'Glycans', 'Motifs', 'Samples', 'Peaks', 'Spectra'])):
+        with pd.ExcelFile(tmp_path / path) as workbook:
+            assert workbook.sheet_names == sheets, path
 
 
 def test_onnx_model_matches_torch():
@@ -784,6 +820,18 @@ def test_onnx_model_matches_torch():
     assert onnx.index.equals(default.index) and onnx['top1_pred'].equals(default['top1_pred'])
 
 
+def test_fill_transitions_custom_label():
+    # Add glycans in a run of a custom label or a free reducing end (modification 'custom', as the app stores unreduced runs) quantifies as wrap_inference does,
+    # the label by mass_tag alone: a label of the alditol's 2.01565 Da finds the reduced glycan 'reduced' finds, also as the first of several reducing ends
+    run = str(BASE_DIR / 'packaging' / 'self_test.mzML')
+    df, spectra = wrap_inference(run, 'O', spectra = True)
+    keep = (df['top1_pred'] != 'Fuc(a1-2)Gal(b1-3)[GlcNAc(b1-6)]GalNAc').values
+    tables, entries = {'run': (df[keep], [s for s, k in zip(spectra, keep) if k])}, [{'glycan': 'Fuc(a1-2)Gal(b1-3)[GlcNAc(b1-6)]GalNAc', 'RT': 27.6}]
+    added = [fill_transitions(tables, entries, [run], modification = m, mass_tag = t)[0]['run'][0].iloc[keep.sum():]
+             for m, t in (('reduced', None), ('custom', 2.01565), (['custom', 'reduced'], 2.01565))]
+    assert len(added[0]) == 1 and all(list(a.index) == list(added[0].index) and np.allclose(a['abundance'], added[0]['abundance']) for a in added)
+
+
 def test_xic_quantification():
     # Two isomers 0.6 min apart (4:1) and a doubly charged ion, with isotope envelopes, on a 5 s MS1 cycle: each gets its own peak area
     rts, sigma, envelope = np.arange(0, 20, 0.08), 0.08, np.array([0.6, 0.3, 0.08, 0.02])
@@ -803,6 +851,73 @@ def test_xic_quantification():
     flat = 1e6 * (1 + 0.05 * np.cos(rts * 2 * np.pi / 0.32)) * np.minimum(np.exp(-0.5 * ((rts - 10) / 0.25) ** 2) * 4, 1) + 5e5 * np.exp(-0.5 * ((rts - 12) / 0.1) ** 2)
     ms1 = (rts, np.full(len(rts), 700.2, dtype = np.float32), flat.astype(np.float32), np.arange(len(rts) + 1, dtype = np.int64))
     assert np.allclose(extract_xic_areas(ms1, [700.2, 700.2], [10.0, 12.0], isotopes = 0), [flat[rts < 11].sum() * 0.08, flat[rts > 11].sum() * 0.08], rtol = 0.05)
+
+
+def test_transfer_features():
+    # Match between runs: accurate survey scans every 0.02 min holding sialyl-T at 12 min and T at 8 min with their isotope envelopes
+    # on a noise floor. Each is found near its predicted RT with its whole envelope's area, not where the prediction is 0.2 min off (apex_tolerance 0.15), a
+    # composition the run lacks is not found, and no m/z-shifted decoy passes
+    ion = lambda comp: composition_to_mass(comp, modification = 'reduced') - PROTON_MASS
+    glycans = [({'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1}, 12.0, 2e6), ({'Hex': 1, 'HexNAc': 1}, 8.0, 1e6), ({'Hex': 2, 'HexNAc': 2}, 10.0, 0.0)]
+    rng, rts, scans = np.random.default_rng(0), np.arange(0, 20, 0.02), []
+    for t in rts:
+        scan = list(zip(rng.uniform(300, 1200, 40), rng.uniform(100, 500, 40)))
+        for comp, apex, height in glycans[:2]:
+            envelope = isotope_distribution(get_formula(comp), 4)
+            scan += [(ion(comp) + k * ISOTOPE_SPACING, height * p / envelope.max() * np.exp(-0.5 * ((t - apex) / 0.06) ** 2)) for k, p in enumerate(envelope)]
+        scans.append(sorted(scan))
+    ms1 = (rts, np.array([m for s in scans for m, _ in s]), np.array([x for s in scans for _, x in s]), np.cumsum([0] + [len(s) for s in scans]).astype(np.int64))
+    mzs, formulas = [ion(c) for c, _, _ in glycans], [get_formula(c) for c, _, _ in glycans]
+    hit = transfer_features(ms1, mzs, [12.05, 7.92, 10.0], [1, 1, 1], formulas, mz_calibration = (0.0, 0.003), decoys = 5)
+    truth = [h * isotope_distribution(f, 4).sum() / isotope_distribution(f, 4).max() * 0.06 * np.sqrt(2 * np.pi) for (_, _, h), f in zip(glycans[:2], formulas)]
+    assert list(hit['accepted']) == [True, True, False] and np.allclose(hit['apex'][:2], [12.0, 8.0], atol = 0.02) and hit['decoy_rate'] == 0
+    assert np.allclose(hit['area'][:2], truth, rtol = 0.02) and hit['area'][2] == 0 and (hit['dotp'][:2] > 0.99).all()
+    assert list(transfer_features(ms1, mzs[:2], [12.2, 8.0], [1, 1], formulas[:2], mz_calibration = (0.0, 0.003))['accepted']) == [False, True]
+
+
+def test_transitions_without_ms2(tmp_path, capsys):
+    # A run of survey scans only (GPST000029's, as a full-MS profiling run gives them) has no glycan peaks of its own, so it is the rows of its transition
+    # list, integrated as the run with its MS2 spectra integrates them, in the columns of any other run's results; Add glycans (fill_transitions) gives its
+    # empty results the same rows, and a batch of such runs makes them its features
+    text = (BASE_DIR / 'packaging' / 'self_test.mzML').read_text(encoding = 'utf-8')
+    blocks = re.findall(r'<spectrum .*?</spectrum>', text, re.S)
+    path = tmp_path / 'survey.mzML'
+    path.write_text(text[:text.index(blocks[0])] + ''.join(b for b in blocks if re.search(r'accession="MS:1000511"[^>]*value="1"', b)) +
+                    text[text.index(blocks[-1]) + len(blocks[-1]):], encoding = 'utf-8')
+    entries = [{'glycan': 'Fuc(a1-2)Gal(b1-3)GalNAc', 'RT': 26.72}, {'glycan': 'Fuc(a1-2)Gal(b1-3)[GlcNAc(b1-6)]GalNAc', 'RT': 27.6}]
+    df, spectra = wrap_inference(str(path), 'O', transitions = entries, spectra = True)
+    assert 'with a transition list' not in capsys.readouterr().out
+    assert list(df['top1_pred']) == [e['glycan'] for e in entries] and spectra == [None, None] and np.isclose(df['rel_abundance'].sum(), 100)
+    # (the run with its MS2 spectra integrates them to 42,096 and 11,184)
+    assert np.allclose(df['abundance'], [42096, 11184], rtol = 0.01) and 'peak_d' not in df.columns and {'notes', 'xic', 'confidence_terms'} <= set(df.columns)
+    empty, none = wrap_inference(str(path), 'O', spectra = True)
+    assert 'quantified from its survey scans with a transition list' in capsys.readouterr().out
+    (tmp_path / 'empty.mgf').write_text('')
+    assert wrap_inference(str(tmp_path / 'empty.mgf'), 'O').empty and 'transition list' not in capsys.readouterr().out
+    assert empty.empty and none == [] and list(empty.columns) == list(df.columns)
+    filled = fill_transitions({'survey': (empty, none)}, entries, [str(path)])[0]['survey'][0]
+    assert list(filled.index) == list(df.index) and np.allclose(filled['rel_abundance'], df['rel_abundance'])
+    # a batch of such runs is the features of its transition list
+    (tmp_path / 'other.mzML').write_bytes(path.read_bytes())
+    features, tables = wrap_inference_batch([str(path), str(tmp_path / 'other.mzML')], 'O', 1.0, transitions = entries)
+    assert sorted(features['top1_pred']) == sorted(df['top1_pred']) and (features[['evidence_survey', 'evidence_other']] == 'ms1_only').all().all()
+    assert np.allclose(features.set_index('top1_pred').loc[df['top1_pred'], 'other'], df['rel_abundance']) and list(tables['survey'].index) == list(df.index)
+    # each run with its own file when a file left out (truncated) renames runs whose files share a name, and with the run's anion when glycans are added
+    for folder in ('A', 'B'):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / 'survey.mzML').write_bytes(path.read_bytes())
+    (tmp_path / 'cut.mzML').write_bytes(path.read_bytes()[:5000])
+    features, tables = wrap_inference_batch([str(tmp_path / x) for x in ('cut.mzML', 'A/survey.mzML', 'B/survey.mzML')], 'O', 1.0, transitions = entries)
+    assert len(tables) == 2 and all(list(table['top1_pred']) == list(df['top1_pred']) for table in tables.values())
+    # (and such a batch without its transition list, to which Add glycans… adds them)
+    files = [str(tmp_path / x) for x in ('A/survey.mzML', 'B/survey.mzML')]
+    features, tables = wrap_inference_batch(files, 'O', 1.0, spectra = True)
+    assert features.empty and all(list(table.columns) == list(df.columns) for table, _ in tables.values())
+    tables, features, _ = fill_transitions(tables, entries, files, features = features)
+    assert sorted(features['top1_pred']) == sorted(df['top1_pred']) and all(len(table) == 2 for table, _ in tables.values())
+    acetate = wrap_inference(str(path), 'O', transitions = entries, run_anion = 'Acetate')
+    added = fill_transitions({'survey': wrap_inference(str(path), 'O', transitions = entries[:1], run_anion = 'Acetate', spectra = True)}, entries[1:], [str(path)])[0]['survey'][0]
+    assert np.allclose(added['abundance'], acetate['abundance'])
 
 
 def test_transition_list(tmp_path, monkeypatch):
@@ -859,6 +974,29 @@ def test_transition_list(tmp_path, monkeypatch):
         features = fill_transitions({'run': (table.assign(top1_pred = None, GlyTouCan_ID = ''), [{204.09: 1.0}])}, entries[:3], ['run.mzML'], features = drifted)[1]
         assert len(features) == 2 and features['run'].notna().all() and features.attrs['rt_drift'] == drift
         assert abs(features['RT'].iloc[1] - (14.4 if kept == 2 else 14.0)) <= 0.02
+    # Two isomers of one composition listed without names (so of one name), 0.6 min apart, which the run elutes 0.35 min later, nearer the second's list RT:
+    # each is a row of its own entry and a feature of its own
+    twin, scans = {'Hex': 5, 'HexNAc': 4}, []
+    envelope = isotope_distribution(get_formula(twin), 4)
+    for t in rts:
+        height = 1e6 * np.exp(-0.5 * ((t - 10.35) / 0.06) ** 2) + 2e6 * np.exp(-0.5 * ((t - 10.95) / 0.06) ** 2)
+        scans.append(sorted(list(zip(rng.uniform(300, 1200, 40), rng.uniform(100, 500, 40))) + [(ion(twin) + k * ISOTOPE_SPACING, height * p / envelope.max()) for k, p in enumerate(envelope)]))
+    spectra_file.attrs['ms1'] = (rts, np.array([m for s in scans for m, _ in s]), np.array([x for s in scans for _, x in s]), np.cumsum([0] + [len(s) for s in scans]).astype(np.int64))
+    pair = candycrunch.utils.read_transition_list([{'glycan': 'H5N4', 'RT': 10.0}, {'glycan': 'H5N4', 'RT': 10.6}])
+    rows = quantify_transitions(df_out, pair, spectra_file.attrs['ms1'], 'negative', accurate_ms1 = True, mz_calibration = (0.0, 0.003))[0]
+    assert np.allclose(rows['RT'], [10.34, 10.94], atol = 0.02) and rows.attrs['entries'] == [0, 1]
+    single = pd.DataFrame({'top1_pred': [None], 'm/z': [ion(glycans[1][0])], 'RT': [8.0], 'charge': [-1], 'composition': [glycans[1][0]], 'run': [100.0], 'evidence_run': ['ms2']})
+    features = fill_transitions({'run': (table.assign(top1_pred = None, GlyTouCan_ID = ''), [{204.09: 1.0}])}, pair, ['run.mzML'], features = single)[1]
+    assert len(features) == 3 and np.allclose(sorted(features['RT'].iloc[1:]), [10.34, 10.94], atol = 0.02) and features['run'].notna().all()
+
+
+def test_fill_transitions_without_survey_scans(tmp_path):
+    # Results of a run without survey scans (an .mgf: no abundances, empty MS1 integrations) gain nothing, and the message says why
+    path = tmp_path / 'list.csv'
+    path.write_text('Molecule Name,Explicit Retention Time\nH1N1A1,12.0\n')
+    table = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc'], 'composition': [{'Hex': 1, 'HexNAc': 1}], 'charge': [-1], 'RT': [8.0], 'num_spectra': [1], 'xic': [[]]}, index = pd.Index([384.15], name = 'm/z'))
+    tables, features, messages = fill_transitions({'run': (table, [{204.09: 1.0}])}, str(path), ['run.mgf'])
+    assert tables['run'][0] is table and features is None and messages[0].endswith('so nothing was added.')
 
 
 def test_quantification_synthetic(result_collector):
@@ -940,6 +1078,36 @@ def test_anion_adduct_quantification():
     assert abs(out[out['top1_pred'] == fucosylated]['rel_abundance'].iat[0] / out['rel_abundance'].sum() - 4 / 12) < 0.03
 
 
+def test_two_analyzers_with_tof():
+    # A file of orbitrap and TOF MS2 spectra is processed with those of one analyzer, here the TOF ones (more spectra, no structure in either), which are
+    # trap 'other' as in a file of TOF spectra alone, with TOF's fragment tolerance (they went in as trap 'tof', with ion-trap tolerances)
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame([{'m/z': 384.15 + (i % 4) * 162.05, 'peak_d': {float(m): float(v) for m, v in zip(np.sort(rng.uniform(100, 380, 30)), rng.uniform(1, 100, 30))},
+                        'RT': 10 + i * 0.1, 'precursor_charge': 1, 'analyzer': 'orbitrap' if i % 3 == 0 else 'tof'} for i in range(40)])
+    df.attrs['name'] = 'mixed.mzML'
+    assert wrap_inference(df, 'O', max_charge = -1, trap = 'orbitrap').attrs['overrides'].get('trap') == 'other'
+
+
+def test_glycan_class_values():
+    # A glycan class the model does not know is named before the file is read (it was taken for a taxon without glycans of that class)
+    for glycan_class in ('o', ['N', 'X'], []):
+        with pytest.raises(ValueError, match = 'Unknown glycan_class'):
+            wrap_inference('spectra.mzML', glycan_class)
+    with pytest.raises(ValueError, match = "Unknown glycan_class 'o'"):
+        wrap_inference_batch(['a.mzML', 'b.mzML'], 'o', 1.0)
+
+
+def test_setting_values():
+    # lc, trap, and taxonomy_level in any case are the values they name ('pgc' ran as lc 'other', 'Orbitrap' with ion-trap tolerances, 'class' failed with
+    # KeyError 'class'); any other lc runs as 'other', trap 'TOF' is 'other', and another analyzer or taxonomy level is named before a file is read
+    assert setting_values('pgc', 'Orbitrap', 'class') == ('PGC', 'orbitrap', 'Class')
+    assert setting_values('HILIC', 'TOF', 'SPECIES') == ('HILIC', 'other', 'Species')
+    with pytest.raises(ValueError, match = "Unknown trap 'Q-TOF'"):
+        wrap_inference('spectra.mzML', 'O', trap = 'Q-TOF')
+    with pytest.raises(ValueError, match = "Unknown taxonomy_level 'clade'"):
+        wrap_inference_batch(['a.mzML', 'b.mzML'], 'O', 1.0, taxonomy_level = 'clade')
+
+
 def test_main_adduct(capsys):
     from candycrunch.prediction import RUN_ADDUCTS, RUN_ANION, get_adduct_list, report_main_adduct
     RUN_ANION.set('HCO3-')
@@ -1013,6 +1181,30 @@ def test_quantification_published(quant_set, result_collector):
     result_collector.add_result({'test_dict': {'name': f'{quant_set}_quant'}, 'supplement': True, 'experimental': True, 'format': 'quant'}, score)
     result_collector.check_performance(f'{quant_set}_quant', (f'{quant_set}_quant', True, True, 'quant'), score, loaded_gt)
     assert score > 0.5
+
+
+def test_calibrated_confidence():
+    from candycrunch.confidence import calibrated_confidence, CONFIDENCE_GROUPS, CONFIDENCE_TERMS
+    # every term of the model is shown, in one group
+    assert sorted(sum((names for _, names in CONFIDENCE_GROUPS), [])) == sorted(CONFIDENCE_TERMS)
+    # Rows as finalise_predictions builds them: a structure the model is sure of, the same one with the model torn between two isomers, a database
+    # structure with a weak annotation, and a peak without a structure
+    df = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc', 'Gal(b1-3)GalNAc', 'Fuc(a1-2)Gal(b1-3)GalNAc', np.nan],
+                       'predictions': [[('Gal(b1-3)GalNAc', 0.95), ('Gal(b1-4)GalNAc', 0.05)], [('Gal(b1-3)GalNAc', 0.5), ('Gal(b1-4)GalNAc', 0.5)], [], []],
+                       'annotation_score': [40.0, 40.0, 5.0, np.nan], 'charge': [-1] * 4, 'evidence': ['strong', 'strong', 'weak', None], 'supported_by': [''] * 4,
+                       'notes': [''] * 4, 'GlyTouCan_ID': ['G00031MO', 'G00031MO', '', ''],
+                       'composition': [{'Hex': 1, 'HexNAc': 1}, {'Hex': 1, 'HexNAc': 1}, {'Hex': 1, 'HexNAc': 1, 'dHex': 1}, {}], 'rel_abundance': [30.0, 30.0, 30.0, 0.0]})
+    confidence, terms = calibrated_confidence(df)
+    assert confidence[0] > confidence[1] and np.isnan(confidence[3]) and terms[3] == []
+    # each structure's breakdown is the typical reported peak and one line per group, whose log-odds add up to its confidence
+    for c, t in zip(confidence[:3], terms[:3]):
+        assert [label for label, _, _ in t] == ['Typical reported peak'] + [label for label, _ in CONFIDENCE_GROUPS]
+        assert abs(1 / (1 + np.exp(-sum(x for _, _, x in t))) - c) < 0.003
+    # the model's line gives the database structure, which it never scored, less than the structure it is sure of (it gave it +0.34, more than that one)
+    model = [dict((label, x) for label, _, x in t)['CandyCrunch model'] for t in terms[:3]]
+    assert model[2] < 0 < model[0]
+    # the optional columns (fragments, evidence, notes, GlyTouCan, abundances) can be missing
+    assert np.isfinite(calibrated_confidence(df[['top1_pred', 'predictions', 'charge', 'composition']])[0][:3]).all()
 
 
 def test_precursor_refinement():
@@ -1570,6 +1762,18 @@ def test_ms1_peak_regrouping():
     assert np.allclose(low['RT'], [10.0, 11.0, 30.0, 50.0], atol = 0.02) and low['num_spectra'].tolist() == [2, 2, 1, 3] and (out['m/z'] > 1000).sum() == 5
 
 
+def test_one_ms1_peak():
+    # Two retention times lie on one MS1 peak of an ion unless a valley below 0.7 of the lower maximum lies between them
+    rts = np.arange(0, 20, 0.05)
+    gauss = lambda c, h: h * np.exp(-(rts - c) ** 2 / (2 * 0.1 ** 2))
+    for second, apart in ((0.0, False), (3e5, True)):
+        # one peak at 10 min, where a row at its foot climbs to its maximum, or a second a third as high 0.6 min later, with a valley between them
+        ms1 = (rts, np.full(len(rts), 500.0), gauss(10, 1e6) + gauss(10.6, second) + 1e3, np.arange(len(rts) + 1))
+        assert one_ms1_peak(ms1, 500.0, 9.95, 10.12) and one_ms1_peak(ms1, 500.0, 10.0, 10.6) != apart
+    # fewer than 5 survey scans: taken as one peak
+    assert one_ms1_peak((rts[:3], np.full(3, 500.0), np.ones(3), np.arange(4)), 500.0, 0.0, 0.1)
+
+
 def test_condense_isotope_apex():
     # GPST000315 IL_VB_NG_260717 Man7 [M-2H]2- 779.27 (precursor m/z, RT and intensity as loaded from its .cc): the ion trap re-triggered on the merged 13C
     # centroid 779.80-779.93, once at the apex, and the cluster is reported at its strongest monoisotopic spectrum; a spectrum 0.4 below an apex with a tenth
@@ -1582,6 +1786,18 @@ def test_condense_isotope_apex():
     out = condense_dataframe(df.copy(), mz_diff = 0.48).sort_values('RT')
     assert np.allclose(out['m/z'], [779.470, 1100.4]) and out['num_spectra'].tolist() == [12, 3]
     assert all(300.0 not in p for p in out['peak_d'])
+
+
+def test_centroid_gaussian():
+    # Profile spectra get pymzml's 3-point Gaussian fit: a Gaussian's centre and height come back, a maximum at position 0 or 1, beside a point of no
+    # intensity or between spacings more than tenfold apart is no centroid, and an empty spectrum gives none
+    centroid = candycrunch.utils.centroid_gaussian
+    x = np.arange(499.5, 701.0, 0.01)
+    y = 1000 * np.exp(-(x - 500.253) ** 2 / (2 * 0.02 ** 2)) + 400 * np.exp(-(x - 700.417) ** 2 / (2 * 0.03 ** 2))
+    assert np.allclose(centroid(x, y), [[500.253, 1000], [700.417, 400]], atol = 1e-4)
+    assert len(centroid([1.0, 1.01, 1.02, 1.03, 1.04], [1, 2, 10, 5, 1])) == 1 and len(centroid([1.0, 1.01, 1.02, 1.03], [1, 10, 5, 2])) == 0
+    assert len(centroid([1.0, 1.01, 1.02, 1.03, 1.04], [1, 0, 10, 5, 1])) == len(centroid([1.0, 1.01, 1.02, 1.5, 1.6], [1, 2, 10, 5, 1])) == 0
+    assert centroid([], []).shape == (0, 2)
 
 
 def test_ion_trap_header_charge():
@@ -2196,6 +2412,23 @@ def test_tims_scans(tmp_path):
     assert np.isfinite(area).all() and area[0] > 0
 
 
+def test_spectra_sample_prep():
+    # The derivatization a run's accurate positive-mode MS2 show: permethylated oxonium ions (HexNAc 260.149, HexHexNAc 464.249) or underivatized ones
+    # (HexNAc 204.087, 186.076, 138.055), among the 50 most intense peaks of at least 10% of the spectra and five times as many as the other's
+    rng = np.random.default_rng(0)
+
+    def run(ions, n = 60, trap = 'orbitrap', share = 0.5):
+        spectra = [{**{float(m): float(i) for m, i in zip(rng.uniform(300, 1500, 80), rng.uniform(1, 50, 80))}, **({m: 100.0 for m in ions} if k < share * n else {})} for k in range(n)]
+        df = pd.DataFrame({'peak_d': spectra})
+        df.attrs['detected_trap'] = trap
+        return spectra_sample_prep(df)
+
+    assert run((260.1492, 464.2490)) == 'permethylated' and run((204.0867, 186.0761, 138.0550)) == 'underivatized'
+    # not told: ion-trap MS2, fewer than 50 spectra, ions in under 10% of them, or both kinds alike
+    assert run((260.1492,), trap = 'linear') is None and run((260.1492,), n = 40) is None and run((260.1492,), share = 0.05) is None
+    assert run((260.1492, 204.0867)) is None
+
+
 def test_tof_precursors():
     # One timsTOF survey frame: a z = 2 isotope envelope at 1111.392 and an unrelated z = 1 peak at 1000.0. Bruker's monoisotopic pick on the 13C peak walks
     # down, the other picks keep their m/z, no spectrum is dropped (the PASEF isolation window holds the whole envelope), and the intensity is the isotope
@@ -2363,6 +2596,22 @@ def test_thermo_raw(tmp_path):
         load_spectra_filepath(str(tmp_path / 'runs.zip'))
 
 
+def test_tof_scan_shifts():
+    # A TOF survey scan whose mass axis sits 10 ppm off its neighbors is measured against the same ions in the 8 scans on either side; the others stay at 0
+    rng = np.random.default_rng(0)
+    ions, ints = np.sort(rng.uniform(500, 2000, 40)), rng.uniform(1e4, 1e6, 40)
+    off = np.zeros(30)
+    off[15] = 10.0
+    mzs = np.concatenate([ions * (1 + o * 1e-6) for o in off])
+    ms1 = (np.arange(30) * 0.05, mzs, np.tile(ints, 30), np.arange(31) * 40)
+    shift = tof_scan_shifts(ms1)
+    assert abs(shift[15] - 10) < 0.1 and np.abs(np.delete(shift, 15)).max() < 0.1
+    # a scan of fewer than 10 ions keeps 0
+    few = (ms1[0], np.concatenate([mzs[:15 * 40], mzs[15 * 40:15 * 40 + 5], mzs[16 * 40:]]), np.concatenate([ms1[2][:15 * 40], ms1[2][15 * 40:15 * 40 + 5], ms1[2][16 * 40:]]),
+           np.concatenate([np.arange(16) * 40, np.arange(16, 31) * 40 - 35]))
+    assert tof_scan_shifts(few)[15] == 0
+
+
 def test_qtof_mzml(tmp_path):
     # A Waters Q-TOF DDA run as msconvert writes it (pwiz's ATEHLSTLSEK_LM_684.3469.raw): the generic Waters model without analyzers, native IDs
     # function=f process=0 scan=s, survey scans in function 1, the lockmass function 3 written as MS1 scans between them and the MS2 spectra (function 2),
@@ -2468,7 +2717,7 @@ def test_mzdata(tmp_path):
     assert df['activation'].tolist() == ['HCD'] * 3 and df['analyzer'].tolist() == ['tof'] * 3 and df['polarity'].tolist() == ['+'] * 3
     assert df.attrs['detected_mode'] == 'positive' and df.attrs['detected_trap'] == 'other' and df.attrs['detected_ms1_trap'] == 'tof' and len(df.attrs['ms1'][0]) == 1
     # A .cc keeps it all; an .mzdata file reads the same, a cut-short download says so, and an .xml that is no mzData is no spectra file
-    assert load_spectra_filepath(extract_spectra(str(path), str(tmp_path / 'run.cc')))['m/z'].tolist() == df['m/z'].tolist()
+    assert load_spectra_filepath(extract_spectra(path, tmp_path / 'run.cc'))['m/z'].tolist() == df['m/z'].tolist()
     (tmp_path / 'run.mzdata').write_text(text)
     assert load_spectra_filepath(str(tmp_path / 'run.mzdata'))['m/z'].tolist() == df['m/z'].tolist()
     (tmp_path / 'cut.mzdata.xml').write_text(text[:len(text) // 2])
@@ -2860,6 +3109,22 @@ def test_alpha_gal_ratio():
     assert np.isclose(alpha_gal_ratio(arm), 3 / 63)
     # Too little of either B ion to tell, and no spectrum
     assert alpha_gal_ratio({204.0867: 100.0, lacnac: 1.0}) is None and alpha_gal_ratio({}) is None
+
+
+def test_fit_sialic_linkages():
+    # Sialic acid linkages read off the composition of a linkage-specific derivatization (Neu5Ac_a2-6 amidated or esterified, Neu5Ac_a2-3 lactonized)
+    g = 'Neu5Ac(a2-?)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Neu5Ac(a2-?)Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    comp, mix = {'Hex': 5, 'HexNAc': 4}, {'Hex': 5, 'HexNAc': 4, 'Neu5Ac_a2-6': 1, 'Neu5Ac_a2-3': 1}
+    six, three = g.replace('a2-?', 'a2-6'), g.replace('a2-?', 'a2-3')
+    # all of one kind: set, but a lactone stays open (a2-3, a2-8 or a2-9), except for scoring
+    assert fit_sialic_linkages(g, {**comp, 'Neu5Ac_a2-6': 2}) == six and fit_sialic_linkages(g, {**comp, 'Neu5Ac_a2-3': 2}) == g
+    assert fit_sialic_linkages(g, {**comp, 'Neu5Ac_a2-3': 2}, scoring = True) == three
+    # stated linkages the composition contradicts are replaced, all of them by one kind, by a2-3/6 for a mix
+    assert fit_sialic_linkages(six, {**comp, 'Neu5Ac_a2-3': 2}) == three and fit_sialic_linkages(six, mix) == g.replace('a2-?', 'a2-3/6')
+    # unknown ones of a mix stay open, but for scoring, which sets the a2-6 first, in written order
+    assert fit_sialic_linkages(g, mix) == g and fit_sialic_linkages(g, mix, scoring = True) == g.replace('a2-?', 'a2-6', 1).replace('a2-?', 'a2-3')
+    # a composition without linkages leaves the structure as it is; more sialic acids than the structure has give None
+    assert fit_sialic_linkages(g, {**comp, 'Neu5Ac': 2}) == g and fit_sialic_linkages(g, {**comp, 'Neu5Ac_a2-6': 3}) is None
 
 
 def test_sialic_linkage_share():

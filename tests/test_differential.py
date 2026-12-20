@@ -241,3 +241,25 @@ def test_gui_compare_three_groups():
     tab.pair.setCurrentIndex(2)
     assert tab.shown() is result['pairwise'][('a', 'c')] and tab.glycowork_volcano.isEnabled() and len(tab.volcano.canvas.rings) == 1
     tab.shutdown()
+
+
+def test_diagnostic_bins_of_two_glycans(tmp_path, capsys):
+    # analysis.py's binned-spectrum statistics with glycowork's: a peak only one glycan's spectra have is the bin found, at its m/z and with its side's sign
+    from candycrunch.analysis import follow_sigs, get_averaged_spectra, get_sig_bins
+    rng = np.random.default_rng(0)
+    rows = []
+    for i in range(60):
+        spectrum = rng.random(2048) * (rng.random(2048) < 0.05)
+        spectrum[100 + 50 * (i % 2)] += 1
+        rows.append({'Prediction': GLYCANS[i % 2], 'Confidence': rng.random(), 'binned_intensities': list(spectrum / spectrum.sum()), 'mz_remainder': [0.0] * 2048})
+    df = pd.DataFrame(rows)
+    mz = lambda k: 39.714 + (3000 - 39.714) / 2047 * k
+    found = get_sig_bins(df, GLYCANS[:2], controls = True)
+    assert 'glycan length' in capsys.readouterr().out
+    assert [(m, p < 1e-20, d > 0) for m, p, d in found] == [(pytest.approx(mz(150)), True, False), (pytest.approx(mz(100)), True, True)]
+    mean = get_averaged_spectra(df, GLYCANS[:2], conf_analysis = True, filepath = tmp_path / 'mean.png')
+    assert all([int(np.argmax(v)) for v in bracket.values()] == [100, 150] for bracket in mean.values()) and len(mean) == 4
+    effects = follow_sigs(df, GLYCANS[:2], filepath = tmp_path / 'effects.png')
+    assert [round(m, 2) for m in effects] == [round(mz(100), 2), round(mz(150), 2)]
+    assert min(effects[mz(100)]) == 0 < max(effects[mz(100)]) and max(effects[mz(150)]) == 0 > min(effects[mz(150)])
+    assert sorted(os.listdir(tmp_path)) == ['effects.png', 'mean_0-0.3.png', 'mean_0.3-0.6.png', 'mean_0.6-0.9.png', 'mean_0.9-1.0.png']

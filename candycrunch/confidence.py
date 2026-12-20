@@ -15,8 +15,9 @@ CONFIDENCE_TERMS = {'logit_conf': (0.131, 1.656), 'no_conf': (0.679, 0.053), 'ma
                     'database': (-0.212, 0.098), 'sup_frac': (0.19, -0.143), 'against': (0.0, 0.32), 'note_isomer': (-0.62, 0.126),
                     'note_insource': (-0.282, 0.001), 'note_same': (-0.097, 0.04), 'no_glytoucan': (-0.821, 0.348), 'log_size': (-0.867, 2.12),
                     'ab_pct': (1.614, 0.025)}
-# How the terms are shown: one line per group, which sums the contributions of its terms
-CONFIDENCE_GROUPS = [('CandyCrunch model', ['logit_conf', 'no_conf', 'margin']), ('Structure from', ['database']), ('Fragments', ['log_score']),
+# How the terms are shown: one line per group, which sums the contributions of its terms. no_conf (a structure the model gave no probability) counts with
+# where the structure came from: such rows passed stricter checks to be reported, which the model's line read as the model vouching for a structure it never scored
+CONFIDENCE_GROUPS = [('CandyCrunch model', ['logit_conf', 'margin']), ('Structure from', ['no_conf', 'database']), ('Fragments', ['log_score']),
                      ('Diagnostic peaks', ['sup_frac', 'against']), ('Isomer peaks', ['note_isomer', 'note_same']), ('In-source fragment', ['note_insource']),
                      ('Known glycan', ['no_glytoucan']), ('Size and charge', ['log_size', 'z2']), ('Abundance', ['ab_pct'])]
 SOURCES = {'strong': 'the model', 'medium': "a biosynthetic intermediate of the run's other glycans", 'weak': 'a database glycan of this mass',

@@ -2281,9 +2281,13 @@ class QuantPanel(QWidget):
         return figure
 
     def pick(self, at):
+        # Only a click on the chromatogram reads a time: the canvas also passes on presses on the survey scan beside it, a tick label, or a title
         k = self.ion.currentIndex()
         if 0 <= k < len(self.records) and self.chart.canvas.figure.axes:
-            self.picked.emit(k, float(self.chart.canvas.figure.axes[0].data(at.x, at.y)[0]))
+            ax = self.chart.canvas.figure.axes[0]
+            x0, y0, w, h = ax.rect
+            if x0 <= at.x <= x0 + w and y0 <= at.y <= y0 + h:
+                self.picked.emit(k, float(ax.data(at.x, at.y)[0]))
 
     def select(self, k, lo, hi):
         times = self.records[k]['times']
@@ -3235,6 +3239,7 @@ class ResultsView(QWidget):
         self.export_menu.addAction('Save this table…', self.export_table)
         if payload['features'] is not None:
             self.export_menu.addAction('Save all tables…', self.export_all)
+        if batch:
             self.export_menu.addAction('Save batch report…', self.export_report)
         self.export_menu.addAction('Save MIRAGE report…', self.export_mirage)
         self.export_menu.addSeparator()
@@ -3256,7 +3261,7 @@ class ResultsView(QWidget):
             spectra = df['num_spectra'].fillna(0) if 'num_spectra' in df.columns else pd.Series(0, index = df.index)
             shift = (-float(np.median(rt_drift(drift[run], df['RT'], [acidic_count(c) for c in df['composition']]))) if run in drift and len(df) else
                      0.0 if run == reference else np.nan)
-            rows.append([run, len(df), int((spectra == 0).sum()), int(spectra.sum()), df['confidence'].median() if 'confidence' in df.columns else np.nan,
+            rows.append([run, len(df), int((spectra == 0).sum()), int(spectra.sum()), df['confidence'].median() if 'confidence' in df.columns and df['confidence'].notna().any() else np.nan,
                          df.loc[spectra > 0, 'ppm_error'].median() if 'ppm_error' in df.columns else np.nan,
                          df['abundance'].sum(min_count = 1) if 'abundance' in df.columns else np.nan, shift])
         table = pd.DataFrame(rows, columns = list(self.RUNS))
@@ -3266,8 +3271,11 @@ class ResultsView(QWidget):
         for column, least in (('Peaks', None), ('Spectra', None), ('Confidence', 0.1), ('ppm', 5.0), ('Signal', 1.0)):
             x = table[column].astype(float)
             x = np.log2(x.where(x > 0)) if column == 'Signal' else x
+            if x.count() < 4:
+                far[column] = pd.Series(False, index = table.index)
+                continue
             off = (x - x.median()).abs()
-            far[column] = (x.count() >= 4) & (off > 3.5 * 1.4826 * off.median()) & (off > (0.25 * x.median() if least is None else least))
+            far[column] = (off > 3.5 * 1.4826 * off.median()) & (off > (0.25 * x.median() if least is None else least))
         powers = str.maketrans('0123456789-', '⁰¹²³⁴⁵⁶⁷⁸⁹⁻')
         self.run_table.setRowCount(len(table))
         for r, row in table.iterrows():
@@ -4166,7 +4174,7 @@ class ResultsView(QWidget):
         form = QFormLayout(dialog)
         title, standard = QLineEdit(QSettings().value('report_title', 'Glycan profiles')), QLineEdit()
         standard.setPlaceholderText('None, or e.g. H5N3A2 or H5N3A2,-2,17.1')
-        standard.setToolTip("Internal standards spiked into every sample, separated by spaces, each a composition, optionally with its charge and RT in minutes; the first is the reference of every sample's glycan amount")
+        standard.setToolTip("Internal standards spiked into every sample (measured in the runs' MS1 survey scans, which .mgf files and .xlsx spectra tables do not hold), separated by spaces, each a composition, optionally with its charge and RT in minutes; the first is the reference of every sample's glycan amount")
         form.addRow('Title', title)
         form.addRow('Internal standard', standard)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -4290,20 +4298,26 @@ class ResultsView(QWidget):
             QMessageBox.critical(self, 'Add glycans', f'The glycans could not be quantified:\n{error}')
             return
         tables, features, messages = result
-        added = 0
+        added, filled = 0, set()
         for run, (df, spectra) in tables.items():
             live, live_spectra = payload['tables'][run]
+            # (a run given back as it was, nothing added and nothing rescaled, stays as it is, in the feature table too: it may hold no abundances, as an
+            # .mgf run's results, or have been integrated again meanwhile)
+            if len(df) == len(live):
+                continue
+            filled.add(run)
             new = df.iloc[len(live):].assign(curation = '', excluded = False, _top1 = lambda x: x['top1_pred'])
             live = live.assign(rel_abundance = df['rel_abundance'].values[:len(live)])
-            payload['tables'][run] = (pd.concat([live, new[live.columns]], ignore_index = True), list(live_spectra) + [None] * len(new))
+            payload['tables'][run] = (new[live.columns].reset_index(drop = True) if live.empty else pd.concat([live, new[live.columns]], ignore_index = True),
+                                      list(live_spectra) + [None] * len(new))
             added += len(new)
-        if features is not None:
+        if features is not None and 'top1_pred' in features.columns:
             live = payload['features']
             # (only each run's abundances and evidence: the rest may have been curated meanwhile)
-            changed = [c for c in features.columns if c in live.columns and (c in tables or c.removeprefix('evidence_') in tables)]
+            changed = [c for c in features.columns if c in live.columns and (c in filled or c.removeprefix('evidence_') in filled)]
             live = live.assign(**{c: features[c].values[:len(live)] for c in changed})
             new = features.iloc[len(live):].assign(curation = '', excluded = False, _top1 = lambda x: x['top1_pred'])
-            payload['features'] = pd.concat([live, new.reindex(columns = live.columns)], ignore_index = True)
+            payload['features'] = new.reindex(columns = live.columns).reset_index(drop = True) if live.empty else pd.concat([live, new.reindex(columns = live.columns)], ignore_index = True)
         if added:
             self.dirty = True
             if payload is self.payload:
@@ -4382,7 +4396,7 @@ class PeakModel(QAbstractTableModel):
             number = float(text.replace(',', '') if '.' in text else text.replace(',', '.'))
         except ValueError:
             return False
-        if number < 0 or (number == 0 and index.column() == 0) or (index.row() == len(self.rows) and index.column() == 1):
+        if not np.isfinite(number) or number < 0 or (number == 0 and index.column() == 0) or (index.row() == len(self.rows) and index.column() == 1):
             return False
         if index.row() == len(self.rows):
             self.beginInsertRows(QModelIndex(), len(self.rows) + 1, len(self.rows) + 1)
@@ -4632,7 +4646,11 @@ class CrumbsTab(QWidget):
         # A number typed into a spin box counts once the box loses focus or takes Enter (no keyboard tracking), which Ctrl+Return does not do
         if isinstance(QApplication.focusWidget(), (QSpinBox, QDoubleSpinBox)):
             QApplication.focusWidget().interpretText()
-        # (after the line above, whose new value asks for an annotation too) this one reads every setting changed since the last
+        # and a peak being typed into the peak table once its editor commits it (Return, Tab, or focus loss), which Ctrl+Return does not do either
+        editor = self.peaks.indexWidget(self.peaks.currentIndex())
+        if editor is not None and self.peaks.state() == QAbstractItemView.EditingState:
+            self.peaks.commitData(editor)
+        # (after the spin box line, whose new value asks for an annotation too) this one reads every setting changed since the last
         self.again.stop()
         peaks = sorted(self.peaks.model().rows)
         structure = self.structure.text().strip()
@@ -5609,6 +5627,8 @@ class MainWindow(QMainWindow):
         self.usage_action.setVisible(bool(REPORT_DSN))
         self.usage_action.toggled.connect(lambda on: (self.store.setValue('usage_stats', on), on or self.store.remove(f'sessions/{os.getpid()}'),
                                                       setattr(self, 'session', self.session if on else None)))
+        # What reports, usage statistics and the update check send, which Velopack's Setup does not show before installing (Inno's, up to 1.0.5, did)
+        help_menu.addAction('Privacy', lambda: QDesktopServices.openUrl(QUrl('https://github.com/BojarLab/CandyCrunch/blob/main/packaging/privacy.txt')))
         help_menu.addSeparator()
         help_menu.addAction("What's new", lambda: self.whats_new(asked = True))
         help_menu.addAction('Check for updates…', lambda: self.check_update(announce = True))
@@ -6077,6 +6097,11 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, 'CandyCrunch', 'These runs are no longer where they were added (moved, renamed, or on another computer); remove them and '
                                 'add them again:\n\n' + '\n'.join(missing))
             return
+        # An RT range that ends where it starts leaves every spectrum out ('RT until' at 0 is the end of the run)
+        inverted = [name for name, _, values in experiments if values.get('rt_max') and values.get('rt_min', 0) >= values['rt_max']]
+        if inverted:
+            QMessageBox.warning(self, 'CandyCrunch', f"'RT from' has to be before 'RT until' in the settings of {', '.join(inverted)}.")
+            return
         settings = self.settings.values()
         # Only the settings that differ from the defaults, so that a later release's defaults reach those left at theirs; the main adduct describes these runs, not the next ones
         self.store.setValue('settings', json.dumps({k: sorted(v) if k == 'filter_out' else v for k, v in settings.items() if k not in ('adducts', 'run_anion', 'glycan_database', 'database_mode', 'database_file') and (k not in DEFAULTS or v != DEFAULTS[k])}))
@@ -6227,11 +6252,17 @@ class MainWindow(QMainWindow):
                 QMessageBox.warning(self, 'CandyCrunch', f'{name}: {values[-1]["value"]}')
             else:
                 self.report_error(text.strip().splitlines()[-1], values, box = True)
-        if not peaks:
+        # Runs of survey scans only (full-MS profiling) have no MS2 to predict from, but Add glycans… quantifies a transition list's glycans in their empty
+        # results, as the transitions setting of wrap_inference does (which says so of a run without MS2 that has survey scans, not of an .mgf)
+        surveys = [line.removeprefix('WARNING: ').split(' has no MS2 spectra')[0] for line in self.log.toPlainText().splitlines() if 'quantified from its survey scans with a transition list' in line]
+        if not peaks and not surveys:
             QApplication.alert(self)
             QMessageBox.information(self, 'CandyCrunch', 'CandyCrunch found no glycan peaks. Check the glycan class, ion mode, and reducing end, '
                                     'or open the log (View > Log) for details.')
             return
+        if not peaks:
+            QMessageBox.information(self, 'CandyCrunch', f'CandyCrunch found no glycan peaks, as {", ".join(surveys)} {"has" if len(surveys) == 1 else "have"} no MS2 spectra. Glycans '
+                                    "you know are in the samples are quantified from their survey scans with Add glycans… and a transition list.")
         self.results.set_results(payload)
         self.compare.set_session(self.results.session)
         self.session_path = None
