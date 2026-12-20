@@ -134,7 +134,8 @@ DERIVATIZATION_GLYCANS = ['Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Man(a1-6)]
                           'Man6P(a1-2)Man(a1-2)Man',
                           'GalOS(b1-3)GalNAc', 'Neu5Ac9Ac(a2-3)Gal(b1-4)Glc', 'GlcNS6S(a1-4)IdoA2S(a1-4)GlcNS',
                           'Gal(b1-4)GlcN(a1-6)Glc', 'Xyl(b1-2)Man(b1-4)GlcNAc', 'Fuc(a1-2)Gal4S(b1-3)GalNAc',
-                          'LDManHep(a1-3)LDManHep(a1-5)Kdo', 'Araf(a1-5)Araf(a1-5)Araf', 'QuiNAc(b1-3)GalNAc', 'Kdo4P(a2-4)Kdo', 'Gal3/6S(b1-3)GalNAc']
+                          'LDManHep(a1-3)LDManHep(a1-5)Kdo', 'Araf(a1-5)Araf(a1-5)Araf', 'QuiNAc(b1-3)GalNAc', 'Kdo4P(a2-4)Kdo', 'Gal3/6S(b1-3)GalNAc',
+                          'GlcN6S(a1-4)GlcA']
 
 
 @pytest.mark.parametrize("glycan", DERIVATIZATION_GLYCANS)
@@ -145,6 +146,15 @@ def test_candycrumbs_precursor_matches_glycowork(glycan, sample_prep):
         expected = glycan_to_mass(glycan, sample_prep = sample_prep, modification = modification) - PROTON_MASS
         assert abs(get_fragment_mass(glycan, 'M', charge = -1, mass_tag = mass_tag,
                                      sample_prep = sample_prep) - expected) < 1e-3
+
+
+def test_candycrumbs_permethylated_amine_compositions():
+    # glycowork's composition_to_mass takes a composition's sulfates to sit on the amines of its HexN first (heparan sulfate), N-sulfates with one N-H,
+    # and the other HexN as trimethylammoniums
+    for comp in ('HexN2HexA2S3', 'HexN2HexA2S1', 'HexN1HexA2'):
+        precursor = round(composition_to_mass(comp, sample_prep = 'permethylated', modification = 'reduced') - PROTON_MASS, 4)
+        result = CandyCrumbs(comp, [precursor], 0.005, charge = -1, sample_prep = 'permethylated', disable_global_mods = True)[precursor]
+        assert result is not None and any(n[0].startswith('M ') for n in result['Domon-Costello nomenclatures']), comp
 
 
 def test_derivatization_sites_match_glycowork():

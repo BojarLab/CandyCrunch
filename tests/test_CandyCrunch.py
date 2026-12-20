@@ -3197,8 +3197,8 @@ def test_glcnac_galnac_oxonium_ratio():
 def test_reporter_residues():
     from candycrunch.analysis import OXONIUM_IONS, mono_attributes
     from glycowork.motif.tokenization import composition_to_mass
-    # azidoacetyl residues derivatize as their parents (the azide has no H), aminoacetyl ones also cap the glycyl amine (two methyls, one acetyl)
-    for res, base, extra in [('HexNAz', 'HexNAc', (0, 0)), ('HexNGly', 'HexNAc', (2, 1)), ('Neu5Az', 'Neu5Ac', (0, 0)), ('Neu5Gly', 'Neu5Ac', (2, 1))]:
+    # azidoacetyl residues derivatize as their parents (the azide has no H), aminoacetyl ones also cap the glycyl amine (three methyls, a trimethylammonium, one acetyl)
+    for res, base, extra in [('HexNAz', 'HexNAc', (0, 0)), ('HexNGly', 'HexNAc', (3, 1)), ('Neu5Az', 'Neu5Ac', (0, 0)), ('Neu5Gly', 'Neu5Ac', (3, 1))]:
         assert abs(mono_attributes[res]['mass'][res] - composition_to_mass({res: 1}) + 18.0105647) < 1e-4
         assert (mono_attributes[res]['permethylated'][res], mono_attributes[res]['peracetylated'][res]) == (mono_attributes[base]['permethylated'][base] + extra[0], mono_attributes[base]['peracetylated'][base] + extra[1])
     # the DTT-reduced reporter ions of fed PC-3 cells: HexNGly 219.0975, Neu5Gly 307.1136

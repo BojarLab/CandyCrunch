@@ -236,11 +236,12 @@ bond_masses = {'red_bond': WATER_MASS, 'no_bond': -WATER_MASS, 'peptide_b': -WAT
                'peptide_a': -(WATER_MASS + 27.994915),  # z here is the EThcD radical z. convention
                'peptide_c-1': -(WATER_MASS - 17.026549) - 1.007825, 'peptide_z+1': -(17.026549 - 2 * 1.007825)}
 # Atom positions whose -OH (or amide N-H, -NH2, -COOH) groups get derivatized, per base monosaccharide; C1 (C2 of the
-# nonulosonic acids) is excluded as the glycosidic bond takes it in the residue mass convention. A position carrying two
-# groups is listed twice (the free amine of HexN, the N-glycolyl of Neu5Gc). Permethylation also methylates amide N-H and
-# carboxylic acids, peracetylation does neither
+# nonulosonic acids) is excluded as the glycosidic bond takes it in the residue mass convention. A position carrying more
+# than one group is listed once per group (the N-glycolyl of Neu5Gc twice, the free amine of HexN three times, as permethylation
+# makes it a trimethylammonium, counted as glycowork does as the neutral molecule minus H). Permethylation also methylates amide
+# N-H and carboxylic acids, peracetylation does neither
 derivatization_sites = {
-    'permethylated': {'Hex': (2, 3, 4, 6), 'HexNAc': (2, 3, 4, 6), 'HexN': (2, 2, 3, 4, 6), 'dHex': (2, 3, 4),
+    'permethylated': {'Hex': (2, 3, 4, 6), 'HexNAc': (2, 3, 4, 6), 'HexN': (2, 2, 2, 3, 4, 6), 'dHex': (2, 3, 4),
                       'Pen': (2, 3, 4), 'HexA': (2, 3, 4, 6), 'Neu5Ac': (1, 4, 5, 7, 8, 9),
                       'Neu5Gc': (1, 4, 5, 5, 7, 8, 9), 'Kdn': (1, 4, 5, 7, 8, 9)},
     'peracetylated': {'Hex': (2, 3, 4, 6), 'HexNAc': (3, 4, 6), 'HexN': (2, 3, 4, 6), 'dHex': (2, 3, 4),
@@ -254,6 +255,10 @@ SUBSTITUENTS = {s: {'mass': composition_to_mass({s: 1}) - composition_to_mass({}
     prep: round((composition_to_mass({s: 1}, sample_prep = prep) - composition_to_mass({}, sample_prep = prep) -
                  composition_to_mass({s: 1}) + composition_to_mass({})) / deriv_mass)
     for prep, deriv_mass in DERIVATIZATION_MASSES.items()} for s in ('S', 'P', 'Me', 'Ac', 'PCho', 'PEtN', '-H2O')}
+# a sulfate on the amine of a hexosamine (GlcNS) leaves it one N-H, which permethylation caps where it would have made the amine a trimethylammonium
+SUBSTITUENTS['NS'] = {'mass': SUBSTITUENTS['S']['mass']} | {
+    prep: round((composition_to_mass({'HexN': 1, 'S': 1}, sample_prep = prep) - composition_to_mass({'HexN': 1}, sample_prep = prep) - SUBSTITUENTS['S']['mass']) / deriv_mass)
+    for prep, deriv_mass in DERIVATIZATION_MASSES.items()}
 # HexN is HexNAc without the N-acetyl on C2
 mono_attributes['HexN'] = {
     'atoms': {'HexN' if f == 'HexNAc' else f: atoms for f, atoms in mono_attributes['HexNAc']['atoms'].items()},
@@ -391,12 +396,13 @@ def smiles_mono_attributes(label):
         ring = [ring_oxygen, anomeric]
         while step := [a for a in adjacency[ring[-1]] if a in cycle and a not in ring]:
             ring.append(step[0])
-        # every O-H and N-H is methylated but a sulfate's (a phosphate's charged oxygen counts as its OH, an azide's charged nitrogen as nothing); acetylation caps alcohols and free
-        # amines once, never an O or N next to a carbonyl, sulfonyl or phosphoryl group
+        # every O-H and N-H is methylated but a sulfate's (a phosphate's charged oxygen counts as its OH, an azide's charged nitrogen as nothing), and an amine not next to a
+        # carbonyl, sulfonyl or phosphoryl group once more, as a trimethylammonium (derivatization_sites); acetylation caps alcohols and free amines once, never an O or N next
+        # to a carbonyl, sulfonyl or phosphoryl group
         capped = {i for i in range(len(atoms)) if any(elements[o] in 'CSP' and any(elements[q] == 'O' and q != i and (o, q) in double
                                                                                      for q in adjacency[o]) for o in adjacency[i])}
-        methyls = [hydrogens[i] + (atoms[i][1] < 0 and elements[i] == 'O') if elements[i] in 'ON' and not (elements[i] == 'O' and any(elements[o] == 'S' for o in adjacency[i]))
-                   else 0 for i in range(len(atoms))]
+        methyls = [hydrogens[i] + (atoms[i][1] < 0 and elements[i] == 'O') + (elements[i] == 'N' and hydrogens[i] > 0 and i not in capped)
+                   if elements[i] in 'ON' and not (elements[i] == 'O' and any(elements[o] == 'S' for o in adjacency[i])) else 0 for i in range(len(atoms))]
         acetyls = [min(hydrogens[i], 1) if elements[i] in 'ON' and i not in capped and not atoms[i][1] else 0 for i in range(len(atoms))]
         acid = number[anomeric] == 2 and any(number.get(o) == 1 and any((o, q) in double for q in adjacency[o]) for o in adjacency[anomeric])
         cuts = [(i, j) for i in range(len(ring)) for j in range(i + 2, len(ring)) if (i, j) != (0, len(ring) - 1) and (not acid or f'{i}{j}' in ULOSONIC_HYDROGEN_SHIFT)]
@@ -552,10 +558,10 @@ def glycan_to_graph_monos(glycan):
                 pass
             continue
         base = base[0]
-        # a substituent without a number sits on the amine of a hexosamine (GlcNS), one on O at an unknown hydroxyl, one at alternative positions (Gal3/6S)
-        # at one of them, so like O on every fragment keeping one of them
-        subs = [(s, {int(x) for x in p.split('/')} if p[:1].isdigit() else {2} if not p and get_core(label).endswith('N') else None) for p, s in
-                positions] + [('-H2O', None)] * comp.get('-H2O', 0)
+        # a substituent without a number sits on the amine of a hexosamine (GlcNS, a sulfate there an N-sulfate), one on O at an unknown hydroxyl, one at
+        # alternative positions (Gal3/6S) at one of them, so like O on every fragment keeping one of them
+        subs = [(s, {int(x) for x in p.split('/')}) if p[:1].isdigit() else ('NS' if s == 'S' else s, {2}) if not p and get_core(label).endswith('N') else (s, None)
+                for p, s in positions] + [('-H2O', None)] * comp.get('-H2O', 0)
         base_attr = mono_attributes[base]
         frags = [f for f in base_attr['mass'] if f == base or core == base]
         hydroxyls = set(derivatization_sites['peracetylated'][base])
@@ -2970,6 +2976,9 @@ def _build_composition_fragments(composition, re_bonus, sample_prep = 'underivat
     if made_of is None:
         return []
     composition, mono_types, parts, part_masses = made_of
+    # a composition's sulfates sit on the amines of its HexN first, as glycowork has it (heparan sulfate), each then an N-sulfate
+    n_sulfate = (SUBSTITUENTS['NS'].get(sample_prep, 0) - SUBSTITUENTS['S'].get(sample_prep, 0)) * deriv_mass
+    amine = [parts.index('HexN'), parts.index('S')] if n_sulfate and {'HexN', 'S'} <= set(parts) else None
     frags, subs = [], []
     ion_adj = [(f'{ion_type} ', bond_adj, red_bon) for ion_type, (bond_adj, red_bon) in
                {'Y': (-deriv_mass, re_bonus), 'Z': (-(WATER_MASS + deriv_mass), re_bonus), 'B': (0, 0), 'C': (WATER_MASS, 0)}.items()]
@@ -2984,7 +2993,7 @@ def _build_composition_fragments(composition, re_bonus, sample_prep = 'underivat
     for combo in product(*(range(n + 1) for n in counts)):
         n_monos = sum(combo[:n_mono])
         comp_str = '/'.join([pieces_of[k][combo[k]] for k in by_name if combo[k]])
-        part_sum = sum([masses_of[k][c] for k, c in enumerate(combo) if c])
+        part_sum = sum([masses_of[k][c] for k, c in enumerate(combo) if c]) + (min(combo[amine[0]], combo[amine[1]]) * n_sulfate if amine else 0)
         if with_subs and any(combo):
             subs.append((combo, comp_str, part_sum - n_monos * deriv_mass))
         if not n_monos:
