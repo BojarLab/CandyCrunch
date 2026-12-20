@@ -155,6 +155,17 @@ jobs:
         cd releases
         python -c "import json; path = 'assets.osx.json'; assets = json.load(open(path)); json.dump([a for a in assets if a['Type'] != 'Portable'], open(path, 'w'))"
 
+    # The app as the disk image ships it, after vpk put its updater into the bundle: it predicts, its signature still verifies (macOS calls an app whose
+    # signature broke damaged, with no Open Anyway), and it is CandyCrunch.app at the image's top, which the updater of the versions up to 1.0.5 copies
+    - name: Check the app in the disk image
+      if: runner.os == 'macOS'
+      run: |
+        codesign --verify --deep --strict --verbose=2 dmg/CandyCrunch.app || echo "::warning::The signature of the app in the disk image does not verify (above)"
+        status=0
+        dmg/CandyCrunch.app/Contents/MacOS/CandyCrunch --self-test O examples/JC_171002Y1_extracted_spectra.xlsx packaging/self_test.mzML || status=$?
+        cat candycrunch_self_test.log
+        exit $status
+
     - uses: actions/upload-artifact@v7
       with:
         name: CandyCrunch-${{ runner.os }}

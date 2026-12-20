@@ -30,10 +30,11 @@ from glycowork.glycan_data.loader import lib
 
 @lru_cache(maxsize = 4096)
 def map_to_basic(glycoletter, obfuscate_ptm = True):
-    """glycowork's map_to_basic, except that Galf (also modified or prefixed, Galf3S, D-Galf) and Ins keep their own label: glycowork counts them as Hex, whose
-    pyranose cross-rings a furanose (2,4A/X of other atoms, no 0,4/2,5/3,5 at all) or a cyclitol does not have"""
+    """glycowork's map_to_basic, except that only an aldopyranose (also modified or prefixed, Gal3S, D-Rha) goes by its class, whose cross-rings are a pyranose's:
+    a furanose (Araf, GalfNAc, Galf3S), ketose (Fru), branched sugar (Api), or cyclitol (Ins) keeps its own label, and so gets the cross-rings of its own atoms"""
     basic = glycowork_map_to_basic(glycoletter, obfuscate_ptm = obfuscate_ptm)
-    return glycoletter if basic.startswith('Hex') and re.match(r'(?:[DL]-)?Galf(?![a-z])|Ins(?![a-z])', glycoletter) else basic
+    aldopyranose = r'(?:[DL]-)?(?:(?:6d)?(?:Glc|Gal|Man|All|Alt|Gul|Ido|Tal)|Fuc|Qui|Rha|Ara|Xyl|Rib|Lyx|d?Hex|Pen)(?![AN]?f)'
+    return glycoletter if re.match(r'd?Hex|Pen', basic) and not re.match(aldopyranose, glycoletter) else basic
 
 
 mono_attributes = {

@@ -7,7 +7,7 @@ import time
 from collections import Counter
 import numpy as np
 from pyteomics import mass
-from candycrunch.analysis import CandyCrumbs, get_fragment_mass, glycan_to_graph_monos, derivatization_sites, DERIVATIZATION_MASSES, \
+from candycrunch.analysis import CandyCrumbs, get_fragment_mass, glycan_to_graph_monos, map_to_basic, derivatization_sites, DERIVATIZATION_MASSES, \
     build_glycopeptide_input, rank_glycopeptide_structures, rank_glycopeptide_compositions, rank_glycopeptide_sites, glycan_splits, O_SITE_GLYCANS, O_SITE_OCCUPANCY, \
     O_OCCUPANCY_WEIGHT, supporting_ions, WATER_MASS, \
     mono_attributes, smiles_mono_attributes, \
@@ -241,6 +241,12 @@ def test_candycrumbs_smiles_residues():
     plain, prefixed = (CandyCrumbs(g, masses, 0.26, charge = -1, mass_tag = 0) for g in ('Galf(b1-3)Man', 'D-Galf(b1-3)Man'))
     assert [prefixed[m] and prefixed[m]['Domon-Costello nomenclatures'] for m in masses] == [plain[m] and plain[m]['Domon-Costello nomenclatures'] for m in masses]
     assert plain[133.0]['Domon-Costello nomenclatures'] == [['14A_1_Alpha']] and plain[267.0] is None
+    # only an aldopyranose has the cross-rings of its class, so a furanose, ketose, or branched sugar keeps its own label and the cross-rings of its own atoms
+    for residue in ('Araf', 'D-Araf', 'Xylf', 'Fucf', 'Glcf', 'GlcAf', 'GlcNf', 'GalfNAc', 'Galf3S', 'Araf5P', 'Fruf', 'Fruf6P', 'Fru', 'Sor', 'Apif', 'Ins'):
+        assert map_to_basic(residue, obfuscate_ptm = False) == residue
+    assert [map_to_basic(r, obfuscate_ptm = False) for r in ('Glc', 'D-Ara', 'Rha', '6dTal', 'GalNAc', 'GlcA', 'Gal3S')] == ['Hex', 'Pen', 'dHex', 'dHex', 'HexNAc', 'HexA', 'Hex3S']
+    for glycan in ('Araf(a1-5)Araf(a1-5)Araf', 'Fruf(b2-6)Fruf(b2-6)Fruf'):  # 1,4A of the furanose, which weighs what 1,5A of a pentopyranose and 2,5A of a hexopyranose do
+        assert CandyCrumbs(glycan, [103.04], 0.02, charge = -1, mass_tag = 0)[103.04]['Domon-Costello nomenclatures'] == [['14A_1_Alpha']]
 
 
 def test_get_unique_subgraphs():
