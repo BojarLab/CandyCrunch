@@ -150,6 +150,7 @@ jobs:
           --mainExe CandyCrunch --icon packaging/candycrunch.icns --runtime osx-arm64 --noInst --delta BestSize -o releases
         mkdir dmg
         ditto -x -k releases/CandyCrunch-osx-Portable.zip dmg
+        codesign --force --deep --sign - dmg/CandyCrunch.app
         ln -s /Applications dmg/Applications
         hdiutil create -volname CandyCrunch -srcfolder dmg -ov -format UDZO dist/CandyCrunch-macOS.dmg
         cd releases
@@ -160,7 +161,7 @@ jobs:
     - name: Check the app in the disk image
       if: runner.os == 'macOS'
       run: |
-        codesign --verify --deep --strict --verbose=2 dmg/CandyCrunch.app || echo "::warning::The signature of the app in the disk image does not verify (above)"
+        codesign --verify --deep --strict --verbose=2 dmg/CandyCrunch.app
         status=0
         dmg/CandyCrunch.app/Contents/MacOS/CandyCrunch --self-test O examples/JC_171002Y1_extracted_spectra.xlsx packaging/self_test.mzML || status=$?
         cat candycrunch_self_test.log

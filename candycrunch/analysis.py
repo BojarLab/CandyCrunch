@@ -94,9 +94,10 @@ W_SIDE_CHAIN_LOSSES = {'C': 32.979896, 'D': 44.997655, 'E': 59.013305, 'F': 77.0
                        'Q': 58.029289, 'R': 86.071822, 'S': 17.002740, 'T': 15.023475, 'V': 15.023475,
                        'W': 116.050024, 'Y': 93.034040}
 W_SIDE_CHAIN_LOSSES['c'] = 90.001360  # Carbamidomethyl Cys, cleaved at Cbeta-Sgamma
-# Methylthio (MMTS) and Propionamide (acrylamide) Cys, the radical keeping the group on its Sgamma as carbamidomethyl Cys's does
+# Methylthio (MMTS), Propionamide (acrylamide), and Carboxymethyl (iodoacetic acid) Cys, the radical keeping the group on its Sgamma as carbamidomethyl Cys's does
 W_SIDE_CHAIN_LOSSES['d'] = W_SIDE_CHAIN_LOSSES['C'] + 45.987721
 W_SIDE_CHAIN_LOSSES['v'] = W_SIDE_CHAIN_LOSSES['C'] + 71.037114
+W_SIDE_CHAIN_LOSSES['J'] = W_SIDE_CHAIN_LOSSES['C'] + 58.005479
 W_SIDE_CHAIN_LOSSES['m'] = W_SIDE_CHAIN_LOSSES['M'] + 15.994915  # Met sulfoxide, the lost radical keeps the oxygen
 # the radical lost by a labeled Lys keeps the label on its Nepsilon (j: guanidinyl CH2N2, k: TMT, g: TMTpro, b, o, u, z: dimethyl light, 2H(4), 2H(4)13C(2), 2H(6)13C(2),
 # e, h: diethyl light, 13C(4))
@@ -124,7 +125,8 @@ ranks = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta', '
 # Residue masses from glycowork's formulas (the old 4-decimal table was up to 0.1 mDa off), plus the modified residues CandyCrumbs encodes
 AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items()}
 # the tokens of the modified residues, by residue and the modification's Unimod name in glycowork's PEPTIDE_MODIFICATIONS (TMT- and TMTpro-labeled Lys, Carbamidomethyl Cys,
-# Cys alkylated by methyl methanethiosulfonate (Methylthio) or acrylamide (Propionamide) in place of iodoacetamide,
+# Cys alkylated by methyl methanethiosulfonate (Methylthio) or acrylamide (Propionamide) in place of iodoacetamide, carboxymethyl Cys, which iodoacetic acid makes and
+# iodoacetamide digests carry beside carbamidomethyl Cys (J, as no lowercase letter is left and I = L keys never need J),
 # Guanidinyl Lys, Met sulfoxide, the variable modification of nearly every glycoproteomics search, deamidated Asn and Gln, which PNGase F leaves at
 # released N-glycosites, carbamidomethylated Met, the sulfonium iodoacetamide makes beside every Cys, the Lys of stable-isotope dimethyl labeling, light,
 # 2H(4), 2H(4)13C(2), and 2H(6)13C(2), and of diethyl labeling, light (Unimod 518) and 13C(4) (no Unimod entry; named after its pattern), whose letters are no amino
@@ -134,7 +136,7 @@ TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j
                        'q': ('Q', 'Deamidated'), 'x': ('M', 'Carbamidomethyl'), 'b': ('K', 'Dimethyl'), 'o': ('K', 'Dimethyl:2H(4)'), 'u': ('K', 'Dimethyl:2H(4)13C(2)'),
                        'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)'), 'p': ('Q', 'Gln->pyro-Glu'),
                        'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'f': ('W', 'Dioxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl'),
-                       'g': ('K', 'TMTpro'), 'd': ('C', 'Methylthio'), 'v': ('C', 'Propionamide')}
+                       'g': ('K', 'TMTpro'), 'd': ('C', 'Methylthio'), 'v': ('C', 'Propionamide'), 'J': ('C', 'Carboxymethyl')}
 def peptide_modification_mass(modification):
     """Mass of a peptide modification: a number, or its Unimod name in glycowork's PEPTIDE_MODIFICATIONS (e.g., 'Carbamidomethyl')"""
     if isinstance(modification, (int, float)):
@@ -150,6 +152,7 @@ MODIFICATION_TOKENS = {
     'Carbamidomethyl': {'C': 'c', 'M': 'x'},
     'Methylthio': {'C': 'd'},
     'Propionamide': {'C': 'v'},
+    'Carboxymethyl': {'C': 'J'},
     'Guanidinyl': {'K': 'j'},
     'TMT6plex': {'K': 'k'},
     'TMTpro': {'K': 'g'},
@@ -2695,9 +2698,9 @@ def infer_glycosites(peptide_seq, glycan_class = None):
             sites.append(i)
         elif glycan_class != 'N' and aa in 'ST':
             sites.append(i)
-        # N-X-C sequons (also with Carbamidomethyl, Methylthio, or Propionamide Cys, c, d, v) and an N-X or N at the C-terminus, whose S/T lies past the cleavage, come after these
+        # N-X-C sequons (also with Carbamidomethyl, Methylthio, Propionamide, or Carboxymethyl Cys, c, d, v, J) and an N-X or N at the C-terminus, whose S/T lies past the cleavage, come after these
         # sites, so that callers taking the first ones still pick a canonical site where there is one
-        elif glycan_class != 'O' and aa == 'N' and (i == len(peptide_seq) - 1 or (peptide_seq[i + 1] != 'P' and peptide_seq[i + 2:i + 3] in ('', 'C', 'c', 'd', 'v'))):
+        elif glycan_class != 'O' and aa == 'N' and (i == len(peptide_seq) - 1 or (peptide_seq[i + 1] != 'P' and peptide_seq[i + 2:i + 3] in ('', 'C', 'c', 'd', 'v', 'J'))):
             other_n.append(i)
     return sites + other_n
 
