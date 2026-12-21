@@ -124,6 +124,8 @@ X_cross_rings = {c for c in cut_type_dict if c[-1] == 'X'}
 ranks = ['Alpha', 'Beta', 'Gamma', 'Delta', 'Epsilon', 'Zeta', 'Eta', 'Theta', 'Iota', 'Kappa', 'Lambda', 'Mu']
 # Residue masses from glycowork's formulas (the old 4-decimal table was up to 0.1 mDa off), plus the modified residues CandyCrumbs encodes
 AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items()}
+# carboxymethyl Cys reached glycowork's PEPTIDE_MODIFICATIONS in 1.13.0; named here in glycowork's own dict, which its peptide parser reads, until the floor gets there
+PEPTIDE_MODIFICATIONS.setdefault('Carboxymethyl', '+C2H2O2')
 # the tokens of the modified residues, by residue and the modification's Unimod name in glycowork's PEPTIDE_MODIFICATIONS (TMT- and TMTpro-labeled Lys, Carbamidomethyl Cys,
 # Cys alkylated by methyl methanethiosulfonate (Methylthio) or acrylamide (Propionamide) in place of iodoacetamide, carboxymethyl Cys, which iodoacetic acid makes and
 # iodoacetamide digests carry beside carbamidomethyl Cys (J, as no lowercase letter is left and I = L keys never need J),
