@@ -918,6 +918,8 @@ def test_dimethyl_labels():
     assert [round(AA_masses[t] - AA_masses['C'], 6) for t in 'dv'] == [45.987721, 71.037114] and MODIFICATION_TOKENS['Methylthio']['C'] == 'd'
     assert build_glycopeptide_input('NCSK', 'C2(Propionamide)')['peptide'] == 'NvSK' and peptide_to_glycowork('NdSK') == 'NC[Methylthio]SK'
     assert round(AA_masses['J'] - AA_masses['c'], 6) == 0.984016 and MODIFICATION_TOKENS['Carboxymethyl']['C'] == 'J'
+    assert [round(AA_masses[t] - AA_masses[t.upper()], 6) for t in 'st'] == [79.966332, 79.966332] and MODIFICATION_TOKENS['Phospho'] == {'S': 's', 'T': 't'}
+    assert build_glycopeptide_input('NSSK', 'S2(Phospho)')['peptide'] == 'NsSK' and peptide_to_glycowork('NsSK') == 'NS[Phospho]SK'
     assert build_glycopeptide_input('NCSK', 'C2(Carboxymethyl)')['peptide'] == 'NJSK' and peptide_to_glycowork('NJSK') == 'NC[Carboxymethyl]SK'
     from candycrunch.analysis import infer_glycosites
     assert [infer_glycosites(p, 'N') for p in ('NAdK', 'NAvK', 'NAcK', 'NACK', 'NAJK')] == [[0], [0], [0], [0], [0]]

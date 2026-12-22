@@ -114,6 +114,9 @@ W_SIDE_CHAIN_LOSSES['w'] = W_SIDE_CHAIN_LOSSES['W'] + 15.994915
 W_SIDE_CHAIN_LOSSES['f'] = W_SIDE_CHAIN_LOSSES['W'] + 31.989829
 W_SIDE_CHAIN_LOSSES['y'] = W_SIDE_CHAIN_LOSSES['Y'] + 183.035399
 W_SIDE_CHAIN_LOSSES['r'] = W_SIDE_CHAIN_LOSSES['K'] + 43.005814
+# phospho-Ser and phospho-Thr: the lost radical keeps the phosphate
+W_SIDE_CHAIN_LOSSES['s'] = W_SIDE_CHAIN_LOSSES['S'] + 79.966331
+W_SIDE_CHAIN_LOSSES['t'] = W_SIDE_CHAIN_LOSSES['T'] + 79.966331
 cut_type_dict = {'bond': 'Y', 'no_bond': 'Z', 'red_bond': 'C', 'red_no_bond': 'B',
                  '13A': '13A', '14A': '14A', '15A': '15A', '24A': '24A', '04A': '04A', '35A': '35A', '03A': '03A',
                  '25A': '25A', '02A': '02A',
@@ -128,7 +131,7 @@ AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items
 PEPTIDE_MODIFICATIONS.setdefault('Carboxymethyl', '+C2H2O2')
 # the tokens of the modified residues, by residue and the modification's Unimod name in glycowork's PEPTIDE_MODIFICATIONS (TMT- and TMTpro-labeled Lys, Carbamidomethyl Cys,
 # Cys alkylated by methyl methanethiosulfonate (Methylthio) or acrylamide (Propionamide) in place of iodoacetamide, carboxymethyl Cys, which iodoacetic acid makes and
-# iodoacetamide digests carry beside carbamidomethyl Cys (J, as no lowercase letter is left and I = L keys never need J),
+# iodoacetamide digests carry beside carbamidomethyl Cys (J, as no lowercase letter is left and I = L keys never need J), phospho-Ser and phospho-Thr (s, t),
 # Guanidinyl Lys, Met sulfoxide, the variable modification of nearly every glycoproteomics search, deamidated Asn and Gln, which PNGase F leaves at
 # released N-glycosites, carbamidomethylated Met, the sulfonium iodoacetamide makes beside every Cys, the Lys of stable-isotope dimethyl labeling, light,
 # 2H(4), 2H(4)13C(2), and 2H(6)13C(2), and of diethyl labeling, light (Unimod 518) and 13C(4) (no Unimod entry; named after its pattern), whose letters are no amino
@@ -138,7 +141,8 @@ TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j
                        'q': ('Q', 'Deamidated'), 'x': ('M', 'Carbamidomethyl'), 'b': ('K', 'Dimethyl'), 'o': ('K', 'Dimethyl:2H(4)'), 'u': ('K', 'Dimethyl:2H(4)13C(2)'),
                        'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)'), 'p': ('Q', 'Gln->pyro-Glu'),
                        'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'f': ('W', 'Dioxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl'),
-                       'g': ('K', 'TMTpro'), 'd': ('C', 'Methylthio'), 'v': ('C', 'Propionamide'), 'J': ('C', 'Carboxymethyl')}
+                       'g': ('K', 'TMTpro'), 'd': ('C', 'Methylthio'), 'v': ('C', 'Propionamide'), 'J': ('C', 'Carboxymethyl'), 's': ('S', 'Phospho'),
+                       't': ('T', 'Phospho')}
 def peptide_modification_mass(modification):
     """Mass of a peptide modification: a number, or its Unimod name in glycowork's PEPTIDE_MODIFICATIONS (e.g., 'Carbamidomethyl')"""
     if isinstance(modification, (int, float)):
@@ -171,6 +175,7 @@ MODIFICATION_TOKENS = {
     'AEBS': {'Y': 'y'},
     'Carbamyl': {'K': 'r'},
     'Dioxidation': {'W': 'f'},
+    'Phospho': {'S': 's', 'T': 't'},
 }
 # Relative abundance of the backbone ion types within a fragmentation method; the method already gates
 # which types can occur, so these only rank the allowed types against each other
@@ -5744,6 +5749,45 @@ def intensity_share(peaks, neutral_mass, charge, tolerance_ppm = 20.0):
     if not intensity.sum():
         return 0.0
     return float(sum(intensity[np.abs(mz - t) <= t * tolerance_ppm * 1e-6].sum() for t in ions) / intensity.sum())
+
+
+REPORTER_IONS = {
+    'TMT6plex': [126.127726, 127.124761, 127.131081, 128.128116, 128.134436, 129.131471, 129.137790, 130.134825, 130.141145, 131.138180, 131.144500],
+    'TMTpro': [126.127726, 127.124761, 127.131081, 128.128116, 128.134436, 129.131471, 129.137790, 130.134825,
+               130.141145, 131.138180, 131.144500, 132.141535, 132.147855, 133.144890, 133.151210, 134.148245, 134.154565, 135.151600],
+    'iTRAQ4plex': [114.111228, 115.107715, 116.111069, 117.114424],
+    'iTRAQ8plex': [113.107873, 114.111228, 115.107715, 116.111069, 117.114424, 118.111459, 119.114814, 121.121524],
+    }
+
+
+def reporter_intensities(peaks, label = 'TMTpro', channels = None, tolerance_ppm = 10.0):
+    """intensities of an isobaric label's reporter ions in one MS2 spectrum, in ascending reporter mass\n
+    | Arguments:
+    | :-
+    | peaks (dict): m/z : intensity of a spectrum
+    | label (string): key of REPORTER_IONS, or a list of reporter m/z values; default:'TMTpro'
+    | channels (int): how many channels of the label were used, counted from the lightest; default:all of them
+    | tolerance_ppm (float): m/z tolerance in ppm, small enough to resolve the N and C isotopologue of a nominal mass (they differ by ~6.3 mDa); default:10.0\n
+    | Returns:
+    | :-
+    | Returns a numpy array of one intensity per channel, 0.0 where the channel has no peak within the tolerance
+    """
+    ions = np.asarray(REPORTER_IONS[label] if isinstance(label, str) else label, dtype = float)
+    ions = ions[:channels] if channels else ions
+    mz = np.fromiter(peaks.keys(), float, len(peaks))
+    region = (mz >= ions[0] - 1.0) & (mz <= ions[-1] + 1.0)
+    if not region.any():
+        return np.zeros(len(ions))
+    keys = mz[region]
+    order = np.argsort(keys)                                      # a spectrum's peaks are not sorted by m/z, and searchsorted on them is meaningless
+    sub, intensity = keys[order], np.array([peaks[m] for m in keys], dtype = float)[order]
+    out = np.zeros(len(ions))
+    for c, target in enumerate(ions):
+        j = np.searchsorted(sub, target)
+        for k in (j - 1, j):                                      # the nearest peak is one of the two straddling the insertion point, not the first at or above it
+            if 0 <= k < len(sub) and abs(sub[k] - target) <= target * tolerance_ppm * 1e-6 and intensity[k] > out[c]:
+                out[c] = intensity[k]
+    return out
 
 
 def _match_peaks_loop(ions, charges, padded, tolerance, ppm):

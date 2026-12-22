@@ -8283,8 +8283,8 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
             iso, dm = df_out.columns.get_loc('_iso'), df_out.columns.get_loc('doomed')
             for i, k in pairs:
                 light, heavy, z = ion_mz(i), ion_mz(k), zs_i[i]
-                lc, hc = pattern_centre(comps_i[i], light, z, light), pattern_centre(comps_i[k], heavy, z, light)
-                frac = (envelope_centre(light, z, df_out['RT'].iat[i]) - off - lc) / (hc - lc)
+                light_center, heavy_center = pattern_centre(comps_i[i], light, z, light), pattern_centre(comps_i[k], heavy, z, light)
+                frac = (envelope_centre(light, z, df_out['RT'].iat[i]) - off - light_center) / (heavy_center - light_center)
                 if frac <= 1 / 3:
                     df_out.iat[k, iso], df_out.iat[i, dm] = 1, False
                 elif frac >= 2 / 3:
