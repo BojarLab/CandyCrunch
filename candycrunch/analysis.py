@@ -114,9 +114,9 @@ W_SIDE_CHAIN_LOSSES['w'] = W_SIDE_CHAIN_LOSSES['W'] + 15.994915
 W_SIDE_CHAIN_LOSSES['f'] = W_SIDE_CHAIN_LOSSES['W'] + 31.989829
 W_SIDE_CHAIN_LOSSES['y'] = W_SIDE_CHAIN_LOSSES['Y'] + 183.035399
 W_SIDE_CHAIN_LOSSES['r'] = W_SIDE_CHAIN_LOSSES['K'] + 43.005814
-# phospho-Ser and phospho-Thr: the lost radical keeps the phosphate
+# phospho-Ser loses its phosphate with the Ogamma; phospho-Thr loses the methyl, as Thr does, and the w ion keeps the phosphate
 W_SIDE_CHAIN_LOSSES['s'] = W_SIDE_CHAIN_LOSSES['S'] + 79.966331
-W_SIDE_CHAIN_LOSSES['t'] = W_SIDE_CHAIN_LOSSES['T'] + 79.966331
+W_SIDE_CHAIN_LOSSES['t'] = W_SIDE_CHAIN_LOSSES['T']
 cut_type_dict = {'bond': 'Y', 'no_bond': 'Z', 'red_bond': 'C', 'red_no_bond': 'B',
                  '13A': '13A', '14A': '14A', '15A': '15A', '24A': '24A', '04A': '04A', '35A': '35A', '03A': '03A',
                  '25A': '25A', '02A': '02A',
@@ -2697,11 +2697,11 @@ def infer_glycosites(peptide_seq, glycan_class = None):
     | glycan_class (string): 'N', 'O', or None (both); default:None\n
     | Returns:
     | :-
-    | Returns a list of 0-indexed positions: N-X-S/T (X not P) and S/T in sequence order, then N-X-C and an N-X or N ending the peptide
+    | Returns a list of 0-indexed positions: N-X-S/T (X not P, the S/T also phosphorylated) and S/T in sequence order, then N-X-C and an N-X or N ending the peptide
     """
     sites, other_n = [], []
     for i, aa in enumerate(peptide_seq):
-        if glycan_class != 'O' and aa == 'N' and i + 2 < len(peptide_seq) and peptide_seq[i + 1] != 'P' and peptide_seq[i + 2] in 'ST':
+        if glycan_class != 'O' and aa == 'N' and i + 2 < len(peptide_seq) and peptide_seq[i + 1] != 'P' and peptide_seq[i + 2] in 'STst':
             sites.append(i)
         elif glycan_class != 'N' and aa in 'ST':
             sites.append(i)
@@ -2713,7 +2713,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
 
 
 def peptide_to_glycowork(peptide):
-    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, e, f, g, h, j, k, m, n, o, p, q, r, u, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
+    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, d, e, f, g, h, j, J, k, m, n, o, p, q, r, s, t, u, v, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
     and formulas\n
     | Arguments:
     | :-
@@ -5755,8 +5755,8 @@ REPORTER_IONS = {
     'TMT6plex': [126.127726, 127.124761, 127.131081, 128.128116, 128.134436, 129.131471, 129.137790, 130.134825, 130.141145, 131.138180, 131.144500],
     'TMTpro': [126.127726, 127.124761, 127.131081, 128.128116, 128.134436, 129.131471, 129.137790, 130.134825,
                130.141145, 131.138180, 131.144500, 132.141535, 132.147855, 133.144890, 133.151210, 134.148245, 134.154565, 135.151600],
-    'iTRAQ4plex': [114.111228, 115.107715, 116.111069, 117.114424],
-    'iTRAQ8plex': [113.107873, 114.111228, 115.107715, 116.111069, 117.114424, 118.111459, 119.114814, 121.121524],
+    'iTRAQ4plex': [114.110679, 115.107715, 116.111069, 117.114424],
+    'iTRAQ8plex': [113.107324, 114.110679, 115.107715, 116.111069, 117.114424, 118.111459, 119.114814, 121.121524],
     }
 
 
@@ -5766,7 +5766,7 @@ def reporter_intensities(peaks, label = 'TMTpro', channels = None, tolerance_ppm
     | :-
     | peaks (dict): m/z : intensity of a spectrum
     | label (string): key of REPORTER_IONS, or a list of reporter m/z values; default:'TMTpro'
-    | channels (int): how many channels of the label were used, counted from the lightest; default:all of them
+    | channels (int): how many channels of the label were used, counted from the lightest (a TMT 6-plex kit skips some, so pass its m/z values as label); default:all of them
     | tolerance_ppm (float): m/z tolerance in ppm, small enough to resolve the N and C isotopologue of a nominal mass (they differ by ~6.3 mDa); default:10.0\n
     | Returns:
     | :-

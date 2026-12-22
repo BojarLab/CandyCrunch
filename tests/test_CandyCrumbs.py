@@ -318,13 +318,14 @@ def test_glycopeptide_hydrogen_transfer_ions():
 
 
 def test_build_glycopeptide_input_modifications():
-    # Met oxidation is a peptide residue, not a glycan; an unknown modification raises instead of becoming a massless glycan
+    # Met oxidation is a peptide residue, not a glycan; an unknown modification, or a known one on a residue without a token for it, raises instead of becoming a massless glycan
     gp = build_glycopeptide_input('EMTSPGTPAR', 'M2(Oxidation);T3(HexNAc(1)Hex(1))')
     assert gp == {'peptide': 'EmTSPGTPAR', 'glycans': [{'HexNAc': 1, 'Hex': 1}], 'glycosites': [2]}
     y0 = round(mass.calculate_mass(sequence = 'EMTSPGTPAR') + calculate_adduct_mass('O') + PROTON_MASS, 4)
     assert CandyCrumbs(gp, [y0], charge = 2)[y0]['Domon-Costello nomenclatures'][0] == [['Peptide'], ['loss of glycan 1']]
-    with pytest.raises(ValueError):
-        build_glycopeptide_input('EMTSPGTPAR', 'S4(Phospho);T3(HexNAc(1)Hex(1))')
+    for unknown in ('S4(NoSuchModification)', 'S4(Oxidation)'):
+        with pytest.raises(ValueError):
+            build_glycopeptide_input('EMTSPGTPAR', f'{unknown};T3(HexNAc(1)Hex(1))')
     # CandyCrunch's residue tokens in glycowork's notation weigh what AA_masses weighs
     assert peptide_to_glycowork('NcSmkj') == 'NC[Carbamidomethyl]SM[Oxidation]K[TMT6plex]K[Guanidinyl]'
     assert abs(composition_to_mass('H5N4', peptide = peptide_to_glycowork('EmNcSK')) - composition_to_mass('H5N4') - sum(AA_masses[aa] for aa in 'EmNcSK')) < 1e-9
@@ -922,7 +923,7 @@ def test_dimethyl_labels():
     assert build_glycopeptide_input('NSSK', 'S2(Phospho)')['peptide'] == 'NsSK' and peptide_to_glycowork('NsSK') == 'NS[Phospho]SK'
     assert build_glycopeptide_input('NCSK', 'C2(Carboxymethyl)')['peptide'] == 'NJSK' and peptide_to_glycowork('NJSK') == 'NC[Carboxymethyl]SK'
     from candycrunch.analysis import infer_glycosites
-    assert [infer_glycosites(p, 'N') for p in ('NAdK', 'NAvK', 'NAcK', 'NACK', 'NAJK')] == [[0], [0], [0], [0], [0]]
+    assert all(infer_glycosites(p, 'N') == [0] for p in ('NAdK', 'NAvK', 'NAcK', 'NACK', 'NAJK', 'NAsK', 'NAtK')) and infer_glycosites('AsAtK', 'O') == []
     assert build_glycopeptide_input('NGWK', 'W3(Dioxidation)')['peptide'] == 'NGfK' and peptide_to_glycowork('NGf') == 'NGW[Dioxidation]' and abs(AA_masses['f'] - AA_masses['W'] - 31.98983) < 1e-5
     assert abs(composition_to_mass({'HexNAc': 1}, peptide = peptide_to_glycowork('VTGGIFSVTo')) - composition_to_mass({'HexNAc': 1}, peptide = 'VTGGIFSVTK') - light['o']) < 1e-6
     # every y ion holds the C-terminal Lys and its label, and with a labeled N-terminus every b ion holds that label
@@ -979,6 +980,29 @@ def test_monosaccharide_names_stay_glycans():
         assert glycopeptide_string_to_input(name)['glycans'] == [name]
     for peptide in ['AVAVTLQSHc', 'VTGGIFSVTo', 'Kbu']:
         assert glycopeptide_string_to_input(peptide)['peptide'] == peptide
+
+
+def test_phospho_w_ions():
+    # the w ion of phospho-Ser has lost the phosphate with the Ogamma, that of phospho-Thr only the methyl
+    for token, lost in (('s', 'H2PO4'), ('t', 'CH3')):
+        w1 = round(mass.fast_mass(token.upper(), ion_type = 'z-dot', charge = 1) + calculate_adduct_mass('HPO3') - calculate_adduct_mass(lost), 6)
+        hits = CandyCrumbs({'peptide': f'TSAA{token}', 'glycans': [{'HexNAc': 1}], 'glycosites': [0]}, [w1], charge = 2,
+                           fragmentation_method = 'EThcD', disable_global_mods = True)
+        assert hits[w1] is not None and 'w_1' in str(hits[w1]['Domon-Costello nomenclatures'])
+
+
+def test_reporter_intensities():
+    # every reporter ion weighs its formula less an electron, with 13C and 15N in place of 12C and 14N
+    from candycrunch.analysis import REPORTER_IONS, reporter_intensities
+    heavy = {'iTRAQ8plex': ('C6H13N2', [(0, 0), (1, 0), (1, 1), (2, 1), (3, 1), (3, 2), (4, 2), (6, 2)]), 'TMTpro': ('C8H16N', [(c, n) for c in range(9) for n in (0, 1)])}
+    electron = calculate_adduct_mass('H') - PROTON_MASS
+    for label, (formula, isotopes) in heavy.items():
+        expected = [calculate_adduct_mass(formula) - electron + c * 1.0033548 + n * 0.9970349 for c, n in isotopes]
+        assert REPORTER_IONS[label] == pytest.approx(sorted(expected), abs = 3e-6)
+    assert REPORTER_IONS['iTRAQ4plex'] == REPORTER_IONS['iTRAQ8plex'][1:5] and REPORTER_IONS['TMT6plex'] == REPORTER_IONS['TMTpro'][:11]
+    # peaks in any order; the N and C isotopologues of a nominal mass stay apart, and a channel without a peak is 0
+    peaks = {500.2: 9.0, 127.131081: 3.0, 126.127726: 1.0, 127.124761: 2.0}
+    assert reporter_intensities(peaks, channels = 4).tolist() == [1.0, 2.0, 3.0, 0.0] and not reporter_intensities({500.2: 9.0}).any()
 
 
 def test_w_side_chain_loss_tryptophan():
