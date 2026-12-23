@@ -3,6 +3,7 @@ the pipeline knows about the row (the model's probability among isomers, fragmen
 import re
 import numpy as np
 import pandas as pd
+from glycowork.motif.graph import compare_glycans
 
 # Logistic model over the terms below, fitted (C = 0.3) on the rows the pipeline reported for the development test sets (their raw files, CandyCrunch_CNN2),
 # labeled against their curated ground truths: 1 for the exact structure, 0 for another structure or a peak without a ground-truth glycan (rows of
@@ -37,7 +38,9 @@ def confidence_features(df):
     probs = [[x for x in p if len(x) > 1] if isinstance(p, (list, tuple)) else [] for p in df['predictions']]
     top1 = df['top1_pred'].values
     conf = np.array([next((x[1] for x in p if x[0] == t), np.nan) for p, t in zip(probs, top1)], dtype = float)
-    second = np.array([max([x[1] for x in p if x[0] != t] or [0]) for p, t in zip(probs, top1)], dtype = float)
+    # (a hedged structure that the reported one is a version of is no other isomer)
+    second = np.array([max([x[1] for x in p if x[0] != t and not (isinstance(t, str) and re.search(r'[{/?]', x[0]) and compare_glycans(x[0], t, subsumes = True))] or [0])
+                       for p, t in zip(probs, top1)], dtype = float)
     clipped = np.clip(np.nan_to_num(conf, nan = 0.5), 0.01, 0.99)
     support = [re.match(r'(\d+)/(\d+)', s) if isinstance(s, str) else None for s in df['supported_by']] if 'supported_by' in df.columns else [None] * len(df)
     against = [s.count('against ') if isinstance(s, str) else 0 for s in df['supported_by']] if 'supported_by' in df.columns else [0] * len(df)

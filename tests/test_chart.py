@@ -260,9 +260,25 @@ def test_mirrored_spectrum():
     assert len(ax.mirror_labels) >= 3
     ladder = next(a for a in ax.figure.axes if a is not ax)
     assert any(t.get('kind') == 'text' and t.get('s') == '4/9 backbone bonds' for t in ladder.artists)
+    # an ion found in both spectra has one name, an unannotated peak none, and an interactive SVG says them
+    sticks = [a for a in ax.artists if a['kind'] == 'vsegs']
+    named = [{name for name in a['names'] if name is not None} for a in sticks[:2]]
+    assert named[0] & named[1] == {'HexNAc'} and {'b_{2}', 'c_{2}'} <= named[0] | named[1]
+    assert all(set(a['names']) <= named[0] | named[1] for a in sticks[2:])
+    assert 'var T = ' in ax.figure.to_svg(interactive = True)
+    _, noisy = plot_annotated_spectrum('VQPFN*H3N4F1*VTQGK', [*hcd, 777.7], [*hcd.values(), 50.0], charge = 2, mass_threshold_ppm = 10, fragmentation_method = 'HCD', draw_glycans = False)
+    assert next(a for a in noisy.artists if a['kind'] == 'vsegs')['names'][-1] is None
+    # and the two spectra take the room the cartoons leave
+    ax.figure.layout()
+    assert ax.rect[3] > 0.5 * ax.figure.height
     # without a mirror, the figure is the one drawn before: upper half only
     _, alone = plot_annotated_spectrum('VQPFN*H3N4F1*VTQGK', list(hcd), list(hcd.values()), charge = 2, mass_threshold_ppm = 10, fragmentation_method = 'HCD', draw_glycans = False)
     assert alone.get_ylim() == (0, 104) and alone.mirror_labels == []
+    # the title is the caller's where given, and '' leaves it out, in every palette the figure is drawn again in
+    for title in (None, 'My spectrum', ''):
+        _, titled = plot_annotated_spectrum('VQPFN*H3N4F1*VTQGK', list(hcd), list(hcd.values()), charge = 2, mass_threshold_ppm = 10, fragmentation_method = 'HCD', draw_glycans = False, title = title)
+        said = {a.get('s') for fig in (titled.figure, titled.figure.in_palette('aura')) for axes in fig.axes for a in axes.artists if a['kind'] == 'text'}
+        assert any(str(s).startswith('Annotated MS') for s in said) is (title is None) and ('My spectrum' in said) is (title == 'My spectrum') and '' not in said
 
 
 def test_colored_peaks_are_named():
@@ -372,6 +388,27 @@ def test_z_ions_are_radicals():
     draw_peptide_ladder('VQPFNVTQGK', {1.0: {'Domon-Costello nomenclatures': [[['y_3', 'z_3', 'z+1_3']]]}, 2.0: {'Domon-Costello nomenclatures': [[['c_2', 'c-1_2']]]}}, [4], ax = ax)
     texts = {art['s'] for art in ax.artists if art['kind'] == 'text'}
     assert 'y3/z\u20223/z\u20223+1' in texts and 'c2/c2-1' in texts
+
+
+def test_a_peaks_label_drawing_and_leader_carry_its_name():
+    # in an interactive SVG a peak lights up with its label, cartoon, loss, and leader, in either half of a mirror, whatever they read or draw
+    from candycrunch.analysis import plot_annotated_spectrum
+    hcd = {126.055: 30.0, 138.055: 80.0, 144.0655: 25.0, 168.0655: 40.0, 186.0761: 60.0, 204.0867: 100.0, 366.1395: 50.0, 500.0: 90.0}
+    for structure, mirrored in (('VQPFN*H3N4F1*VTQGK', True), ('VQPFN*H3N4F1*VTQGK', False), ('Neu5Ac(a2-3)Gal(b1-3)[Neu5Ac(a2-6)]GalNAc', False)):
+        kwargs = {'mirror': {'mzs': list(hcd), 'intensities': list(hcd.values())}} if mirrored else {}
+        _, ax = plot_annotated_spectrum(structure, list(hcd), list(hcd.values()), charge = 2, mass_threshold = 0.02, mz_labels = structure.startswith('Neu'), **kwargs)
+        sticks = [a for a in ax.artists if a['kind'] == 'vsegs']
+        name_at = [dict(zip(a['x'].tolist(), a['names'])) for a in sticks[:1 + mirrored]]
+        marks = [a for a in ax.artists if a['kind'] in ('text', 'line')]
+        at_peaks = [a for a in marks if not a['frac'] and not a.get('yfrac')]
+        for a in at_peaks:
+            # an unannotated peak's label gives its m/z, which names nothing, and neither does its leader
+            name = name_at[int(np.ravel(a['y'])[0] < 0)][np.ravel(a['x'])[0]]
+            assert a['names'] == (None if name is None else (name, ))
+        # cartoons in the band above the axes, with their losses and leaders, name the peaks they stand for
+        above = [a for a in marks if a.get('yfrac') or a['kind'] == 'line' and a['frac']]
+        assert all(a['names'] and set(a['names']) <= set(name_at[0].values()) for a in above)
+        assert {name for a in at_peaks + above for name in a['names'] or ()} == {name for a in sticks[1 + mirrored:] for name in a['names']} != set()
 
 
 def test_spectrum_names_what_the_ladder_shows_and_draws_compositions():

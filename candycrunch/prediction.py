@@ -1681,11 +1681,15 @@ def ion_trace(ms1, mz, rt, half_width = 0.75, ppm = 7.0):
     rts, mzs, ints, offsets = ms1
     first, last = np.searchsorted(rts, rt - half_width), np.searchsorted(rts, rt + half_width)
     out = np.zeros(max(last - first, 0))
-    for n, scan in enumerate(range(first, last)):
-        scan_mz = mzs[offsets[scan]:offsets[scan + 1]]
-        lo, hi = np.searchsorted(scan_mz, mz * (1 - ppm * 1e-6)), np.searchsorted(scan_mz, mz * (1 + ppm * 1e-6), side = 'right')
+    # The window's lower end and the first value above its upper end, each as the lowest m/z of the scans' precision at or above it: numpy copies a scan it searches in another precision
+    window = np.array([mz * (1 - ppm * 1e-6), np.nextafter(mz * (1 + ppm * 1e-6), np.inf)])
+    bounds = window.astype(mzs.dtype)
+    bounds = np.where(bounds < window, np.nextafter(bounds, np.inf), bounds)
+    edges = offsets[first:last + 1].tolist()
+    for n in range(len(out)):
+        lo, hi = mzs[edges[n]:edges[n + 1]].searchsorted(bounds)
         if hi > lo:
-            out[n] = ints[offsets[scan]:offsets[scan + 1]][lo:hi].max()
+            out[n] = ints[edges[n] + lo:edges[n] + hi].max()
     return out
 
 
@@ -1948,6 +1952,78 @@ def fit_rt_drift(rts, diffs, acidic = None):
     coefs = iter(beta[1:])
     return (float(beta[0]), float(next(coefs)) if use_rt else 0.0, float(next(coefs)) if use_acid else 0.0, rts.min(), rts.max(), n_acid.max(),
             float(np.median(np.abs(resid))))
+
+
+def fit_rt_drift_to_peaks(run, references, start = None, tolerance = 0.15):
+    """how a run's retention times drift against other runs, from all peaks of the masses they share instead of a few analytes named alike and found once in both,
+    which isomers and anomers pair wrongly (a run of unreduced N-glycans 0.5 min early came out 0.9 min early, another 3 min late). Peaks of one mass match by RT
+    and by the share of the mass's abundance each holds, as a shift by the distance between two isomers puts the large peak of one run on the small one of the other\n
+    | Arguments:
+    | :-
+    | run (tuple): the run's peaks as arrays (mass label, RT, share of the mass's abundance, acidic residues)
+    | references (list): the peaks of each other run as such a tuple, on one clock; peaks of a mass less than 0.1 min from the next are one, their shares averaged over the runs
+    | start (tuple): model of fit_rt_drift to start from, beside no drift and shifts up to 30 min, also with up to 2 min per acidic residue; default:None
+    | tolerance (float): SD in minutes of matching peaks' RT difference; default:0.15\n
+    | Returns:
+    | :-
+    | Returns a model of fit_rt_drift for rt_drift: the one under which most peaks lie on their counterpart, if they do for at least 5 masses and 1.2 times as well as
+    | the best one for references with their masses mixed up (which 1% of such references pass themselves); else start
+    """
+    masses, rts, shares, acidic = run
+    ref_masses, ref_rts, ref_shares = (np.concatenate([r[k] for r in references]) for k in range(3))
+    order = np.lexsort((ref_rts, ref_masses))
+    ref_masses, ref_rts, ref_shares = ref_masses[order], ref_rts[order], ref_shares[order] / len(references)
+    first = np.r_[True, (np.diff(ref_masses) != 0) | (np.diff(ref_rts) > 0.1)]
+    peak = np.cumsum(first) - 1
+    pooled = np.bincount(peak, ref_shares)
+    ref_masses, ref_rts = ref_masses[first], np.bincount(peak, ref_shares * ref_rts) / np.maximum(pooled, 1e-12)
+    if len(np.intersect1d(masses, ref_masses)) < 5:
+        return start
+
+    def best_model(ref_masses, start):
+        # The model with the best score (each pair of peaks counts by the shares of both and by their distance under the model), its score and the masses it matches
+        i, j = np.nonzero(masses[:, None] == ref_masses[None, :])
+        x, acid, diffs, weights = rts[i], acidic[i], ref_rts[j] - rts[i], np.sqrt(shares[i] * pooled[j])
+        score = lambda model: float((weights * np.exp(-0.5 * ((diffs - rt_drift(model, x, acid)) / tolerance) ** 2)).sum())
+        # Shifts of -30 to 30 min in steps of 0.05: the best, the best more than 0.3 min from it, and the best with a drift per acidic residue on top (that of sialylated
+        # glycans between two columns or batches can be 1.6 min per residue where neutral glycans move 0.3), which has to win by 5%
+        kernel, found = np.exp(-0.5 * (np.arange(-15, 16) * 0.05 / tolerance) ** 2), []
+        for c in np.r_[0, np.arange(2, 11) * 0.2, np.arange(-10, -1) * 0.2] if np.ptp(acid) > 0 else (0.0,):
+            steps = np.round((diffs - c * acid) / 0.05).astype(int) + 615
+            inside = (steps >= 0) & (steps < 1231)
+            votes = np.convolve(np.bincount(steps[inside], weights[inside], minlength = 1231), kernel, mode = 'valid')
+            found.append((votes.max(), np.argmax(votes), c))
+            if c == 0:
+                votes[max(found[0][1] - 6, 0):found[0][1] + 7] = -1
+                found.append((votes.max(), np.argmax(votes), c))
+        starts = [(0.0, 0.0, 1)] + [((k - 600) * 0.05, c, 1 if c == 0 else 1.05) for _, k, c in found[:2] + sorted(found[2:], key = lambda f: -f[0])[:1]]
+        best, best_score = None, -1.0
+        for origin, margin in ([(start, 1)] if start is not None else []) + [((float(shift), 0.0, float(c), float(rts.min()), float(rts.max()), float(acidic.max()), tolerance), margin)
+                                                                            for shift, c, margin in starts]:
+            model = origin
+            # Each peak's best counterpart in a window narrowing from 1 to 0.2 min, and the drift refitted to these pairs
+            for window in np.geomspace(1.0, 0.2, 3):
+                left = diffs - rt_drift(model, x, acid)
+                value = np.where(np.abs(left) <= window, weights * np.exp(-0.5 * (left / window) ** 2), 0)
+                ranked = np.lexsort((-value, i))
+                pairs = ranked[np.r_[True, i[ranked][1:] != i[ranked][:-1]]]
+                pairs = pairs[value[pairs] > 0]
+                fitted = fit_rt_drift(x[pairs], diffs[pairs], acid[pairs]) if len(pairs) >= 5 else None
+                if fitted is None:
+                    break
+                model = fitted
+            for candidate in (origin, model):
+                if (s := score(candidate) / margin) > best_score + 1e-9:
+                    best, best_score = candidate, s
+        return best, best_score, len(np.unique(masses[i][(np.abs(diffs - rt_drift(best, x, acid)) <= 2 * tolerance) & (weights >= 0.3)]))
+
+    model, model_score, matched = best_model(ref_masses, start)
+    # (each mass with the peaks of the one eluting next, and of the one two before it)
+    names, name = np.unique(ref_masses, return_inverse = True)
+    by_rt = np.argsort([np.median(ref_rts[name == k]) for k in range(len(names))], kind = 'stable')
+    place = np.argsort(by_rt)[name]
+    chance = max(best_model(names[by_rt[(place + k) % len(names)]], None)[1] for k in (1, -2))
+    return model if matched >= 5 and model_score >= 1.2 * chance else start
 
 
 def transfer_features(ms1, target_mzs, rt_centers, charges, formulas, apex_tolerance = 0.15, mz_calibration = None, min_dotp = 0.9, isotopes = 3, other_charges = None,
@@ -5524,9 +5600,39 @@ def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_cl
     return pd.concat([df_out, df_variant]) if len(df_variant) else df_out
 
 
+def settled_linkages(glycan, isomers, sure = 0.6):
+    """A structure with its open sialic acid linkages (a2-3/6) set where the model's own candidates for the spectrum agree on one, one after the other, the clearest first\n
+   | Arguments:
+   | :-
+   | glycan (string): glycan in IUPAC-condensed nomenclature
+   | isomers (list): the (structure, probability) candidates of its row
+   | sure (float): share that the candidates agreeing on all positions set need to hold, of those that are more specific versions of the structure; default:0.6\n
+   | Returns:
+   | :-
+   | Returns the structure; sialic acids on which no candidate or too few of them agree stay open, and so do all other linkages: for Fuc(a1-3/4) and
+   | Gal(b1-3/4) the candidates name the common form also where the rare one is true (Lewis a, type 1), and for the arms (Man(a1-3/6)) they are wrong too often
+   """
+    votes = {g: p for g, p in isomers if p > 0 and compare_glycans(glycan, g, subsumes = True) and not compare_glycans(g, glycan, subsumes = True)}
+    parts, total = re.split(r'(?<=\()([^()]+)(?=\))', glycan), sum(votes.values())
+    while votes:
+        held = {}
+        for i in range(1, len(parts), 2):
+            bond, _, positions = parts[i].rpartition('-')
+            if bond == 'a2' and '/' in positions:
+                for p in positions.split('/'):
+                    version = ''.join(parts[:i] + [f'{bond}-{p}'] + parts[i + 1:])
+                    held[i, f'{bond}-{p}'] = sum(v for g, v in votes.items() if compare_glycans(version, g, subsumes = True))
+        best = max(held, key = held.get, default = None)
+        if best is None or held[best] < sure * total:
+            break
+        parts[best[0]] = best[1]
+    settled = ''.join(parts)
+    return settled if settled == glycan else canonicalize_iupac(settled)
+
+
 def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_thresh, rt_diff,
                          sample_prep = 'underivatized', glycan_class = 'O', mass_tolerance = 0.5, ms1 = None, accurate_ms1 = False,
-                         sialic_derivatization = None, n_jobs = 1, ms1_ppm_floor = 3.0, ion_trap = False, xic_details = False, run_anion = None):
+                         sialic_derivatization = None, n_jobs = 1, ms1_ppm_floor = 3.0, ion_trap = False, xic_details = False, run_anion = None, allowed = None):
     """Cleans up incorrect structure predictions, quantifies, and formats dataframe\n
     | Arguments:
     | :-
@@ -5551,7 +5657,8 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
     | xic_details (bool): whether to add the columns xic (per row the MS1 integrations its abundance sums: extract_xic_areas' details of its own ion and
     |                     of the rows folded into it; empty without MS1) and confidence_terms (how its confidence is built, see calibrated_confidence); default:False
     | run_anion (string or bool): the anion whose adduct ions count for each peak's abundance, False for none; default:None (with MS1 in negative mode, the anion the run's
-    |                             major neutral glycans show, if any)\n
+    |                             major neutral glycans show, if any)
+    | allowed (function): the listed structures a structure may be reported as, for a run on the user's glycan list alone (listed_glycans); default:None (any)\n
     | Returns:
     | :-
     | Returns a tuple of (dataframe of corrected predictions with unnormalized rel_abundance and the calibrated confidence of each structure, list of spectra)
@@ -6409,14 +6516,22 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
             if df_out['reducing_end'].iloc[top] == 'glycosylaminitol' and sum(df_out['num_spectra'].iloc[i] for i in rows) >= 10:
                 unlabelled[top] = False
                 own = np.append(own, top)
+        amounts = df_out['rel_abundance'].to_numpy(dtype = float, copy = True)
         for i in np.flatnonzero(unlabelled & np.array([isinstance(g, str) for g in top1], dtype = bool)):
             same = [j for j in own if top1[j] == top1[i] and abs(rts[j] - rts[i]) <= 5] or [j for j in own if comps[j] == comps[i]]
             t = min(same, key = lambda j: abs(rts[j] - rts[i]), default = None)
+            # (with accurate survey scans, one stronger than the isomer of its name is that of the nearer isomer strong enough to be its source: a few
+            # fragments decide between the names)
+            near = min([j for j in own if comps[j] == comps[i]], key = lambda j: abs(rts[j] - rts[i]), default = None)
+            if accurate_ms1 and t is not None and amounts[t] < amounts[i] <= amounts[near]:
+                t = near
             if t is not None:
                 for col in ('rel_abundance', 'num_spectra'):
                     df_out.iloc[t, df_out.columns.get_loc(col)] += df_out[col].iloc[i]
-                for col in ('xic', 'scans'):
-                    df_out.iat[t, df_out.columns.get_loc(col)] = df_out[col].iloc[t] + df_out[col].iloc[i]
+                # (each integration of a side product keeps its reducing end's name, as it peaks at another RT and m/z than the glycan it counts for)
+                end = df_out['reducing_end'].iloc[i]
+                df_out.iat[t, df_out.columns.get_loc('xic')] = df_out['xic'].iloc[t] + [{**d, 'end': end} if isinstance(end, str) else d for d in df_out['xic'].iloc[i]]
+                df_out.iat[t, df_out.columns.get_loc('scans')] = df_out['scans'].iloc[t] + df_out['scans'].iloc[i]
         df_out.index = pd.Index(df_out.index.values + df_out['re_offset'].values / np.abs(df_out['charge'].values), name = df_out.index.name)
         df_out = df_out[~unlabelled]
     # With accurate survey scans, where a parent's peak separates from its substructure's the substructure holds a few percent of the parent at the parent's apex,
@@ -6447,7 +6562,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
     # The model's vocabulary holds hedged structures beside the structures each stands for, as the ground truths it learned from hedge isomers their
     # spectra could not tell apart. A reported structure with floating parts ({Fuc(a1-3/6)}..., {GlcNAc(b1-4/6)}...) leaves open where a residue sits,
     # which fragments tell (core or antenna Fuc, bisecting or antenna GlcNAc), and names one of its placements: the most likely full placement of it
-    # among the row's predictions takes its place, with the hedge's probability added. A hedged linkage (a2-3/6) stays, as fragments rarely tell those,
+    # among the row's predictions takes its place, with the hedge's probability added. A hedged linkage (a2-3/6) stays here, as fragments rarely tell those,
     # and so does a hedge none of whose placements the model names. A hedge of no class the run was set up for, such as Neu5Ac(a2-3)Gal(b1-3/4)HexNAc
     # (sialyl T or a sialyl LacNAc alditol), gives way in the same way where its most likely placement is of the run's classes (sialyl T in an O-glycan
     # run), as the release decides the reducing end the hedge leaves open. Only here, after every step that takes rows of one structure for copies of one
@@ -6462,6 +6577,21 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         resolved.append((top1, preds))
     if resolved:
         df_out['top1_pred'], df_out['predictions'] = [r[0] for r in resolved], [r[1] for r in resolved]
+    # A sialic acid linkage that is still open (a2-3/6) is set where the row's own candidates agree on one (settled_linkages) and else stays open: which form is
+    # more common says nothing about the sample. The open structure stays among the predictions. (Floating parts and open reducing ends are up to the step above)
+    settled = [settled_linkages(g, isomers) if isinstance(g, str) and isinstance(isomers, list) and re.search(r'\(a2-\d/', g) and not re.search(r'\{|\bHex(NAc)?$', g) else g
+               for g, isomers in zip(df_out['top1_pred'], df_out['isomers'] if 'isomers' in df_out.columns else df_out['predictions'])]
+    settled = [g if not isinstance(g, str) or g == top1 or ((allowed is None or allowed(g) == [g]) and (sialic_derivatization is None or fit_sialic_linkages(g, comp) == g)) else top1
+               for g, top1, comp in zip(settled, df_out['top1_pred'], df_out['composition'])]
+    changed = [(top1, g, rt) for top1, g, rt in zip(df_out['top1_pred'], settled, df_out['RT']) if isinstance(g, str) and g != top1]
+    if changed:
+        df_out['predictions'] = [[(g, round(min(sum(p[1] for p in preds if len(p) > 1 and compare_glycans(g, p[0])), 1.0), 4))] + [p for p in preds if p[0] != g] if isinstance(g, str) and g != top1 else preds
+                                 for g, top1, preds in zip(settled, df_out['top1_pred'], df_out['predictions'])]
+        df_out['top1_pred'] = settled
+        if 'notes' in df_out.columns:
+            # (a note on a co-eluting parent names it as its row does now)
+            named = [min([c for c in changed if isinstance(note, str) and f' {c[0]} ' in note], key = lambda c: abs(c[2] - rt), default = None) for note, rt in zip(df_out['notes'], df_out['RT'])]
+            df_out['notes'] = [note.replace(f' {c[0]} ', f' {c[1]} ') if c else note for note, c in zip(df_out['notes'], named)]
     # Map GlyTouCan IDs of the structure reported, which can differ from the first candidate
     df_out["GlyTouCan_ID"] = [glytoucan_mapping.get(g, '') if isinstance(g, str) else '' for g in df_out['top1_pred']]
     if 'reducing_end' in df_out.columns:
@@ -6500,7 +6630,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
         df_out.loc[~insource, 'confidence'] = confidence
         terms = iter(terms)
         df_out['confidence_terms'] = [t if s else next(terms) for s, t in zip(insource, df_out['confidence_terms'])]
-    df_out = df_out.drop(columns = ['annotation_score', 'evidence', 'member_readings'], errors = 'ignore')
+    df_out = df_out.drop(columns = ['annotation_score', 'evidence', 'member_readings', 'isomers'], errors = 'ignore')
     if 're_offset' in df_out.columns:
         df_out = df_out.drop(columns = ['re_offset', 'unlabelled'] + (['reducing_end'] if df_out['reducing_end'].isna().all() else []))
     if len(df_out) and (df_out['rel_abundance'] == 0).all():
@@ -7202,7 +7332,8 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
    | Returns:
    | :-
    | Returns dataframe of predictions for spectra in file, with the calibrated confidence of each row's structure (confidence: the probability that it is
-   | the peak's glycan, as written; see calibrated_confidence), its abundance (MS1 peak area, else precursor intensity) and rel_abundance (as % of the
+   | the peak's glycan, as written; see calibrated_confidence), with sialic acid linkages the model leaves open (a2-3/6) set where its candidates for the
+   | spectrum agree and open elsewhere, its abundance (MS1 peak area, else precursor intensity) and rel_abundance (as % of the
    | run's glycans), and the scans of its MS2 spectra (scans, as the file numbers them, msconvert's native IDs where not a number); if spectra=True, a tuple of (dataframe, list of its MS2 spectra) with the columns xic (the
    | MS1 integrations each row's abundance sums, see finalise_predictions) and confidence_terms (how each confidence is built), and files with MS3 spectra
    | then also have a column ms3 (list of (isolated MS2 fragment m/z, MS3 peak dictionary) per row); with return_inputs, the dataframe of model inputs,
@@ -8413,7 +8544,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         df_out = df_out.assign(scans = [list(s) if isinstance(s, list) else [] for s in df_out['member_scans']])
     df_out = df_out[
         ['predictions', 'composition', 'num_spectra', 'charge', 'RT', 'peak_d', 'annotation_score', 'rel_abundance',
-         'top_fragments'] + [c for c in ('ms3', 'precursor_charge', 'rt_range', 'member_readings', 'scans') if c in df_out.columns]]
+         'top_fragments', 'isomers'] + [c for c in ('ms3', 'precursor_charge', 'rt_range', 'member_readings', 'scans') if c in df_out.columns]]
     off_mass = set()
     if not df_out.empty:
         # Deduplicate identical predictions for different spectra
@@ -8611,7 +8742,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # MS2 spectra without a single glycan peak mostly mean settings that do not fit the run, which would otherwise end in an empty table without a word
         print(f"WARNING: none of the {len(loaded_file)} MS2 spectra of {os.path.basename(spectra_filepath)} in its RT range gave a glycan peak; check that the "
               f"settings fit the run (glycan class, reducing end, sample_prep, ion mode, ppm_thresh).")
-        df_out = df_out.drop(columns = ['annotation_score', 'evidence', 'member_readings'], errors = 'ignore')
+        df_out = df_out.drop(columns = ['annotation_score', 'evidence', 'member_readings', 'isomers'], errors = 'ignore')
         df_out.insert(0, 'top1_pred', [])
         df_out.insert(1, 'confidence', [])
         df_out['ppm_error'] = []
@@ -8635,7 +8766,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                                                ppm_thresh, rt_diff, sample_prep = sample_prep,
                                                glycan_class = glycan_class, mass_tolerance = mass_tolerance, ms1 = ms1,
                                                accurate_ms1 = accurate_ms1, sialic_derivatization = sialic_derivatization, n_jobs = n_jobs,
-                                               ms1_ppm_floor = ms1_ppm_floor, ion_trap = trap in ('linear', 'amazon'), xic_details = spectra, run_anion = run_anion)
+                                               ms1_ppm_floor = ms1_ppm_floor, ion_trap = trap in ('linear', 'amazon'), xic_details = spectra, run_anion = run_anion, allowed = allowed)
     if df_out.attrs.get('run_anion') and not run_anion:
         print(f"{os.path.basename(spectra_filepath)}: neutral glycans ionize largely as {df_out.attrs['run_anion']} adducts ({df_out.attrs['anion_shares'][df_out.attrs['run_anion']]:.2f} of the signal of their own ions), whose ions count for their abundances.")
     report_main_adduct(os.path.basename(spectra_filepath), [df_out])
@@ -8670,7 +8801,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                 df_pair, spectra_pair = finalise_predictions(df_pair, False, mode, modification, mass_tag, ppm_thresh, rt_diff, sample_prep = sample_prep,
                                                              glycan_class = glycan_class, mass_tolerance = mass_tolerance, ms1 = ms1, accurate_ms1 = accurate_ms1,
                                                              sialic_derivatization = sialic_derivatization, n_jobs = n_jobs, ms1_ppm_floor = ms1_ppm_floor,
-                                                             ion_trap = trap in ('linear', 'amazon'), xic_details = spectra, run_anion = df_out.attrs.get('run_anion') or False)
+                                                             ion_trap = trap in ('linear', 'amazon'), xic_details = spectra, run_anion = df_out.attrs.get('run_anion') or False, allowed = allowed)
                 neutral = lambda mz, z: np.abs(z) * mz - (np.abs(z) - 1) * multiplier * PROTON_MASS
                 own_n, own_rt = neutral(df_out.index.values, df_out['charge'].values), df_out['RT'].values
                 # With accurate survey scans, the few rows of the other class cannot show the run's calibration, so finalize judged them at ppm_thresh
@@ -9001,6 +9132,32 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         return {mz: round(float(np.median(cluster)), 4) for cluster in mz_clusters for mz in cluster}
 
     all_ms2['mass_label'] = all_ms2.index.map(mass_labels(all_ms2.index.values))
+    def ms1_maxima(rows):
+        # Per row the MS1 maximum its area is integrated around and the other maxima its run resolves from it, at the file's own RTs, where the survey scans are accurate
+        peaks, labels = [None] * len(rows), rows['condition_label'].to_numpy(dtype = object)
+        for file_label in dict.fromkeys(labels):
+            if not accurate_ms1s[file_label] or not ms1_paths[file_label]:
+                continue
+            at, details = np.flatnonzero(labels == file_label), []
+            with np.load(ms1_paths[file_label]) as ms1_file:
+                extract_xic_areas((ms1_file['rts'], ms1_file['mzs'], ms1_file['ints'], ms1_file['offsets']), rows.index.values[at], rows['RT'].values[at],
+                                  charges = rows['charge'].values[at], mz_tolerance = mass_tolerance, details = details)
+            for k, d in zip(at, details):
+                times, apex = d['times'].astype(float), d['apex']
+                if apex < 0 or len(times) < 5:
+                    continue
+                # (smoothed as extract_xic_areas smooths; another maximum counts from a twentieth of the row's own, past a valley below 0.7 of the lower of the
+                # two, as one_ms1_peak parts them)
+                steps = np.diff(times)
+                sigma = max(0.7, 0.05 / np.median(steps[steps > 0])) if (steps > 0).any() else 0.7
+                kernel = np.exp(-0.5 * (np.arange(-int(3 * sigma), int(3 * sigma) + 1) / sigma) ** 2)
+                trace = np.convolve(np.pad(np.clip(d['trace'].astype(float) - d['baseline'], 0, None), len(kernel) // 2, mode = 'edge'), kernel / kernel.sum(), mode = 'valid')
+                tops = np.flatnonzero((trace[1:-1] >= trace[:-2]) & (trace[1:-1] > trace[2:])) + 1
+                tops = [i for i in tops if trace[i] >= 0.05 * trace[apex] and trace[min(i, apex):max(i, apex) + 1].min() < 0.7 * min(trace[i], trace[apex])]
+                peaks[k] = (times[apex], times[tops])
+        return rows.assign(ms1_peaks = peaks)
+
+    all_ms2 = ms1_maxima(all_ms2)
     # Retention time alignment (as LaCyTools and GlycReSoft align runs on analytes they share): a file's drift towards the file with the most predicted rows
     # comes from anchor peaks, a mass_label and first prediction found exactly once in both files. On PGC it can grow with retention time and with every
     # charged residue (sialic acids, sulfates, phosphates), so with at least 10 anchors it is a + b * RT + c * acidic residues (robust least squares; each
@@ -9022,6 +9179,25 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                 rt_shift[file_label] = model
             elif len(diffs) >= 3:
                 scattered.add(file_label)
+        # Files with accurate survey scans are then aligned on the peaks of all masses they share, which outnumber those anchors severalfold: first to the reference,
+        # then to the peaks of all other files on its clock (each peak's share averaged over them), as one run lacks many glycans of the others
+        tables = {}
+        for file_label in non_empty:
+            if accurate_ms1s[file_label] and ms1_paths[file_label]:
+                rows = all_ms2[all_ms2['condition_label'] == file_label]
+                # (rows of one mass less than 0.05 min apart are one peak, the most abundant row's)
+                peaks = pd.DataFrame({'mass': rows['mass_label'].values, 'rt': [p[0] if p else rt for p, rt in zip(rows['ms1_peaks'], rows['RT'])],
+                                      'amount': rows['rel_abundance'].fillna(0).values, 'acidic': [acidic_count(c) for c in rows['composition']]}).astype(float).sort_values(['mass', 'rt'])
+                peaks['peak'] = ((peaks['mass'].diff() != 0) | (peaks['rt'].diff() > 0.05)).cumsum()
+                peaks = peaks.sort_values('amount', kind = 'stable').drop_duplicates('peak', keep = 'last')
+                by_mass = peaks.groupby('mass')['amount']
+                share = (peaks['amount'] / by_mass.transform('sum')).fillna(1 / by_mass.transform('size'))
+                tables[file_label] = tuple(x.to_numpy() for x in (peaks['mass'], peaks['rt'], share, peaks['acidic']))
+        for others in (False, True) if ref in tables else ():
+            clock = {k: (m, t + rt_drift(rt_shift[k], t, a) if k in rt_shift else t, s) for k, (m, t, s, a) in tables.items()}
+            fitted = {k: fit_rt_drift_to_peaks(peaks, [v for o, v in clock.items() if o != k] if others else [clock[ref]], rt_shift.get(k)) for k, peaks in tables.items() if k != ref}
+            rt_shift.update({k: v for k, v in fitted.items() if v is not None})
+        scattered -= set(rt_shift)
         if rt_shift:
             mid = np.median(keyed['RT'])
             print(f"Retention times aligned to {ref}: " + ', '.join(f"{k} {a + b * mid:+.2f} min" + (f" ({b:+.3f}/min, {c:+.2f} per acidic residue)" if b or c else '')
@@ -9044,10 +9220,19 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             t = rts - drift(t, [label] * len(t), comps)
         return t
 
+    def aligned_rows(rows):
+        # The rows (with their ms1_maxima) at their RT on the reference's clock, their own kept in RT_own, and so their maxima: isomers a few tenths of a minute apart
+        # lie within intra_cat_thresh, and by RT alone a group took the peak of one isomer in some runs and of its neighbor in others, wherever each run's MS2 fell, so
+        # one feature compared two isomers across runs
+        shift = drift(rows['RT'], rows['condition_label'], rows['composition'])
+        return rows.assign(RT = rows['RT'] + shift, RT_own = rows['RT'], ms1_peaks = [(p[0] + s, p[1] + s) if p else None for p, s in zip(rows['ms1_peaks'], shift)],
+                           ms1_peak = [p[0] if p else np.nan for p in rows['ms1_peaks']])
+
     # Cross-file harmonization: resolve variant predictions, link DDA gaps
-    assigned_cats = assign_categories(all_ms2.assign(RT = all_ms2['RT'] + drift(all_ms2['RT'], all_ms2['condition_label'], all_ms2['composition']), RT_own = all_ms2['RT']),
-                                      intra_cat_thresh = intra_cat_thresh)
+    assigned_cats = assign_categories(aligned_rows(all_ms2), intra_cat_thresh = intra_cat_thresh)
     assigned_cats['RT'] = assigned_cats.pop('RT_own')
+    isomer_peaks = [assigned_cats[['condition_label', 'mass_label', 'category_label', 'RT', 'ms1_peak']].assign(ms1_peaks = assigned_cats.pop('ms1_peaks'))]
+    assigned_cats = assigned_cats.drop(columns = 'ms1_peak')
     # (each row's own first prediction, by which augment_predictions judges delayed copies within its file: filter_delayed_rts)
     assigned_cats['own_pred'] = [p[0] if p else None for p in assigned_cats['predictions']]
     smoothed_category_predictions = assign_modal_category_prediction(assigned_cats)
@@ -9111,7 +9296,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                                     glycan_class = glycan_class, mass_tolerance = mass_tolerance,
                                     ms1 = ms1, accurate_ms1 = accurate_ms1s[file_label],
                                     sialic_derivatization = sialic_derivatization, n_jobs = n_jobs,
-                                    ms1_ppm_floor = ms1_ppm_floors[file_label], ion_trap = ion_traps[file_label], xic_details = spectra, run_anion = run_anion)
+                                    ms1_ppm_floor = ms1_ppm_floors[file_label], ion_trap = ion_traps[file_label], xic_details = spectra, run_anion = run_anion, allowed = allowed)
 
     for file_label in file_labels:
         file_mode = file_modes[file_label]
@@ -9176,13 +9361,14 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         if pair_rows:
             pair_rows = concat_files(pair_rows)
             pair_rows['mass_label'] = pair_rows.index.map(mass_labels(pair_rows.index.values))
-            pair_cats = assign_categories(pair_rows.assign(RT = pair_rows['RT'] + drift(pair_rows['RT'], pair_rows['condition_label'], pair_rows['composition']), RT_own = pair_rows['RT']),
-                                          intra_cat_thresh = intra_cat_thresh)
+            pair_cats = assign_categories(aligned_rows(ms1_maxima(pair_rows)), intra_cat_thresh = intra_cat_thresh)
             pair_cats['RT'] = pair_cats.pop('RT_own')
             # (their isomer groups are numbered after the own ones and those of an earlier pass, so no group mixes them)
             next_cat = int(assigned_cats['category_label'].max()) + 1 if next_cat is None else next_cat
             pair_cats['category_label'] += next_cat
             next_cat = int(pair_cats['category_label'].max()) + 1
+            isomer_peaks.append(pair_cats[['condition_label', 'mass_label', 'category_label', 'RT', 'ms1_peak']].assign(ms1_peaks = pair_cats.pop('ms1_peaks')))
+            pair_cats = pair_cats.drop(columns = 'ms1_peak')
             pair_cats = filter_top_n_isomers(assign_modal_category_prediction(pair_cats), top_n = top_n_isomers, rt_diff = rt_diff)
             neutral = lambda mz, z, file_mode: np.abs(z) * mz - (np.abs(z) - 1) * (-1 if file_mode == 'negative' else 1) * PROTON_MASS
             for file_label, df_pair in pair_cats.groupby('condition_label', sort = False):
@@ -9203,7 +9389,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                 df_pair, spectra_pair = finalise_predictions(df_pair, False, file_mode, modification, mass_tag, ppm_thresh, rt_diff, sample_prep = sample_prep,
                                                              glycan_class = glycan_class, mass_tolerance = mass_tolerance, ms1 = ms1, accurate_ms1 = accurate_ms1s[file_label],
                                                              sialic_derivatization = sialic_derivatization, n_jobs = n_jobs, ms1_ppm_floor = ms1_ppm_floors[file_label],
-                                                             ion_trap = ion_traps[file_label], xic_details = spectra, run_anion = batch_anion if file_mode == 'negative' else False)
+                                                             ion_trap = ion_traps[file_label], xic_details = spectra, run_anion = batch_anion if file_mode == 'negative' else False, allowed = allowed)
                 df_out, spectra_out = inference_dfs[file_label]
                 own_n, own_rt = neutral(df_out.index.values, df_out['charge'].values, file_mode), df_out['RT'].values
                 # (as in wrap_inference: with accurate survey scans, a file's few rows of the other class stay within the largest error of its own rows)
@@ -9238,17 +9424,26 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         present_in = ('condition_label', set)
     ).reset_index() if finalized else pd.DataFrame(columns = ['present_in', 'repr_confidence'])
     master = master.assign(n_files = master['present_in'].map(len), n_peaks = 1, peak_window = intra_cat_thresh)
+    # Isomer groups whose rows sit on neighboring MS1 peaks (rows_apart), each with the peaks of the groups it is apart from: they are gap-filled at the
+    # median of their rows' MS1 maxima and within half the way to the nearest of those, and never merged below
+    isomer_peaks, neighbors, peak_rts = pd.concat(isomer_peaks), defaultdict(dict), {}
+    for m, x in isomer_peaks.groupby('mass_label', sort = False):
+        cats = x['category_label'].values
+        if len(np.unique(cats)) > 1 and (apart := rows_apart(list(x['ms1_peaks']), x['condition_label'])).any():
+            centers = {c: float(np.nanmedian([p[0] if isinstance(p, tuple) else np.nan for p in x['ms1_peaks'][cats == c]])) for c in np.unique(cats[apart.any(axis = 1)])}
+            for i, j in zip(*np.nonzero(apart)):
+                if cats[i] != cats[j]:
+                    neighbors[(m, cats[i])][(m, cats[j])], peak_rts[(m, cats[i])] = centers[cats[j]], centers[cats[i]]
     # An isomer group holds one peak per file, but a file whose survey scans resolve isomers (not ion-trap MS2, as in co_elute below) keeps two rows of one
     # structure apart where the trace between them falls (finalise_predictions), and the group then holds both. For files with accurate survey scans each such
     # peak is gap-filled on its own: at the RT of the file reporting the most of them, missing from the files without a row nearest to it, and searched within
     # half the way to its neighbors (one entry per group, at the median RT, gave a file without MS2 for the group one of the peaks, and a file reporting one
     # of them none of the others)
-    peak_master = master
+    peak_master, peaks = master, {}
     resolving = {k for k in file_labels if accurate_ms1s[k] and not ion_traps[k] and ms1_paths[k]}
     if finalized and resolving:
         named = rows[rows['top1_pred'].notna() & rows['condition_label'].isin(resolving)]
         counts = named.groupby(['mass_label', 'category_label', 'condition_label'], observed = True).size()
-        peaks = {}
         for (m, c), n in counts[counts >= 2].groupby(level = [0, 1]):
             most = sorted(n[n == n.max()].index.get_level_values(2))[0]
             rts = np.unique(named.loc[(named['mass_label'] == m) & (named['category_label'] == c) & (named['condition_label'] == most), 'RT'].values.astype(float))
@@ -9259,12 +9454,15 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             space = np.diff(rts)
             windows = np.minimum(intra_cat_thresh, 0.5 * np.minimum(np.r_[np.inf, space], np.r_[space, np.inf]))
             peaks[(m, c)] = [(rt, set(group['condition_label'].values[nearest == k]), w) for k, (rt, w) in enumerate(zip(rts, windows))]
-        if peaks:
-            entries = []
-            for r in master.to_dict('records'):
-                key = (r['mass_label'], r['category_label'])
-                entries.extend([{**r, 'repr_rt': rt, 'present_in': files, 'n_peaks': len(peaks[key]), 'peak_window': w} for rt, files, w in peaks[key]] if key in peaks else [r])
-            peak_master = pd.DataFrame(entries, columns = master.columns)
+    if peaks or neighbors:
+        entries = []
+        for r in master.to_dict('records'):
+            key = (r['mass_label'], r['category_label'])
+            # (no less than the 0.15 min within which the runs' clocks agree: 0.07 min beside a group 0.14 min away missed a peak of up to 17% in five runs)
+            half = min([intra_cat_thresh] + [max(0.5 * abs(rt - peak_rts[key]), 0.15) for rt in neighbors[key].values()]) if key in neighbors else intra_cat_thresh
+            entries.extend([{**r, 'repr_rt': rt, 'present_in': files, 'n_peaks': len(peaks[key]), 'peak_window': min(w, half)} for rt, files, w in peaks[key]] if key in peaks else
+                           [{**r, 'repr_rt': peak_rts[key], 'n_peaks': 2, 'peak_window': half}] if key in neighbors else [r])
+        peak_master = pd.DataFrame(entries, columns = master.columns)
     for file_label, spectra_filepath in zip(file_labels, spectra_filepath_list):
         df_out, spectra_out = inference_dfs[file_label]
         file_mode = file_modes[file_label]
@@ -9319,12 +9517,15 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                                          search_window = rt_diff, isotopes = 0,
                                          mz_calibration = (0, calibration[1]) if calibration else (0, mass_tolerance))[2] if len(own) else np.zeros(0)
             floor = own_apex[own_apex > 0].min() if (own_apex > 0).any() else 0
-            own_rts = own.groupby('mass_label')['RT'].apply(np.array).to_dict()
+            own_rts, own_peaks = defaultdict(list), {}
+            for m, c, rt, peak in isomer_peaks.loc[isomer_peaks['condition_label'] == file_label, ['mass_label', 'category_label', 'RT', 'ms1_peak']].itertuples(index = False):
+                own_rts[m].append((rt, (m, c)))
+                own_peaks.setdefault((m, c), []).append(peak)
             # A glycan this file reports at another charge state already holds the area of this one (finalise_predictions adds co-eluting charge states)
             comp_rts = defaultdict(list)
-            for c, rt in zip(df_out['composition'], df_out['RT']):
+            for c, rt, m, cat in zip(df_out['composition'], df_out['RT'], df_out['mass_label'], df_out['category_label']) if len(df_out) else []:
                 if isinstance(c, dict):
-                    comp_rts[stringify_dict(c)].append(rt)
+                    comp_rts[stringify_dict(c)].append((rt, (m, cat)))
             # A gap peak k/z above a co-eluting precursor of this file at least a quarter as intense (k = 1-3, same charge) is that precursor's 13C isotope peak
             # (the gap's monoisotopic window then also holds the precursor's own M, so its apex can be twice the precursor's or more for large z = 2 glycans):
             # replacing one Neu5Ac by two dHex adds 1.02 Da, so many compositions sit there. Of the gap rows of one composition (at any charge) on one peak
@@ -9352,8 +9553,11 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
 
             for i in np.argsort(-np.nan_to_num(np.asarray(areas, dtype = float)), kind = 'stable'):
                 row, apex_rt = missing.iloc[i], apex_rts[i]
-                apart = bool(calibration) and row['n_peaks'] > 1
-                if not is_peak[i] or apex_ints[i] < floor or any(abs(r - apex_rt) <= rt_diff and not (apart and resolved(i, r, apex_rt)) for r in own_rts.get(row['mass_label'], [])):
+                apart, key = bool(calibration) and row['n_peaks'] > 1, (row['mass_label'], row['category_label'])
+                # (a row of a neighboring isomer peak stands at its trigger times, which can lie between the two peaks: its MS1 maximum tells them apart)
+                taken = lambda r, k: abs(r - apex_rt) <= rt_diff and not (apart and (min((abs(p - apex_rt) for p in own_peaks.get(k, []) if p == p), default = np.inf) > 0.1 if k in neighbors.get(key, {})
+                                                                                     else resolved(i, r, apex_rt)))
+                if not is_peak[i] or apex_ints[i] < floor or any(taken(r, k) for r, k in own_rts.get(row['mass_label'], [])):
                     continue
                 if own_classes and isinstance(row['repr_top1'], str) and not any(enforce_class(row['repr_top1'], c) for c in own_classes) and any(
                         enforce_class(row['repr_top1'], c) for c in ('N', 'O', 'free')):
@@ -9406,9 +9610,10 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                     continue
                 if isinstance(row['repr_composition'], dict):
                     ck = stringify_dict(row['repr_composition'])
-                    if any(abs(r - apex_rt) <= rt_diff and not (apart and resolved(i, r, apex_rt)) for r in comp_rts.get(ck, []) + gap_rts[ck]):
+                    if any(taken(r, k) for r, k in comp_rts.get(ck, []) + gap_rts[ck]):
                         continue
-                    gap_rts[ck].append(apex_rt)
+                    gap_rts[ck].append((apex_rt, key))
+                    own_peaks.setdefault(key, []).append(apex_rt)
                 keep[i] = True
             gaps = [{
                 'm/z': row['repr_mz'],
@@ -9529,12 +9734,13 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     for _, grp in groups[groups['top1'].notna()].groupby(['top1', groups['comp_key'].str.endswith(' in-source')]):
         kept = []
         for key, rt, files in zip(zip(grp.mass_label, grp.category_label, grp.comp_key), grp.rt, grp.files):
-            hit = next((k for k in kept if abs(k[1] - rt) <= intra_cat_thresh and not (k[2] & files)), None)
+            hit = next((k for k in kept if abs(k[1] - rt) <= intra_cat_thresh and not (k[2] & files) and not (k[3] & set(neighbors.get(key[:2], {})))), None)
             if hit:
                 hit[2].update(files)
+                hit[3].add(key[:2])
                 target[key] = hit[0]
             else:
-                kept.append([key, rt, set(files)])
+                kept.append([key, rt, set(files), {key[:2]}])
     # Then a glycan's charge states join by composition, as combine_charge_states joins them in each file: the isomer named from a z = 1 and a z = 2 spectrum
     # of one glycan can differ, and a glycan each file reports at one charge had stayed two features with complementary files (a disialylated core 2 named
     # sialyl Lewis X at z = 1 in 16 runs, sialyl Lewis A at z = 2 in 56 others, at one RT). A merged group joins the group of its composition with a structure,
@@ -9754,7 +9960,51 @@ def assign_modal_category_prediction(assigned_cats):
         top1.append(g)
         predictions.append([(g, own if own is not None else round(float(np.mean(probs[key][g] or [0])), 4))] + [p for p in preds if p[0] != g])
     assigned_cats['top1_pred'], assigned_cats['predictions'] = top1, predictions
+    if 'isomers' in assigned_cats.columns:
+        # Which open sialic acid linkages of the group's structure are set is decided per file (finalise_predictions), on the mean probabilities over all of the group's rows
+        pooled, sizes = defaultdict(lambda: defaultdict(float)), Counter(keys)
+        for key, isomers in zip(keys, assigned_cats['isomers']):
+            for g, p in isomers if isinstance(isomers, list) else []:
+                pooled[key][g] += p / sizes[key]
+        assigned_cats['isomers'] = [list(pooled[key].items()) for key in keys]
     return assigned_cats
+
+
+def rows_apart(peaks, files):
+    # Which rows of one m/z sit on different chromatographic peaks, from each row's own MS1 maximum and the other maxima its run resolves from it (all on the
+    # reference run's clock; None without accurate survey scans): both runs show the other row's peak beside their own, each within a third of the distance
+    # between the two. What two runs show then holds for every row at those two places, also of a run that resolves only one of the peaks: as apart from
+    # neither, such rows of both peaks had joined one group, while the rows of the runs that resolve them formed a second group on the same peak. It needs a
+    # fifth of the runs with a row there to resolve both, as the more runs, the likelier one shows noise on a peak's flank as a maximum (two of 25 runs split
+    # an 8% glycan of all of them at 0.1 min)
+    files, names = pd.factorize(np.asarray(files, dtype = object))
+    own = np.array([p[0] if isinstance(p, tuple) else np.nan for p in peaks], dtype = float)
+    shown = np.zeros((len(peaks), len(peaks)), dtype = bool)
+    for i, p in enumerate(peaks):
+        if isinstance(p, tuple) and len(p[1]):
+            shown[i] = np.abs(p[1][:, None] - own[None, :]).min(axis = 0) <= np.abs(own - own[i]) / 3
+    apart = shown & shown.T
+    i, j = np.nonzero(np.triu(apart))
+    low, high = np.minimum(own[i], own[j]), np.maximum(own[i], own[j])
+    maxima = [np.r_[p] if isinstance(p, tuple) else np.zeros(0) for p in peaks]
+    seen, seen_in = np.concatenate(maxima), np.repeat(files, [len(m) for m in maxima])
+    places = np.unique(np.round(np.c_[low, high], 2), axis = 0)
+
+    def files_near(rts, rt_files):
+        # Which files have one of these RTs near the first and near the second place of each pair, from running counts per file along the sorted RTs
+        # (comparing every RT with every pair took two minutes in a batch of 187 runs)
+        order, third = np.argsort(rts), (places[:, 1] - places[:, 0]) / 3
+        count = np.vstack([np.zeros(len(names), dtype = int), np.cumsum(np.eye(len(names), dtype = int)[rt_files[order]], axis = 0)])
+        return [count[np.searchsorted(rts[order], place + third, side = 'right')] > count[np.searchsorted(rts[order], place - third)] for place in places.T]
+
+    (seen_low, seen_high), (rows_low, rows_high) = files_near(seen, seen_in), files_near(own, files)
+    places = places[(seen_low & seen_high).sum(axis = 1) >= 0.2 * (rows_low | rows_high).sum(axis = 1)]
+    for k in range(0, len(places), 1000):
+        a, b = places[k:k + 1000, :1], places[k:k + 1000, 1:]
+        at_a, at_b = ((np.abs(own - place) <= (b - a) / 3).astype(np.float32) for place in (a, b))
+        pairs = at_a.T @ at_b > 0
+        apart |= pairs | pairs.T
+    return apart
 
 
 def assign_categories(all_ms2_spectra, intra_cat_thresh = 3):
@@ -9770,14 +10020,16 @@ def assign_categories(all_ms2_spectra, intra_cat_thresh = 3):
         rts, abundance = mass_df['RT'].values.astype(float), mass_df['rel_abundance'].fillna(0).values.astype(float)
         files = pd.factorize(mass_df['condition_label'])[0]
         top = np.array([p[0][0] if isinstance(p, list) and p else None for p in mass_df['predictions']], dtype = object)
+        apart = rows_apart(list(mass_df['ms1_peaks']), mass_df['condition_label']) if 'ms1_peaks' in mass_df.columns else np.zeros((len(mass_df), len(mass_df)), dtype = bool)
         remaining, groups = np.arange(len(mass_df)), []
         while len(remaining):
-            r, f, t, a = rts[remaining], files[remaining], top[remaining], abundance[remaining]
-            near = np.abs(r[:, None] - r[None, :]) <= intra_cat_thresh
+            r, f, t, a, parted = rts[remaining], files[remaining], top[remaining], abundance[remaining], apart[np.ix_(remaining, remaining)]
+            near = (np.abs(r[:, None] - r[None, :]) <= intra_cat_thresh) & ~parted
             support = (near.astype(int) @ (f[:, None] == np.unique(f)[None, :]) > 0).sum(axis = 1)
-            center = r[np.lexsort((r, -(near @ a), -support))[0]]
+            first_row = np.lexsort((r, -(near @ a), -support))[0]
+            center = r[first_row]
             for _ in range(2):
-                within = np.abs(r - center) <= intra_cat_thresh
+                within = (np.abs(r - center) <= intra_cat_thresh) & ~parted[first_row]
                 # (a row below a tenth of its file's strongest row in the window does not take the file's place: a re-trigger on a peak's flank or a trace of
                 # another isomer nearer the center had taken it from the peak itself, which then opened a group of its own in a third of the files)
                 strongest = np.zeros(files.max() + 1)
@@ -9789,6 +10041,9 @@ def assign_categories(all_ms2_spectra, intra_cat_thresh = 3):
                 center = np.median(r[members])
             own = dict(zip(f[members], t[members]))
             members = np.union1d(members, np.array([i for i in np.flatnonzero(within) if t[i] is not None and own.get(f[i]) == t[i]], dtype = int))
+            # (a run that shows only one of two isomer peaks is apart from neither, so its row can bring rows of both into one group)
+            while (clashes := parted[np.ix_(members, members)].sum(axis = 1)).any():
+                members = np.delete(members, np.lexsort((-np.abs(r[members] - center), -clashes))[0])
             groups.append(remaining[members])
             remaining = np.delete(remaining, members)
         order = [(g, i) for g, idx in enumerate(groups, 1) for i in sorted(idx, key = lambda i: (files[i], rts[i]))]

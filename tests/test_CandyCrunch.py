@@ -920,6 +920,51 @@ def test_transitions_without_ms2(tmp_path, capsys):
     assert np.allclose(added['abundance'], acetate['abundance'])
 
 
+def test_isomer_groups_follow_ms1_peaks():
+    # Four runs that resolve four isomer peaks within the RT tolerance, each fragmented on one of the first two: two groups, not one of both peaks
+    tops = np.array([11.80, 12.10, 12.50, 12.90])
+    peak = lambda k, shift = 0.0: (tops[k] + shift, np.delete(tops, k) + shift)
+    rows = lambda rts, peaks: pd.DataFrame({'mass_label': 759.285, 'condition_label': list('abcd')[:len(rts)], 'RT': rts, 'rel_abundance': 1e6, 'predictions': [[('X', 0.9)]] * len(rts),
+                                            'ms1_peaks': peaks})
+    groups = lambda df: sorted(''.join(x) for _, x in assign_categories(df, 1.0).groupby('category_label')['condition_label'])
+    rts = [11.91, 12.07, 11.80, 12.12]
+    assert groups(rows(rts, [peak(0), peak(1), peak(0), peak(1)])) == ['ac', 'bd']
+    # (without accurate survey scans, by RT alone)
+    assert groups(rows(rts, [None] * 4)) == ['abcd'] and groups(rows(rts, None).drop(columns = 'ms1_peaks')) == ['abcd']
+    # One peak stays one group where the clocks of the runs are 0.1 min apart, and where no other run shows a second peak
+    assert groups(rows([11.80, 11.90, 11.75, 11.85], [peak(0), peak(0, 0.1), peak(0, -0.05), peak(0, 0.05)])) == ['abcd']
+    assert groups(rows([11.80, 12.10], [(11.80, np.zeros(0)), (12.10, np.zeros(0))])) == ['ab']
+    # Runs that show one of the two peaks only join the group of that peak, as the peaks are known from the runs that resolve them
+    alone = [(11.80, np.zeros(0)), (12.10, np.zeros(0))]
+    assert groups(rows([11.80, 12.10, 11.80, 12.10], [peak(0), peak(1), *alone])) == ['ac', 'bd'] and groups(rows([11.80, 12.10, 11.80, 12.10], [*alone, peak(0), peak(1)])) == ['ac', 'bd']
+    # A run whose peak lies between the two joins one of the groups and does not bring them together
+    assert sorted(len(x) for x in groups(rows([11.80, 11.95, 12.10], [peak(0), (11.95, np.zeros(0)), peak(1)]))) == [1, 2]
+    # What some runs show holds for the others if a fifth of all runs there resolve both peaks: 3 of 12 part the rest, 2 of 12 only themselves
+    for n in (2, 3):
+        peaks = [(11.80, np.array([12.0])), *[(12.00, np.array([11.8]))] * (n - 1), *[(11.80, np.zeros(0)), (12.00, np.zeros(0))] * 6][:12]
+        apart = rows_apart(peaks, list('abcdefghijkl'))
+        assert apart[0, 1] and bool(apart[10, 11]) == (n == 3)
+
+
+def test_fit_rt_drift_to_peaks():
+    # 12 masses of two isomers 0.4-1.2 min apart, the later one the larger: a run 0.5 min early, also from a wrong start, against one run or several that show half of the masses each
+    masses, early = np.repeat(np.arange(12) * 50.0 + 700, 2), np.linspace(8, 30, 12)
+    rts, shares, acidic = np.c_[early, early + np.tile([0.4, 0.8, 1.2], 4)].ravel(), np.tile([0.2, 0.8], 12), np.repeat(np.tile([0.0, 1.0], 6), 2)
+    reference, wrong = (masses, rts, shares), (-0.9, 0.0, 0.0, 8.0, 31.0, 1.0, 0.4)
+    shift = lambda model: candycrunch.utils.rt_drift(model, np.array([10.0, 25.0]), np.zeros(2))
+    for start in (None, wrong):
+        assert np.allclose(shift(fit_rt_drift_to_peaks((masses, rts - 0.5, shares, acidic), [reference], start)), 0.5, atol = 0.03)
+        # (no drift is found as such, so it takes the place of a wrong start)
+        assert np.allclose(shift(fit_rt_drift_to_peaks((masses, rts, shares, acidic), [reference], start)), 0, atol = 0.03)
+    halves = [tuple(x[:12] for x in reference), tuple(x[12:] for x in reference)]
+    assert np.allclose(shift(fit_rt_drift_to_peaks((masses, rts - 0.5, shares, acidic), halves, wrong)), 0.5, atol = 0.03)
+    # A drift that grows with retention time
+    assert np.allclose(shift(fit_rt_drift_to_peaks((masses, rts - 0.3 - 0.02 * rts, shares, acidic), [reference])), [0.5, 0.8], atol = 0.05)
+    # The start stays with fewer than five shared masses, and where the peaks agree under no drift
+    assert fit_rt_drift_to_peaks(tuple(x[:8] for x in (masses, rts - 0.5, shares, acidic)), [reference], wrong) == wrong
+    assert fit_rt_drift_to_peaks((masses, np.random.default_rng(0).uniform(8, 30, 24), shares, acidic), [reference]) is None
+
+
 def test_transition_list(tmp_path, monkeypatch):
     # A Skyline-style list reads by its column names; a glycan alone, an m/z with its charge, and RT windows
     path = tmp_path / 'transitions.csv'
@@ -1664,6 +1709,37 @@ def test_hexose_ladder_candidates():
     assert not assign_candidate_structures(rung.copy(), maps[1], maps[0], maps[2], 0.5, 'negative', 0)['hexose_ladder'].any()
 
 
+def test_settled_linkages():
+    # An open sialic acid linkage is set where the row's own candidates agree on it, each for itself, and stays open where they do not or where there are none
+    two = 'Neu5Ac(a2-3/6)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Neu5Ac(a2-3/6)Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    sia = lambda a, b: two.replace('a2-3/6', a, 1).replace('a2-3/6', b)
+    assert settled_linkages(two, [(two, 0.8)]) == two and settled_linkages(two, []) == two
+    assert compare_glycans(settled_linkages(two, [(two, 0.8), (sia('a2-6', 'a2-6'), 0.05), (sia('a2-3', 'a2-3'), 0.01)]), sia('a2-6', 'a2-6'))
+    assert settled_linkages(two, [(sia('a2-6', 'a2-6'), 0.05), (sia('a2-3', 'a2-3'), 0.05)]) == two
+    one_open = settled_linkages(two, [(sia('a2-6', 'a2-6'), 0.05), (sia('a2-6', 'a2-3'), 0.05)])
+    assert one_open.count('a2-3/6') == 1 and one_open.count('a2-6)') == 1
+    # All other linkages stay as open as they are
+    others = 'Fuc(a1-3/4)[Gal(b1-3/4)]GlcNAc(b1-2)Man(a1-3/6)[Neu5Ac(a2-3/6)Gal(b1-4)GlcNAc(b1-2)Man(a1-3/6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    settled = settled_linkages(others, [(others, 0.5), ('Fuc(a1-3)[Gal(b1-4)]GlcNAc(b1-2)Man(a1-6)[Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)]Man(b1-4)GlcNAc(b1-4)GlcNAc', 0.4)])
+    assert 'a2-3)' in settled and 'a1-3/4' in settled and 'b1-3/4' in settled and settled.count('a1-3/6') == 2
+    # Reported rows: the open structure stays a prediction, and a run on the user's glycan list alone only reports listed ones
+    hedge = 'Neu5Ac(a2-3/6)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    a26 = hedge.replace('a2-3/6', 'a2-6')
+    row = lambda g, rt, isomers: {'m/z': (composition_to_mass(get_comp(g), modification = 'reduced') - 2 * PROTON_MASS) / 2, 'predictions': [(g, 0.8)], 'composition': get_comp(g), 'num_spectra': 9,
+                                  'charge': -2, 'RT': rt, 'rel_abundance': 1e6, 'top_fragments': [731.0], 'peak_d': {731.0: 100.0, 1113.0: 50.0}, 'annotation_score': 12.0, 'evidence': 'strong',
+                                  'adduct': None, 'top1_pred': g, 'isomers': isomers}
+    named = lambda rows, **kwargs: finalise_predictions(pd.DataFrame(rows).set_index('m/z'), True, 'negative', 'reduced', None, 300, 1.0, glycan_class = 'N', **kwargs)[0].sort_values('RT')
+    out = named([row(hedge, 20.0, [(hedge, 0.8), (a26, 0.1)]), row(hedge, 25.0, [(hedge, 0.8)])])
+    assert list(out['top1_pred']) == [a26, hedge] and [g for g, _ in out['predictions'].iloc[0]] == [a26, hedge] and 'isomers' not in out.columns
+    assert named([row(hedge, 20.0, [(hedge, 0.8), (a26, 0.1)])], allowed = lambda g: [hedge])['top1_pred'].iloc[0] == hedge
+    # (a row without a structure stays one, also where a derivatization reads the sialic acid linkages off the mass, whose composition a set linkage has to fit)
+    comp = {'Hex': 5, 'HexNAc': 4, 'Neu5Ac_a2-3': 1}
+    derivatized = lambda g, rt, isomers: dict(row(hedge, rt, isomers), composition = comp, top1_pred = g, predictions = [(g, 0.8)] if g else [], **{
+        'm/z': (composition_to_mass(comp, modification = 'reduced', sialic_derivatization = 'EEA') - 2 * PROTON_MASS) / 2})
+    out = named([derivatized(hedge, 20.0, [(hedge, 0.8), (a26, 0.1)]), derivatized(None, 25.0, [])], sialic_derivatization = 'EEA')
+    assert not (out['top1_pred'] == a26).any()
+
+
 def test_isotope_support_and_fragment_ratio():
     disialyl = 'Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
     monosialyl = 'Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
@@ -1703,6 +1779,13 @@ def test_glycosylaminitol_without_its_glycan():
     own, side = out[out['top1_pred'] == sialylated].iloc[0], out[out['top1_pred'] == fucosylated].iloc[0]
     assert own['num_spectra'] == 14 and side['num_spectra'] == 12 and side['RT'] == 22.0 and side['reducing_end'] == 'glycosylaminitol'
     assert abs(out.index[out['top1_pred'] == fucosylated][0] - (mz(fucosylated) + offset / 2)) < 1e-3
+    # A side product named as a weak isomer 3.5 min away counts for the strong isomer 1 min away where it outweighs the weak one (accurate survey scans),
+    # else for its namesake
+    isomer = sialylated.replace('Neu5Ac(a2-3)', 'Neu5Ac(a2-6)')
+    for amount, accurate, counts in ((1e6, True, {sialylated: 14, isomer: 6}), (5e4, True, {sialylated: 10, isomer: 10}), (1e6, False, {sialylated: 10, isomer: 10})):
+        rows = pd.DataFrame([row(sialylated, 20.0, 10, 4e6, False), row(isomer, 24.5, 6, 1e5, False), row(isomer, 21.0, 4, amount, True)]).set_index('m/z')
+        out, _ = finalise_predictions(rows, False, 'negative', 'reduced', None, 300, 1.0, glycan_class = 'N', accurate_ms1 = accurate)
+        assert dict(zip(out['top1_pred'], out['num_spectra'])) == counts
 
 
 def test_glucose_oligomer_notes():
@@ -3289,7 +3372,6 @@ def test_rescore_psms():
     assert np.allclose(shuffled, by_key, rtol = 0, atol = 1e-9)
 
 
-
 def test_library_edge_cases(tmp_path):
     from candycrunch.analysis import add_qvalues, intensity_share
     # Tied scores share their decoys, an empty spectrum has no share, and the last survey scan counts
@@ -3297,6 +3379,13 @@ def test_library_edge_cases(tmp_path):
     assert intensity_share({}, 1000.0, 2) == 0.0
     ms1 = (np.array([1.0, 2.0]), np.array([500.0, 500.0]), np.array([10.0, 20.0], dtype = np.float32), np.array([0, 1, 2]))
     assert ion_trace(ms1, 500.0, 1.5, 5.0).tolist() == [10.0, 20.0]
+    # Of two neighboring single-precision m/z only the one within the window counts, where the window's end rounds to the other
+    below = np.float32(500.005)
+    above = np.nextafter(below, np.float32(501.0))
+    end = lambda share: float(below) + share * (float(above) - float(below))
+    pair = lambda *heights: (np.array([1.0]), np.array([below, above]), np.array(heights, dtype = np.float32), np.array([0, 2]))
+    assert ion_trace(pair(10.0, 20.0), end(0.6) / (1 + 1e-5), 1.0, 0.5, 10.0).tolist() == [10.0]
+    assert ion_trace(pair(20.0, 10.0), end(0.4) / (1 - 1e-5), 1.0, 0.5, 10.0).tolist() == [10.0]
     with pytest.raises(FileNotFoundError, match = 'does not exist'):
         load_spectra_filepath(str(tmp_path / 'missing.d'))
     (tmp_path / 'table.csv').write_text('a,b')

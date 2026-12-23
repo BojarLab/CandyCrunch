@@ -2147,7 +2147,11 @@ class QuantPanel(QWidget):
         self.run, self.ion = QComboBox(), QComboBox()
         self.run.setToolTip('Run whose integration of this feature is shown')
         self.run.setMinimumWidth(80)
-        self.ion.setToolTip('The peak\'s abundance sums these integrations: its own ion and the rows folded into it (other charge states, adducts)')
+        # (as wide as its entries: sized at its first show, before it had any, it cut them to 'm/z 12')
+        self.ion.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+        self.ion.setMinimumWidth(80)
+        self.ion.setToolTip('The peak\'s abundance sums these integrations: its own ion and the rows folded into it (other charge states, adducts, and the glycan with a '
+                            'free reducing end)')
         self.automatic = QPushButton('Automatic range')
         self.automatic.setToolTip('Integrate the range CandyCrunch chose again')
         controls.addWidget(self.run)
@@ -2156,14 +2160,15 @@ class QuantPanel(QWidget):
         controls.addWidget(self.automatic)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
-        self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
         self.summary.setContentsMargins(10, 0, 6, 0)
         self.summary.setToolTip('Area: the isotope envelope (M to M+3) above its baseline (dashed) over the range, by the trapezoid rule, plus the other charge states '
                                 'and, in a run whose neutral glycans show them, the adduct ions of its mobile phase\'s anion (e.g., [M+HCO3-H]2-), whose traces follow it '
                                 'there (r >= 0.9, shown in the chart). Each isotope\'s m/z window is the m/z spread the run\'s own survey scans show, at most the mass '
                                 'tolerance; where that spread reaches a fifth of the isotope spacing (multiply charged ions in ion-trap survey scans), the windows touch. '
                                 'Factor: its share of a peak that several rows landed on, divided by the share of its molecules within M to M+3, so the abundance is that '
-                                'of the whole molecule. Part: its share of the abundance, which sums every row folded into this peak')
+                                'of the whole molecule. Part: its share of the abundance, which sums every row folded into this peak. Free reducing end: the same glycan '
+                                'without its label or reduction, which counts for it; it elutes at another time, often as two peaks (its alpha and beta anomers)')
         self.message = _label('', 'hint')
         self.message.setAlignment(Qt.AlignCenter)
         self.chart = ChartView(palette = PALETTE)
@@ -2180,9 +2185,12 @@ class QuantPanel(QWidget):
         layout.addWidget(self.summary)
         layout.addWidget(self.stack, 1)
         self.ion.currentIndexChanged.connect(lambda: self.draw())
+        self.summary.linkActivated.connect(lambda link: self.ion.setCurrentIndex(int(link)))
         self.automatic.clicked.connect(lambda: self.edited.emit(self.ion.currentIndex(), None))
         # (a click without a drag on the chromatogram, whose first axes it is)
         self.chart.canvas.pressed.connect(self.pick)
+        # The margins are points at the size drawn: the summary's rows set the chart's height after it is drawn, which stretched them into empty bands
+        self.chart.canvas.resized.connect(lambda: self.draw())
 
     def show_message(self, text):
         self.records = []
@@ -2192,7 +2200,8 @@ class QuantPanel(QWidget):
         self.message.setText(text)
         self.stack.setCurrentWidget(self.message)
 
-    def show(self, records, abundance, keep = 0, sign = 1):
+    def show(self, records, abundance, keep = 0, sign = 1, others = None):
+        # others: per integration the RTs of the other peaks in its chromatogram that the run reports
         if not isinstance(records, list):
             self.show_message('These results were made by an earlier CandyCrunch, which kept no record of how it integrated the peaks; predict the run again to see it')
             return
@@ -2200,11 +2209,12 @@ class QuantPanel(QWidget):
             self.show_message('Not integrated from survey scans: this run has none (e.g., an .xlsx or .mgf file), so abundances are the precursor intensities of the '
                               'MS2 spectra')
             return
-        self.records, self.sign = records, sign
+        self.records, self.sign, self.others = records, sign, others or [[] for _ in records]
+        ends = [f', {d["end"]} reducing end' if d.get('end') == 'free' else f', {d["end"]}' if d.get('end') else '' for d in records]
         self.ion.blockSignals(True)
         self.ion.clear()
-        for d in records:
-            self.ion.addItem(f'm/z {d["mz"]:.4f}, z = {d["charge"] * sign}, {d["rt"]:.2f} min' + (' (edited)' if 'auto' in d else ''))
+        for d, end in zip(records, ends):
+            self.ion.addItem(f'm/z {d["mz"]:.4f}, z = {d["charge"] * sign}{end}, {d["rt"]:.2f} min' + (' (edited)' if 'auto' in d else ''))
         self.ion.setCurrentIndex(keep if 0 <= keep < len(records) else 0)
         self.ion.blockSignals(False)
         self.ion.setVisible(len(records) > 1)
@@ -2213,17 +2223,19 @@ class QuantPanel(QWidget):
         cell = 'style="padding-right:12px; white-space:nowrap"'
         rows = [f'<tr><td style="color:{MUTED}; padding-right:12px">' + f'</td><td style="color:{MUTED}; padding-right:12px">'.join(
             ('Ion', 'Range', 'Area', 'Other ions added', 'Factor', 'Part')) + '</td></tr>']
-        for d, part in zip(records, parts):
+        for k, (d, end, part) in enumerate(zip(records, ends, parts)):
             times = d['times']
             span = f'{times[d["left"]]:.2f}-{times[d["right"]]:.2f} min' if d['left'] >= 0 else 'not integrated (too few survey scans)'
             added = ', '.join(f'{o.get("ion") or "z = " + str(o["charge"] * sign)}: {o["area"]:.3g}' for o in d['others'] if o['added']) or 'none'
-            rows.append(f'<tr><td {cell}>m/z {d["mz"]:.4f}, z = {d["charge"] * sign}</td><td {cell}>{span}{" (edited)" if "auto" in d else ""}</td><td {cell}>{d["area"]:.3g}</td>'
+            # (non-breaking inside the ion only, so that a named reducing end wraps instead of widening the panel)
+            ion = f'm/z {d["mz"]:.4f}, z = {d["charge"] * sign}'.replace(' ', '&nbsp;')
+            rows.append(f'<tr><td style="padding-right:12px">{f"""<a href="{k}">{ion}</a>""" if len(records) > 1 else ion}{end}</td><td {cell}>{span}{" (edited)" if "auto" in d else ""}</td><td {cell}>{d["area"]:.3g}</td>'
                         f'<td style="padding-right:12px">{added}</td><td {cell}>{d["scale"]:.3f}</td><td {cell}>{part / (sum(parts) or 1):.0%}</td></tr>')
         # (a small peak's abundance with two significant digits, as 0.00% read as nothing found)
         self.summary.setText((f'Abundance {abundance:.2f}% of the run, from ' if isinstance(abundance, float) and abundance >= 0.01 else f'Abundance {abundance:.2g}% of '
                               'the run, from ' if isinstance(abundance, float) and abundance > 0 else 'From ') +
-                             f'{"these integrations" if len(records) > 1 else "this integration"}; drag across the chromatogram to integrate another range, or click '
-                             'another peak to show its row'
+                             f'{"these integrations; click an ion to show its chromatogram, drag across it" if len(records) > 1 else "this integration; drag across the chromatogram"} to '
+                             f'integrate another range, or click another peak{" (&#9660;: in the table)" if any(self.others) else ""} to show its row'
                              '<table cellspacing="0" cellpadding="1">' + ''.join(rows) + '</table>')
         self.stack.setCurrentWidget(self.chart)
         self.draw()
@@ -2244,7 +2256,9 @@ class QuantPanel(QWidget):
         times, trace, left, right = d['times'], d['trace'], d['left'], d['right']
         # The legend sits inside the chromatogram, one row each; on a page under 170 pt it ran over the tick labels, so there it names as many as the axes
         # hold, the traces first (the dashed baseline and the shaded range are the summary's area, which its tooltip explains)
-        marks = (['Baseline', 'Integrated'] if left >= 0 else []) + (['CandyCrunch\'s range'] if 'auto' in d and d['auto'][0] >= 0 else []) + ['Peak RT']
+        reported = np.array([t for t in self.others[k] if len(times) and times[0] <= t <= times[-1]])
+        marks = (['Baseline', 'Integrated'] if left >= 0 else []) + (['CandyCrunch\'s range'] if 'auto' in d and d['auto'][0] >= 0 else []) + ['Peak RT'] + (
+            ['Other reported peaks'] if len(reported) else [])
         rows = len(marks) + 1 + len(d['others']) if figure.height >= 170 else int(((top - bottom) * figure.height - 6) // (16 * figure.pal.spacing))
         named = lambda name: None if name in marks[:len(marks) + 1 + len(d['others']) - rows] else name
         if left >= 0:
@@ -2258,6 +2272,8 @@ class QuantPanel(QWidget):
             ax.plot(times, o['trace'], color = 'a1' if o['added'] else _gray(ax, '#b8b0c0'), dash = None if o['added'] else (3.0, 1.3), lw = 0.8,
                     label = f'{o.get("ion") or "z = " + str(o["charge"] * self.sign)} (m/z {o["mz"]:.2f}): ' + ('added' if o['added'] else 'not added') + (f', r {o["r"]:.2f}' if o['r'] is not None else ', flat'))
         ax.axvline(d['rt'], color = 'b1', dash = (0.8, 1.3), label = named('Peak RT'))
+        if len(reported):
+            ax.scatter(reported, np.interp(reported, times, trace) + 0.05 * trace.max(), s = 22, color = 'b1', marker = 'v', label = named('Other reported peaks'))
         ax.set_xlim(times[0], times[-1]) if len(times) > 1 else None
         ax.set_xlabel('Retention time (min)')
         ax.set_ylabel('Intensity')
@@ -3641,12 +3657,24 @@ class ResultsView(QWidget):
             self.quant.show_message('This feature was found in no run')
             return
         table = self.payload['tables'][source[0]][0]
-        self.quant.show(table['xic'].iat[source[1]] if 'xic' in table.columns else None,
-                        float(table['rel_abundance'].iat[source[1]]) if 'rel_abundance' in table.columns else None, keep, -1 if table['charge'].iat[source[1]] < 0 else 1)
+        records = table['xic'].iat[source[1]] if 'xic' in table.columns else None
+        shown = [d['times'][d['apex']] if d['apex'] >= 0 else d['rt'] for d in records] if isinstance(records, list) else []
+        self.quant.show(records, float(table['rel_abundance'].iat[source[1]]) if 'rel_abundance' in table.columns else None, keep, -1 if table['charge'].iat[source[1]] < 0 else 1,
+                        [sorted({rt for _, rt in self.reported_peaks(table, d) if abs(rt - t) > 0.05}) for d, t in zip(records, shown)] if shown else None)
+
+    def reported_peaks(self, table, d):
+        """(row, RT of its peak) of every row of a run's table that integrated the ion of integration d: as its own or added to it (charge states, adducts)"""
+        found = []
+        for i, records in enumerate(table['xic']):
+            for x in records if isinstance(records, list) else []:
+                if any(z == d['charge'] and abs(mz - d['mz']) < 0.005 for mz, z in [(x['mz'], x['charge'])] + [(o['mz'], o['charge']) for o in x['others'] if o['added']]):
+                    found.append((i, float(x['times'][x['apex']] if x['apex'] >= 0 else x['rt'])))
+        return found
 
     def go_to_peak(self, k, t):
         """A click at t on the chromatogram of integration k of the peak shown: the row of its run that reports the ion of that chromatogram nearest to t, if
-        the trace stays above its baseline in between (the same peak); in the feature table that row's feature, else the run's table"""
+        the trace stays above its baseline in between, without a valley below 0.7 of the lower of the two (the same peak); in the feature table that row's
+        feature, else the run's table"""
         run, r = self.quant_source
         table = self.payload['tables'][run][0]
         d = table['xic'].iat[r][k]
@@ -3654,14 +3682,10 @@ class ResultsView(QWidget):
         smooth = np.convolve(d['trace'].astype(float), np.ones(3) / 3, mode = 'same')
         floor = baseline + 0.05 * (smooth.max() - baseline)
         found = []
-        for i, records in enumerate(table['xic']):
-            # each ion a row integrated: its own and the ions added to it (charge states, adducts), at the RT of its peak
-            ions = [(x['mz'], x['charge'], x['rt']) for x in records] + [(o['mz'], o['charge'], x['rt']) for x in records for o in x['others'] if o['added']] if isinstance(records, list) else []
-            rts = [rt for mz, z, rt in ions if z == d['charge'] and abs(mz - d['mz']) < 0.005]
-            for rt in rts:
-                span = smooth[np.searchsorted(times, min(t, rt)):np.searchsorted(times, max(t, rt))]
-                if not len(span) or span.min() > floor:
-                    found.append((abs(rt - t), i, rt))
+        for i, rt in self.reported_peaks(table, d):
+            span = smooth[np.searchsorted(times, min(t, rt)):np.searchsorted(times, max(t, rt)) + 1] - baseline
+            if len(span) < 3 or span.min() > max(floor - baseline, 0.7 * min(span[0], span[-1])):
+                found.append((abs(rt - t), i, rt))
         if not found:
             self.status.emit(f'No glycan peak of {run} is reported at m/z {d["mz"]:.4f} near {t:.2f} min')
             return

@@ -416,6 +416,20 @@ def test_deisotope_ms2_weak_neighbors():
     assert deisotope_ms2({344.1683: 17801, 344.5028: 3647}, 3, 0.05, return_charges = True)[1] == {344.1683: 3}
 
 
+def test_the_bare_peptide_is_named_at_two_charges():
+    from candycrunch.analysis import spectrum_hits, AA_masses
+    from glycowork.motif.tokenization import PROTON_MASS
+    bare = lambda peptide, z, n_term = 0.0: (sum(AA_masses[x] for x in peptide) + 18.010565 + n_term + z * PROTON_MASS) / z
+    named = lambda structure, peaks, mz, **kwargs: (spectrum_hits(structure, peaks, 3, mass_threshold_ppm = 20, fragmentation_method = 'HCD', **kwargs)[mz] or {}).get('Domon-Costello nomenclatures')
+    # A Lys that carries dimethyl or diethyl holds a proton as Lys does, a carbamylated one does not
+    for lysine, shown in (('K', True), ('b', True), ('u', True), ('e', True), ('r', False)):
+        mz = bare(f'VSSAEGAA{lysine}EEPA', 2, 28.0313)
+        assert (named(f'VS*N1*SAEGAA{lysine}EEPA', {mz: 100.0, mz + 0.5017: 70.0}, mz, n_term_modification = 28.0313) == [[['Peptide'], ['loss of glycan 1']]]) is shown
+    # An M+1 above its share, as an isolation window centered on the precursor's M+1 leaves it, does not make the pattern singly charged
+    mz = bare('SPAVATSTAAPPPPSSPLPSK', 2)
+    assert named('S*N1*PAVATSTAAPPPPSSPLPSK', {mz: 27.0, mz + 0.5017: 60.4, mz + 1.0034: 6.2}, mz) == [[['Peptide'], ['loss of glycan 1']]]
+
+
 def test_spectrum_hits_isotope_charges_and_alternatives():
     # A peak whose 13C peak lies 1.003 above it is singly charged and takes no triply charged fragment, as it did without its isotope peak (EAD of a
     # permethylated N-glycan at z = 3, TOF); alternatives add the other candidates of its mass after the fragment picked, which stays the same

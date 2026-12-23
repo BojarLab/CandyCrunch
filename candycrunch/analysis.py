@@ -1284,7 +1284,7 @@ def is_metal_cut(cut):
 # identified glycopeptides (HCD, EThcD, ETD) only these were annotated more often than in the same spectra shifted out of tolerance; metal adducts, CH2O,
 # CO2, C3H8O4 and H2O + NH3 never were, nor NH3 or two waters on backbone ions; a Met sulfoxide's CH3SOH leaves the intact peptide and backbone ions keeping it
 GLYCOPEPTIDE_GLOBAL_MODS = {'No Peptide': {'H2O', '2H2O', 'C2H4O2'}, 'Peptide': {'H2O', '2H2O', 'NH3', '2NH3', 'C2H2O', 'C2H4O2', 'CH3SOH'}, 'backbone': {'H2O', 'CH3SOH'}}
-BASIC_RESIDUES = {'H', 'K', 'R', 'j', 'k', 'g'}
+BASIC_RESIDUES = {'H', 'K', 'R', 'j', 'k', 'g', 'b', 'o', 'u', 'z', 'e', 'h'}
 # radical activation (electrons or UV photons) gives free glycans fragments one hydrogen atom off their even-electron mass (odd-electron ions) or two
 # (hydrogen-shifted ions), written as global modifications (M_+H, M_2-H|H2O) that are no cleavage
 RADICAL_METHODS = {'ETD', 'ECD', 'EThcD', 'ETciD', 'EED', 'EDD', 'NETD', 'UVPD'}
@@ -6176,7 +6176,10 @@ def spectrum_hits(input_string, peaks, charge, mass_threshold = 0.5, mass_thresh
     # Where isotopes are resolved (accurate MS2), a peak whose 13C peak lies 1.003 above it, with none at half or a third of that, is singly charged and only
     # takes singly charged fragments: else small peaks took doubly and triply charged fragments of three cleavages. A peak half a spacing away can be another
     # ion's by chance, so a multiply charged pattern restricts nothing
-    seen = {m: z for _, charges in readings for m, z in charges.items() if z == 1} if mass_threshold_ppm is not None or mass_threshold <= 0.05 else None
+    masses = np.sort(np.fromiter(peaks, dtype = float, count = len(peaks)))
+    between = lambda m: any(peaks[x] > peaks[m] for k in (2, 3) for x in masses[np.searchsorted(masses, m + 1.0034 / k - 0.01):np.searchsorted(masses, m + 1.0034 / k + 0.01)].tolist())
+    seen = {m: z for _, charges in readings for m, z in charges.items() if z == 1 and (abs(charge) < 2 or not between(m))} if (
+        mass_threshold_ppm is not None or mass_threshold <= 0.05) else None
     # (a ppm tolerance alone bounds the matches: CandyCrumbs' Da window, 0.5 by default, is then wider at any fragment m/z)
     return CandyCrumbs(input_string, mono, None if mass_threshold_ppm is not None else mass_threshold, mass_threshold_ppm = mass_threshold_ppm,
                        max_cleavages = max_cleavages, simplify = True, charge = charge, mass_tag = mass_tag, sample_prep = sample_prep,
@@ -6189,7 +6192,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
                             annotate_top_n = None, annotation_threshold = 0.05, figsize = None,
                             draw_glycans = True, glycan_zoom = 0.25, max_glycan_cartoons = None,
                             label_fontsize = 6, max_label_levels = 6, filepath = '', hit_dict = None, mz_labels = False, diagnostic = None, cartoons = None,
-                            palette = None, mirror = None, ladder_ax = None, **kwargs):
+                            palette = None, mirror = None, ladder_ax = None, title = None, **kwargs):
     """Plots an MS2 spectrum annotated with CandyCrumbs fragment assignments\n
     | Arguments:
     | :-
@@ -6236,6 +6239,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     |                replace this spectrum's; its labels hang below its peaks, the peptide ladder shows the bonds either spectrum covers, and the axes' mirror_labels list its
     |                labels as peak_labels do; default:None
     | ladder_ax (viscose axes): axes for a glycopeptide's peptide ladder when ax is given, e.g., a band above it; default:None (an inset in ax)
+    | title (string): title over the spectrum, '' for none; default:None (names the structure)
     | **kwargs: passed straight to CandyCrumbs, e.g., mass_threshold_ppm, fragmentation_method, max_global_mods, n_term_modification\n
     | Returns:
     | :-
@@ -6290,21 +6294,21 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
         figure = new_figure(page_width, page_height, palette)
         left, bottom, wide, room = 0.65 / page_width, 0.55 / page_height, 1 - 0.85 / page_width, 1 - 0.95 / page_height
         ladder = 0.22 * room if peptide else 0
-        ax = figure.add_axes([left, bottom, wide, (room - ladder - (0.04 if peptide else 0)) / (1.4 if draw_glycans and glycans else 1.0)])
+        tall = room - ladder - (0.04 if peptide else 0)
+        if draw_glycans and glycans:
+            tall = tall / 1.4 if mirror is None else max(tall - 0.8 / page_height, tall / 1.4)
+        ax = figure.add_axes([left, bottom, wide, tall])
         if peptide:
             ladder_ax = figure.add_axes([left, bottom + room - ladder, wide, ladder])
     elif peptide and ladder_ax is None:
         ax.figure.layout()
         ladder_ax = ax.figure.add_axes([(ax.rect[0] + 0.28 * ax.rect[2]) / ax.figure.width, (ax.rect[1] + 0.58 * ax.rect[3]) / ax.figure.height,
                                         0.70 * ax.rect[2] / ax.figure.width, 0.30 * ax.rect[3] / ax.figure.height])
-    ax.vlines(mz_values, 0, rel_intensities, color = 'muted', lw = 0.8, alpha = 0.4)
     # Final limits before anything is placed in points: labels and cartoons are laid out for this data-to-page mapping
     if mirror is None:
         ax.set_xlim(mz_values.min() - 20, mz_values.max() + 20)
         ax.set_ylim(0, 104)
     else:
-        ax.vlines(mirror_mz, 0, -mirror_rel, color = 'muted', lw = 0.8, alpha = 0.4)
-        ax.axhline(0.0, color = 'muted', lw = 0.6, dash = None)
         ax.set_xlim(min(mz_values.min(), mirror_mz.min(initial = np.inf)) - 20, max(mz_values.max(), mirror_mz.max(initial = -np.inf)) + 20)
         ax.set_ylim(-104, 104)
 
@@ -6333,6 +6337,13 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
 
     peaks = annotated(mz_values, rel_intensities, hit_dict, charge)
     mirror_peaks = annotated(mirror_mz, -mirror_rel, mirror_hits, mirror_charge) if mirror is not None else []
+    # Every stick in gray, each annotated one named as its label reads, which an interactive SVG says under the mouse and lights up in both halves of a mirror
+    ion_of = {p[0]: p[2] for p in peaks}
+    ax.vlines(mz_values, 0, rel_intensities, color = 'muted', lw = 0.8, alpha = 0.4, names = [ion_of.get(mz) for mz in mz_values])
+    if mirror is not None:
+        mirror_ion_of = {p[0]: p[2] for p in mirror_peaks}
+        ax.vlines(mirror_mz, 0, -mirror_rel, color = 'muted', lw = 0.8, alpha = 0.4, names = [mirror_ion_of.get(mz) for mz in mirror_mz])
+        ax.axhline(0.0, color = 'muted', lw = 0.6, dash = None)
     # Each label sits directly above its peak (below it in a mirror), lifted only as far as its neighbors require, with a dotted
     # leader whenever it had to move; anything that cannot be placed at all is dropped rather than overlaid
     figure = ax.figure.layout()
@@ -6439,6 +6450,8 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
         that keep a place (homes), placed first; pictured: a composition's peak is labeled with its cartoon where that fits"""
         # the ions the peptide ladder counts, each at one peak, and the peaks of a composition's ions are named wherever a label fits at all
         required = {p[0] for p in found if ladder_ion(p) or (composition and picture(p, hits) is not None)}
+        # each label, drawing, and leader lights up with its peak in an interactive SVG, by the name the peak's stick has
+        named_ion = {p[0]: p[2] for p in found}
         # the peaks that keep their label first, so that the labels found room for anew only take the room left
         labels = sorted(peak_labels(found, hits if pictured else None), key = lambda label: label[0] not in keep)
         reserved = [(spot[4][0] - 1.5, spot[4][1] - 1.5, spot[4][2] + 1.5, spot[4][3] + 1.5) for mz, *_ in labels if (spot := keep.get(mz, (None,))[0]) is not None]
@@ -6479,14 +6492,14 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
                 # the peptide part, the symbols, centered in height, and the loss or charge right of them
                 _, height, (left, bottom, right, top), extra, beside, before = extent(*drawing[1:], pts)
                 ax.annotate(drawing[1], (mz, rel_int), offset = ((box[0] + box[2] - beside + before) / 2 - px, box[1] + (height - top + bottom) / 2 - py),
-                            size = pts / GLYPH_SYMBOL, glyph = 'fragment', ha = 'center', va = 'bottom', clip = True)
+                            size = pts / GLYPH_SYMBOL, glyph = 'fragment', ha = 'center', va = 'bottom', clip = True, name = named_ion[mz])
                 for text, at, side in ((drawing[3], box[0] + before - 1.5, 'right'), (extra, box[2] - beside + 1.5, 'left')):
                     if text:
                         ax.annotate(text, (mz, rel_int), offset = (at - px, (box[1] + box[3]) / 2 - py), size = label_fontsize, color = 'ink', ha = side, va = 'center',
-                                    halo = 0.0, clip = True)
+                                    halo = 0.0, clip = True, name = named_ion[mz])
             else:
                 ax.annotate(label, (mz, rel_int), offset = (x_offset, y_offset), size = label_fontsize, color = color, ha = alignment, va = vertical,
-                            rotation = 0.0 if alignment == 'center' else 90.0, halo = 0.0, clip = True)
+                            rotation = 0.0 if alignment == 'center' else 90.0, halo = 0.0, clip = True, name = named_ion.get(mz))
             record.append({'xy': (mz, rel_int), 'text': drawing[0] if drawing else label, 'box': (box[0] - px, box[1] - py, box[2] - px, box[3] - py)})
             if not downward:
                 label_tops[mz] = ((box[0] + box[2]) / 2, box[3])
@@ -6496,7 +6509,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
                                                                                                                      box[2] >= frame_x + frame_width + 1.5 - 1e-3))
             if abs(y_offset) > 8 + lift or shifted:
                 end = ((box[0] + box[2]) / 2 - px if shifted else x_offset, (box[1] if y_offset > 0 else box[3]) - py - np.sign(y_offset))
-                ax.plot([mz, mz], [rel_int, rel_int], color = color, lw = 0.4, dash = (0.4, 0.7), offset = [(0.0, 0.0), end], z = 2)
+                ax.plot([mz, mz], [rel_int, rel_int], color = color, lw = 0.4, dash = (0.4, 0.7), offset = [(0.0, 0.0), end], z = 2, name = named_ion.get(mz))
                 label_leaders.append(((px, py), (px + end[0], py + end[1])))
 
     above, below = (frame_y if mirror is None else zero, frame_y + frame_height), (frame_y, zero)
@@ -6514,11 +6527,12 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
         its members' peaks or labels, or along an end given as a path of points from the cartoon, and records it; returns the leaders' segments"""
         nonlocal cartoons_drawn
         left, bottom, right, top = symbols
+        names = list(dict.fromkeys(ion_of[mz] for _, mz, _ in members))
         ax.annotate(frag_iupac, (to_mz(x - beside / 2), (y + (height - top + bottom) / 2 - frame_y) / frame_height), size = size / GLYPH_SYMBOL, glyph = 'fragment',
-                    ha = 'center', va = 'bottom', y_fraction = True)
+                    ha = 'center', va = 'bottom', y_fraction = True, name = names)
         if extra:
             ax.annotate(extra, (to_mz(x + width / 2 - beside + 1.5), (y + height / 2 - frame_y) / frame_height), size = label_fontsize, color = 'ink', ha = 'left',
-                        va = 'center', y_fraction = True)
+                        va = 'center', y_fraction = True, name = names)
         ax.cartoon_boxes.append({'xy': (to_mz(x), (y + height / 2 - frame_y) / frame_height), 'box': (-width / 2, -height / 2, width / 2, height / 2), 'y_fraction': True,
                                  'fragment': key, 'peaks': [m[1] for m in members]})
         drawn_leaders = []
@@ -6526,7 +6540,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
             if end is not None:
                 path = list(end) if isinstance(end, list) else [(x - beside / 2, y), end]
                 ax.plot([to_mz(px) for px, _ in path], [(py - frame_y) / frame_height for _, py in path], color = 'muted', alpha = 0.5, lw = 0.5, dash = (2.0, 1.0),
-                        clip = False, y_fraction = True, z = 2)
+                        clip = False, y_fraction = True, z = 2, name = ion_of[mz])
                 drawn_leaders += list(zip(path, path[1:]))
                 led.add(mz)
         cartoons_drawn = True
@@ -6879,11 +6893,12 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
         found = [p for p in found if p[0] in names or p[5] == 0]
         if found:
             ax.vlines([p[0] for p in found], 0, [p[1] for p in found], color = [DIAGNOSTIC_COLOR if p[5] == 0 else PEAK_COLORS.get(p[3], 'b1') for p in found],
-                      lw = 1.3, z = 4)
+                      lw = 1.3, z = 4, names = [p[2] for p in found])
     ax.set_xlabel('m/z')
     ax.set_ylabel('Relative Intensity (%)')
     stage = f'MS\u00b3 spectrum of m/z {kwargs["ms3_precursor"]:.2f}' if kwargs.get('ms3_precursor') is not None else 'MS\u00b2 spectrum'
-    title = f'Annotated {stage}: {peptide + "*" + glycan_string if peptide else input_string}' + (f' (N-terminal {kwargs["n_term_modification"]})' if kwargs.get('n_term_modification') is not None else '')
+    if title is None:
+        title = f'Annotated {stage}: {peptide + "*" + glycan_string if peptide else input_string}' + (f' (N-terminal {kwargs["n_term_modification"]})' if kwargs.get('n_term_modification') is not None else '')
     title_ax, title_y = (ladder_ax, 1.0) if ladder_ax is not None else (ax, 1.40 if cartoons_drawn else 1.0)
     center = title_ax.rect[0] + title_ax.rect[2] / 2
     room = 2 * min(center, figure.width - center)
@@ -6899,7 +6914,8 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
             lines[-1:] = [lines[-1], part] if lines[-1] and len(lines[-1]) + len(part) > chars else [lines[-1] + part]
         title = '\n'.join(lines if len(lines) < 3 else [lines[0], '\u2026' + title[1 - chars:]])
     # Several lines run downward from the first, so the title's last line ends up where a single line would be
-    title_ax.text(0.5, title_y + (6.0 + title.count('\n') * 1.25 * title_size) / title_ax.rect[3], title, size = title_size, ha = 'center', va = 'baseline', axes_fraction = True)
+    if title:
+        title_ax.text(0.5, title_y + (6.0 + title.count('\n') * 1.25 * title_size) / title_ax.rect[3], title, size = title_size, ha = 'center', va = 'baseline', axes_fraction = True)
     if mirror is None:
         ax.set_yticks([0, 25, 50, 75, 100])
     else:

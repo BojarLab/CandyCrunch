@@ -462,6 +462,13 @@ def test_gui_chromatogram_click_shows_its_peak(app):
     assert view.quant_source == ('a', 0)
     view.quant.picked.emit(0, 12.0)
     assert view.frame['top1_pred'].iat[view.row] == structures[1] and view.quant_source == ('a', 1)
+    # The chromatogram marks the ion's other peak in the table, and a folded glycan with a free reducing end is named and shown by a click on its ion
+    drawn = lambda: [o['text'] for o in view.quant.draw(gui.vc.Figure(6.4, 3.0, gui.PALETTE)).display_list() if o.get('kind') == 'text']
+    assert np.allclose(view.quant.others, [[11.0]]) and 'Other reported peaks' in drawn()
+    view.quant.show(record(11.0) + [{**record(12.0)[0], 'mz': 528.18, 'end': 'free'}], 75.0)
+    assert 'free reducing end' in view.quant.ion.itemText(1) and 'free reducing end' in view.quant.summary.text() and 'Other reported peaks' not in drawn()
+    view.quant.summary.linkActivated.emit('1')
+    assert view.quant.ion.currentIndex() == 1 and any('528.18' in x for x in drawn())
     view.hide()
 
 
