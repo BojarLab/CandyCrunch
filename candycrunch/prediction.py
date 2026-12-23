@@ -10020,6 +10020,8 @@ def assign_categories(all_ms2_spectra, intra_cat_thresh = 3):
         rts, abundance = mass_df['RT'].values.astype(float), mass_df['rel_abundance'].fillna(0).values.astype(float)
         files = pd.factorize(mass_df['condition_label'])[0]
         top = np.array([p[0][0] if isinstance(p, list) and p else None for p in mass_df['predictions']], dtype = object)
+        # (rows at the run's own reducing end, not at that of a side product or another reducing-end variant)
+        regular = mass_df['re_offset'].fillna(0).values == 0 if 're_offset' in mass_df.columns else np.ones(len(mass_df), dtype = bool)
         apart = rows_apart(list(mass_df['ms1_peaks']), mass_df['condition_label']) if 'ms1_peaks' in mass_df.columns else np.zeros((len(mass_df), len(mass_df)), dtype = bool)
         remaining, groups = np.arange(len(mass_df)), []
         while len(remaining):
@@ -10032,9 +10034,12 @@ def assign_categories(all_ms2_spectra, intra_cat_thresh = 3):
                 within = (np.abs(r - center) <= intra_cat_thresh) & ~parted[first_row]
                 # (a row below a tenth of its file's strongest row in the window does not take the file's place: a re-trigger on a peak's flank or a trace of
                 # another isomer nearer the center had taken it from the peak itself, which then opened a group of its own in a third of the files)
+                # (nor does a side product, such as a glycan that escaped reduction, take it from a glycan at the run's own reducing end: named as another isomer
+                # from its few spectra, it had put the glycan of a fifth of the files into a group named after the side products)
+                eligible = within & (regular[remaining] | ~np.isin(f, f[within & regular[remaining]]))
                 strongest = np.zeros(files.max() + 1)
-                np.maximum.at(strongest, f[within], a[within])
-                dist = np.where(within & (a >= strongest[f] / 10), np.abs(r - center), np.inf)
+                np.maximum.at(strongest, f[eligible], a[eligible])
+                dist = np.where(eligible & (a >= strongest[f] / 10), np.abs(r - center), np.inf)
                 order = np.lexsort((r, dist, f))
                 first = order[np.r_[True, f[order][1:] != f[order][:-1]]]
                 members = first[np.isfinite(dist[first])]

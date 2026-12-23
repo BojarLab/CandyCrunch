@@ -946,6 +946,16 @@ def test_isomer_groups_follow_ms1_peaks():
         assert apart[0, 1] and bool(apart[10, 11]) == (n == 3)
 
 
+def test_isomer_groups_put_glycans_before_side_products():
+    # Four runs of one glycan, two of them with a side product of it nearer the middle and read as another isomer: the glycan stays one group
+    rows = pd.DataFrame({'mass_label': 675.195, 'condition_label': list('abcdcd'), 'RT': [22.30, 22.32, 22.40, 22.42, 22.36, 22.36], 'rel_abundance': [1e5] * 4 + [1.2e4] * 2,
+                         'predictions': [[('X', 1.0)]] * 4 + [[('Y', 0.9)]] * 2, 're_offset': [0.0] * 4 + [-2.016] * 2})
+    groups = lambda df: sorted(''.join(x) for _, x in assign_categories(df, 1.0).query('re_offset == 0').groupby('category_label')['condition_label'])
+    assert groups(rows) == ['abcd'] and groups(rows[:4]) == ['abcd']
+    # (in runs that show the glycan only as its side product, that one stands for the run)
+    assert assign_categories(rows.iloc[[0, 1, 4, 5]], 1.0)['category_label'].nunique() == 1
+
+
 def test_fit_rt_drift_to_peaks():
     # 12 masses of two isomers 0.4-1.2 min apart, the later one the larger: a run 0.5 min early, also from a wrong start, against one run or several that show half of the masses each
     masses, early = np.repeat(np.arange(12) * 50.0 + 700, 2), np.linspace(8, 30, 12)
