@@ -16,7 +16,7 @@ def build_parser():
     # The CLI's options, also the settings form of the in-browser page (web.py)
     parser = argparse.ArgumentParser(prog='candycrunch_predict', description='Run CandyCrunch prediction.')
     parser.add_argument('--version', action='version', version=f'CandyCrunch {__version__}')
-    parser.add_argument('--spectra_filepath', help='Path(s) to spectra files (Thermo .raw, SCIEX .wiff (with its .wiff.scan), Bruker (timsTOF, Q-TOF, ion traps) and Agilent MassHunter .d folders, Waters .raw folders, .mzML, .mzXML, mzData (.mzdata/.mzdata.xml), .mgf, each also gzipped (.mzML.gz), .cc/.xlsx from extract_spectra) and/or folders of .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files; several files are harmonized with wrap_inference_batch', type=str, nargs='+', required=True)
+    parser.add_argument('--spectra_filepath', help='Path(s) to spectra files (Thermo .raw, SCIEX .wiff (with its .wiff.scan), Bruker (timsTOF, Q-TOF, ion traps) and Agilent MassHunter .d folders, Waters .raw folders, .mzML, .mzXML, mzData (.mzdata/.mzdata.xml), .mgf, each also gzipped (.mzML.gz), .cc/.xlsx from extract_spectra; MALDI-TOF: Bruker flex folders, .t2d, .mzML, .mzXML, .txt) and/or folders of .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files; several files are harmonized with wrap_inference_batch', type=str, nargs='+', required=True)
     parser.add_argument('--glycan_class', help='Glycan class, or several measured together in one run (e.g., N O)', type=str, nargs='+', choices=['O', 'N', 'free', 'lipid'], required=True)
     parser.add_argument('--mode', help='Ion mode; the polarity stored in the file overrides it; default: negative', type=str, choices=['negative', 'positive'], required=False)
     parser.add_argument('--max_charge', help='Maximum absolute precursor charge to consider; default: 3', type=int, required=False)
@@ -93,14 +93,14 @@ def main(argv=None):
     # Windows shells pass wildcards (data\*.mzML) on as typed; they are expanded here, as other shells do
     args.spectra_filepath = [q for p in args.spectra_filepath for q in (sorted(glob.glob(p)) or [p] if any(c in p for c in '*?[') and not os.path.exists(p) else [p])]
     # A .d or Waters .raw folder is one run (a shell completes it with a trailing separator); any other folder gives its runs, but not the ._ files of
-    # metadata macOS writes beside every file it copies to a drive or share
-    filepaths = [f for p in map(os.path.normpath, args.spectra_filepath) for f in ([os.path.join(p, x) for x in sorted(os.listdir(p)) if x.lower().endswith(('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mzdata.gz', '.mzdata.xml.gz', '.mgf.gz')) and not x.startswith('._')]
-                                                                              if os.path.isdir(p) and not p.lower().endswith(('.d', '.raw')) else [p])]
+    # metadata macOS writes beside every file it copies to a drive or share, and one of MALDI spectra (Bruker flex, a fid in a folder below it) is one run too
+    filepaths = [f for p in map(os.path.normpath, args.spectra_filepath) for f in ([os.path.join(p, x) for x in sorted(os.listdir(p)) if x.lower().endswith(('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mzdata.gz', '.mzdata.xml.gz', '.mgf.gz', '.t2d')) and not x.startswith('._')]
+                                                                              if os.path.isdir(p) and not p.lower().endswith(('.d', '.raw')) else [p]) or ([p] if any('fid' in x for _, _, x in os.walk(p)) else [])]
     # A run given in several files is read once: from its .cc, else from its vendor file rather than a copy converted from it
     from candycrunch.utils import format_composition, one_file_per_run, write_excel
     filepaths = one_file_per_run(filepaths)
     if not filepaths:
-        parser.error('no .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files (or gzipped .mzML/.mzXML/.mzdata/.mgf) found in --spectra_filepath')
+        parser.error('no .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files (or gzipped .mzML/.mzXML/.mzdata/.mgf) or MALDI-TOF spectra (Bruker flex, .t2d) found in --spectra_filepath')
     missing = [f for f in filepaths if not os.path.exists(f)]
     if missing:
         parser.error(f"not found: {', '.join(missing)}")

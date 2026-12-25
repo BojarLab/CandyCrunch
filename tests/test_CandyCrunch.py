@@ -2108,6 +2108,73 @@ def test_maldi_readers(tmp_path):
         load_spectra_filepath(str(mzxml('esi.mzXML', 1, grid, ints, time = '', model = 'ESI-TOF')))
 
 
+def test_maldi_quantification(tmp_path, capsys):
+    # The MS spectra of a MALDI-TOF file are its glycan composition table: sodium adducts of N-glycans with a free reducing end, in amounts of our choosing, on a
+    # falling baseline, 150 ppm off, beside matrix peaks between the glycans' masses
+    rng = np.random.default_rng(0)
+    names = ['H3N2F1', 'H5N2', 'H6N2', 'H7N2', 'H8N2', 'H9N2', 'H3N3', 'H3N3F1', 'H4N3', 'H4N3F1', 'H5N3', 'H5N3F1', 'H3N4', 'H3N4F1', 'H4N4', 'H4N4F1', 'H5N4', 'H5N4F1', 'H3N5F1', 'H4N5F1',
+             'H5N5', 'H5N5F1', 'H6N5', 'H6N5F1', 'H5N4F2', 'H7N6', 'H7N6F1']
+    comps = [dict(zip(('Hex', 'HexNAc', 'dHex'), map(int, re.fullmatch(r'H(\d+)N(\d+)(?:F(\d+))?', n).groups(default = '0')))) for n in names]
+    comps = [{k: v for k, v in c.items() if v} for c in comps]
+    masses = np.array([composition_to_mass(c) + mass_dict['Na+'] for c in comps])
+    amounts = {name: np.exp(rng.normal(0, 1, len(comps))) for name in ('Control', 'Treated')}
+    grid = np.arange(np.sqrt(850), np.sqrt(2650), 0.0004) ** 2
+
+    def spectrum(amounts, masses = masses):
+        ions = [(mz * (1 + 150e-6) + k * 1.00286, 4000 * a * x) for mz, a in zip(masses, amounts) for k, x in enumerate(isotope_distribution({'C': int(mz * 0.0378), 'H': int(mz * 0.063), 'O': int(mz * 0.028)}, peaks = 6))]
+        ions += [(np.floor(mz) + (0.5 + 0.0005 * mz) % 1, 800.0) for mz in rng.uniform(860, 2600, 15)]
+        ints = 300 * np.exp(-grid / 1000) + rng.normal(0, 8, len(grid))
+        for mz, height in ions:
+            a, b = np.searchsorted(grid, [mz - 0.6, mz + 0.6])
+            # (the points lie ever further apart, with the square root of m/z, as the peaks widen)
+            ints[a:b] += height * np.exp(-0.5 * ((grid[a:b] - mz) / (0.1 * np.sqrt(mz / 1500))) ** 2)
+        return ints.clip(0).round()
+
+    def write(name, columns):
+        np.savetxt(tmp_path / name, np.column_stack([grid] + list(columns.values())), fmt = ['%.4f'] + ['%d'] * len(columns), delimiter = ',', header = ','.join(['m/z'] + list(columns)), comments = '')
+        return str(tmp_path / name)
+
+    def shares(df, column):
+        return {format_composition(c, 'letters'): x for c, x in zip(df['composition'], df[column]) if x > 0}
+    path = write('plate.csv', {name: spectrum(a) for name, a in amounts.items()})
+    df, peaks = wrap_inference(path, 'N', modification = 'custom', max_charge = 1, spectra = True)
+    said = capsys.readouterr().out
+    assert "in 2 of 2 MS spectra, as [M+Na]+ ions" in said and 'WARNING' not in said and 'Overriding' not in said
+    assert peaks == [None] * len(df) and df['top1_pred'].isna().all() and (df['num_spectra'] == 0).all() and (df['adduct'] == 'Na+').all() and (df['q_value'] <= 0.05).all()
+    assert abs(df['rel_abundance'].sum() - 100) < 1e-6 and df['notes'].str.startswith('MS signal only').all() and (df['ppm_error'] < 20).all()
+    for name, a in amounts.items():
+        found = shares(df, f'rel_abundance_{name}')
+        assert abs(sum(found.values()) - 100) < 1e-6 and sum(x for n, x in found.items() if n not in names) < 3
+        assert len(set(names) & set(found)) >= 25 and all(abs(found.get(n, 0) - x) < 0.15 * x + 0.5 for n, x in zip(names, a / a.sum() * 100))
+    # settings that do not fit (the defaults: a reduced glycan in negative mode; the file does not state its ion mode) give way to those its masses show
+    again = wrap_inference(path, 'N')
+    said = capsys.readouterr().out
+    assert "Overriding the reducing end to 'unreduced' and the ion mode to positive" in said
+    assert again.attrs['overrides'] == {'trap': 'other', 'modification': 'custom', 'mass_tag': None, 'max_charge': 3}
+    assert np.allclose(again['rel_abundance'], df['rel_abundance'])
+    # masses that no glycan has are no glycans
+    assert len(wrap_inference(write('other.csv', {'x': spectrum(amounts['Control'], masses + rng.uniform(-8, 8, len(masses)))}), 'N', modification = 'custom', max_charge = 1)) < 5
+    assert 'hardly any peak' in capsys.readouterr().out
+    # the user's own list alone, from the command line
+    from candycrunch import cli
+    cli.main(['--spectra_filepath', path, '--glycan_class', 'N', '--modification', 'unreduced', '--max_charge', '1', '--glycan_database', 'H5N2', 'H5N4F1', 'H5N4', '--composition_format', 'letters',
+              '--output', str(tmp_path / 'own.csv')])
+    own = pd.read_csv(tmp_path / 'own.csv')
+    assert sorted(own['composition']) == ['H5N2', 'H5N4', 'H5N4F1'] and own['rel_abundance_Control'].notna().all()
+    # a batch whose MS/MS spectra are files of their own: the glycan they name has its amounts from the MS spectra, whose charge carrier its precursor is read with
+    lost = {146.058: 20000, 162.053: 12000, 203.079: 14000, 365.132: 7000, 367.148: 26000, 570.227: 12000, 511.19: 5000}
+    data = base64.b64encode(np.array([[1809.75 - loss, i] for loss, i in sorted(lost.items(), reverse = True)]).astype('>f8').tobytes()).decode()
+    (tmp_path / 'msms.mzXML').write_text('<?xml version="1.0"?><mzXML xmlns="http://sashimi.sourceforge.net/schema_revision/mzXML_2.1"><msRun><parentFile fileName="C:/data/0_A2/1/1809.7500.LIFT/1SRef/fid" '
+                                         'fileType="RAWData"/><msInstrument><msModel category="msModel" value="Bruker Daltonics ultraFlex TOF/TOF"/></msInstrument><scan num="1" msLevel="2" polarity="+" '
+                                         f'retentionTime="PT0.00000000S"><peaks precision="64" byteOrder="network" pairOrder="m/z-int">{data}</peaks></scan></msRun></mzXML>')
+    features, tables = wrap_inference_batch([str(tmp_path / 'msms.mzXML'), path], 'N', 1.0, modification = 'custom', max_charge = 1)
+    at = [format_composition(c, 'letters') for c in features['composition']].index('H5N4F1')
+    named = features.iloc[at]
+    assert len(tables['msms']) == 1 and named['top1_pred'].endswith('GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc') and named[['n_files_ms2', 'evidence_msms', 'evidence_plate']].tolist() == [1, 'ms2', 'ms1_only']
+    assert abs(named['plate'] - shares(df, 'rel_abundance')['H5N4F1']) < 1e-6 and (features['n_files_ms2'] == 0).sum() == len(features) - 1 == len(df) - 1
+    assert np.allclose(np.sort(features['plate']), np.sort(df['rel_abundance'])) and (tables['plate']['evidence'] == 'ms1_only').all()
+
+
 def test_wrap_inference_refuses_dia_runs():
     # A data-independent run's window centers name none of the precursors fragmented together, so it ran to an empty result that read as wrong settings
     spectra = pd.DataFrame({'m/z': [550.0], 'RT': [10.0], 'peak_d': [{204.09: 100.0}]})

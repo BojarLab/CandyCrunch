@@ -918,7 +918,7 @@ def test_n_terminal_modification():
 def test_dimethyl_labels():
     # The Lys of stable-isotope dimethyl labeling as tokens: their masses, their glycowork names, a named label parsed to its token, the label on every fragment holding its
     # Lys, and an N-terminal label on the b and c ions a site ranking reads
-    from candycrunch.analysis import (AA_masses, CandyCrumbs, MODIFICATION_TOKENS, WATER_MASS, backbone_ions, build_glycopeptide_input, fragment_residue_mass,
+    from candycrunch.analysis import (AA_masses, BASIC_RESIDUES, CandyCrumbs, MODIFICATION_TOKENS, WATER_MASS, backbone_ions, build_glycopeptide_input, fragment_residue_mass,
                                       peptide_modification_mass, peptide_to_glycowork, rank_glycopeptide_sites)
     from glycowork.motif.tokenization import PROTON_MASS, PEPTIDE_MODIFICATIONS, composition_to_mass
     light = {token: AA_masses[token] - AA_masses['K'] for token in 'bouzeh'}
@@ -938,6 +938,9 @@ def test_dimethyl_labels():
     assert build_glycopeptide_input('NCSK', 'C2(Carboxymethyl)')['peptide'] == 'NJSK' and peptide_to_glycowork('NJSK') == 'NC[Carboxymethyl]SK'
     assert round(AA_masses['O'] - AA_masses['M'], 6) == 43.005814 == round(fragment_residue_mass('O') - AA_masses['M'], 6) and MODIFICATION_TOKENS['Carbamyl'] == {'K': 'r', 'M': 'O'}
     assert build_glycopeptide_input('WQMNFTVR', 'M3(Carbamyl);N4(HexNAc(3)Hex(3))')['peptide'] == 'WQONFTVR' and peptide_to_glycowork('WQONFTVR') == 'WQM[Carbamyl]NFTVR'
+    assert all(round(AA_masses[k] - AA_masses[r], 6) == 57.021464 == round(fragment_residue_mass(k) - AA_masses[r], 6) for k, r in ('BK', 'ZH'))
+    assert MODIFICATION_TOKENS['Carbamidomethyl'] == {'C': 'c', 'M': 'x', 'K': 'B', 'H': 'Z'} and {'B', 'Z'} <= BASIC_RESIDUES
+    assert build_glycopeptide_input('LHNVSK', 'H2(Carbamidomethyl);N3(HexNAc(2)Hex(5))')['peptide'] == 'LZNVSK' and peptide_to_glycowork('LZNVSB') == 'LH[Carbamidomethyl]NVSK[Carbamidomethyl]'
     from candycrunch.analysis import infer_glycosites
     assert all(infer_glycosites(p, 'N') == [0] for p in ('NAdK', 'NAvK', 'NAcK', 'NACK', 'NAJK', 'NAsK', 'NAtK')) and infer_glycosites('AsAtK', 'O') == []
     assert build_glycopeptide_input('NGWK', 'W3(Dioxidation)')['peptide'] == 'NGfK' and peptide_to_glycowork('NGf') == 'NGW[Dioxidation]' and abs(AA_masses['f'] - AA_masses['W'] - 31.98983) < 1e-5
