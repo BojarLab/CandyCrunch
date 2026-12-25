@@ -40,7 +40,7 @@ from candycrunch.inference import CandyCrunchCNN, load_weights, set_num_threads,
 from candycrunch.analysis import CandyCrumbs, PEPTIDE_ION_TYPES, supporting_ions, run_jobs, deisotope_ms2, precursor_metals, is_metal_cut, ranked_peaks
 from candycrunch.confidence import calibrated_confidence
 # (rt_drift, acidic_count and ACIDIC_RESIDUES live in utils, which the app and the reports import without this module; scripts import them from here too)
-from candycrunch.utils import read_mzml, read_mzxml, read_mzdata, read_mgf, read_raw_scan_table, read_raw_packet, read_masshunter, read_wiff, read_baf, read_tsf, read_waters, centroid_ion_trap, centroid_tof, mz_order, read_glycan_database, read_transition_list, run_labels, rt_drift, acidic_count, write_excel, ACIDIC_RESIDUES, TIMS_MS1_PEAKS, TIMS_MS2_PEAKS
+from candycrunch.utils import read_mzml, read_mzxml, read_mzdata, read_mgf, read_raw_scan_table, read_raw_packet, read_masshunter, read_wiff, read_baf, read_tsf, read_waters, read_flex, read_t2d, read_spectrum_text, untimed_export, centroid_ion_trap, centroid_tof, centroid_maldi, mz_order, read_glycan_database, read_transition_list, run_labels, rt_drift, acidic_count, write_excel, ACIDIC_RESIDUES, TIMS_MS1_PEAKS, TIMS_MS2_PEAKS
 
 this_dir = os.path.dirname(__file__)
 with open(os.path.join(this_dir, 'glycans.pkl'), 'rb') as f:
@@ -445,7 +445,7 @@ def process_mzML_stack(filepath, num_peaks = 1000,
         # analyzer and charge states without a word
         ns = spectrum['element'].tag[:-len('spectrum')]
         if spectrum['rt'] is None and spectrum['ms_level'] in (1, ms_level):
-            raise ValueError(f"{os.path.basename(filepath)} has no scan start time for spectrum {spectrum['element'].get('id', '')} (e.g., MALDI spectra); "
+            raise ValueError(f"{os.path.basename(filepath)} has no scan start time for spectrum {spectrum['element'].get('id', '')}; "
                              f"CandyCrunch needs retention times")
         if spectrum['ms_level'] == ms_level + 1 and spectrum['precursor'] and mzs:
             # An MS3 spectrum fragments one fragment of an MS2 spectrum; its precursors are listed latest stage first, each referencing its
@@ -914,6 +914,72 @@ def process_raw_stack(filepath, num_peaks = 1000, ms_level = 2, intensity = Fals
         df_out.attrs['acquisition'] = 'DIA'
     if extract_ms1:
         df_out.attrs['ms1'] = ms1
+    return df_out
+
+
+def process_maldi_stack(filepath, num_peaks = 1000, intensity = False, extract_ms1 = False, tof_peaks = TIMS_MS2_PEAKS):
+    """function extracting the spectra of MALDI-TOF files, which have no time axis\n
+   | Arguments:
+   | :-
+   | filepath (string): absolute path to a Bruker flex folder (one spectrum's, or any folder above several), a SCIEX .t2d file, a text file of m/z and
+   |                    intensities (.txt, .xy, .csv, .tsv), or an .mzML or .mzXML export of either instrument
+   | num_peaks (int): max number of peaks to extract from an MS/MS spectrum; default:1000
+   | tof_peaks (int or None): the most intense centroids an MS/MS spectrum keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
+   | intensity (bool): whether to give the MS/MS spectra a precursor ion intensity, which no such file states (nan); default:False
+   | extract_ms1 (bool): whether to keep the MS spectra, as survey scans at RT 0; default:False\n
+   | Returns:
+   | :-
+   | Returns a pandas dataframe of the MS/MS spectra as process_mzML_stack does (scan: a spectrum's name, else its number in the file), all at RT 0 and singly charged
+   | unless stated otherwise; attrs maldi and no_rt (True), detected_mode, detected_trap ('other', a TOF), spectra (the names of the MS spectra, the file's where
+   | they have none), and ms1 (their peaks above the baseline with their areas, one survey scan each)
+   """
+    from scipy.ndimage import minimum_filter1d
+    ext, name = os.path.splitext(filepath)[1].lower(), os.path.splitext(os.path.basename(os.path.normpath(filepath)))[0]
+    if os.path.isdir(filepath):
+        spectra = read_flex(filepath)
+    elif ext == '.t2d':
+        spectra = [read_t2d(filepath)]
+    elif ext == '.mzxml':
+        # CompassXport leaves out a LIFT spectrum's precursor, which its source path names (.../1647.7334.LIFT/1SRef/fid)
+        spectra = ({'name': '', 'ms_level': s['msLevel'], 'polarity': s.get('polarity'), 'm/z array': s['m/z array'], 'intensity array': s['intensity array'], 'centroided': s.get('centroided') == '1',
+                    'precursor': s['precursorMz'][0]['precursorMz'] if s['precursorMz'] else float(m.group(1)) if (m := re.search(r'[/\\](\d+(?:\.\d+)?)\.LIFT', s['parent'] or '')) else None,
+                    'charge': s['precursorMz'][0].get('precursorCharge') if s['precursorMz'] else None} for s in read_mzxml(filepath))
+    elif ext == '.mzml':
+        spectra = ({'name': '', 'ms_level': s['ms_level'] or 1, 'polarity': '-' if 'MS:1000129' in terms else '+' if 'MS:1000130' in terms else None, 'm/z array': s['peaks'][:, 0],
+                    'intensity array': s['peaks'][:, 1], 'centroided': 'MS:1000127' in terms, 'precursor': (s['precursor'] or {}).get('mz'), 'charge': (s['precursor'] or {}).get('charge')}
+                   for s in read_mzml(filepath) for terms in [{cv.get('accession') for cv in s['element'].iter()}])
+    else:
+        spectra = read_spectrum_text(filepath)
+    rows, names, ms1_mzs, ms1_ints, detected_mode = [], [], [], [], None
+    for n, s in enumerate(spectra, start = 1):
+        detected_mode = detected_mode or {'+': 'positive', '-': 'negative'}.get(s['polarity'])
+        peaks = np.stack([s['m/z array'], s['intensity array']], axis = 1).astype(np.float64)
+        peaks = peaks[np.argsort(peaks[:, 0], kind = 'stable')]
+        # Few exports say whether they hold a profile or picked peaks. The points of a profile are close, and evenly spaced in flight time, i.e., in sqrt(m/z)
+        steps = np.diff(np.unique(peaks[:, 0]))
+        if not s.get('centroided') and len(steps) > 1000 and np.median(steps) < 0.25:
+            even = np.diff(np.sqrt(np.unique(peaks[:, 0])))
+            even = even / minimum_filter1d(even, 101)
+            if np.mean(np.abs(even - np.round(even)) < 0.15) > 0.5:
+                peaks = centroid_maldi(peaks[:, 0], peaks[:, 1])
+        if s['ms_level'] == 1 and len(peaks):
+            names.append(s['name'] or name)
+            ms1_mzs.append(peaks[:, 0].astype(np.float32))
+            ms1_ints.append(peaks[:, 1].astype(np.float32))
+        elif s['ms_level'] == 2 and s['precursor'] and len(peaks):
+            # As in the other TOF readers, the unfragmented precursor envelope is not a fragment
+            peaks = peaks[peaks[:, 0] < s['precursor'] - 1.5]
+            peaks = peaks[np.argsort(-peaks[:, 1], kind = 'stable')][:min(num_peaks, tof_peaks or num_peaks)]
+            if len(peaks):
+                rows.append([s['precursor'], dict(zip(*peaks.T.tolist())), 0.0, abs(s.get('charge') or 1), np.nan, s['name'] or n, None, 'tof', s['polarity'], None, None, None, 0.0])
+    df_out = pd.DataFrame(rows, columns = ['m/z', 'peak_d', 'RT', 'precursor_charge', 'intensity', 'scan', 'activation'] + SPECTRUM_DETAILS)
+    if not intensity:
+        df_out = df_out.drop(columns = 'intensity')
+    # (without detected_ms1_trap, as a MALDI-TOF precursor m/z, off by up to 100s of ppm, pins no composition as an orbitrap's or a Q-TOF's does)
+    df_out.attrs.update(maldi = True, no_rt = True, detected_mode = detected_mode, detected_trap = 'other', detected_ms1_trap = None, tof_peaks = tof_peaks, spectra = names)
+    if extract_ms1:
+        df_out.attrs['ms1'] = (np.zeros(len(names)), np.concatenate(ms1_mzs) if names else np.zeros(0, np.float32), np.concatenate(ms1_ints) if names else np.zeros(0, np.float32),
+                               np.concatenate([[0], np.cumsum([len(m) for m in ms1_mzs], dtype = np.int64)]))
     return df_out
 
 
@@ -4802,7 +4868,8 @@ def load_spectra_filepath(spectra_filepath, extract_ms1 = False, peak_arrays = F
    | Arguments:
    | :-
    | spectra_filepath (string): a Thermo .raw file, a Waters .raw folder, a SCIEX .wiff file (its .wiff.scan beside it), a Bruker .d folder (timsTOF, Q-TOF or ion trap), an mzML, mzXML or
-   |                            mgf file, a .zip of one such run (a .d or .raw folder zipped with or without the folder itself), or a .cc/.xlsx file from extract_spectra
+   |                            mgf file, a .zip of one such run (a .d or .raw folder zipped with or without the folder itself), or a .cc/.xlsx file from extract_spectra;
+   |                            MALDI spectra (process_maldi_stack): a Bruker flex folder (or a .zip of one), a SCIEX .t2d file, an mzML, mzXML, or text file
    | extract_ms1 (bool): whether to also keep the survey scans (attrs['ms1']), for XIC quantification and precursor refinement; default:False
    | peak_arrays (bool): whether a Thermo .raw file or a .cc gives each spectrum's peaks as two arrays (columns peak_mz and peak_int) instead of a peak
    |                     dictionary (peak_d), for data-independent runs too large for peak dictionaries; other files keep peak_d; default:False
@@ -4835,10 +4902,13 @@ def _read_spectra_file(spectra_filepath, extract_ms1 = False, peak_arrays = Fals
             names = [n for n in archive.namelist() if not n.endswith('/') and not n.startswith('__MACOSX/') and not os.path.basename(n).startswith('._')]
             runs = {next(('/'.join(parts[:i + 1]) for i, part in enumerate(parts) if part.lower().endswith(('.d', '.raw', '.wiff', '.mzml', '.mzxml', '.mzdata',
                                                                                                           '.mzdata.xml', '.mgf'))), None) for parts in (n.split('/') for n in names)} - {None}
+            stem = os.path.splitext(name)[0]
             if not runs and {n.lower() for n in names} & {'analysis.tdf', 'analysis.tsf', 'analysis.yep', 'analysis.baf', 'acqdata/msscan.bin', '_functns.inf'}:
-                stem = os.path.splitext(name)[0]
                 runs = {stem if stem.lower().endswith(('.d', '.raw')) else stem + ('.raw' if '_functns.inf' in {n.lower() for n in names} else '.d')}
                 root = next(iter(runs))
+            elif not runs and any(n.split('/')[-1] == 'fid' for n in names):
+                # MALDI spectra of a Bruker flex instrument, one or more folders deep, of which only the fid and acqus files are read
+                names, runs, root = [n for n in names if n.split('/')[-1] in ('fid', 'acqus')], {stem}, stem
             else:
                 root = None
             if len(runs) != 1:
@@ -4846,7 +4916,7 @@ def _read_spectra_file(spectra_filepath, extract_ms1 = False, peak_arrays = Fals
                                  if runs else f"{name} holds no run CandyCrunch reads.")
             folder = tempfile.mkdtemp(prefix = 'candycrunch_')
             try:
-                archive.extractall(os.path.join(folder, root) if root else folder)
+                archive.extractall(os.path.join(folder, root) if root else folder, names)
                 return load_spectra_filepath(os.path.join(folder, *next(iter(runs)).split('/')), extract_ms1 = extract_ms1, peak_arrays = peak_arrays,
                                              tof_peaks = tof_peaks)
             finally:
@@ -4885,6 +4955,8 @@ def _read_spectra_file(spectra_filepath, extract_ms1 = False, peak_arrays = Fals
         return stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
     if ext in (".mzml", ".mzxml"):
         try:
+            if untimed_export(spectra_filepath):
+                return process_maldi_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
             if ext == ".mzml":
                 return process_mzML_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
             return process_mzXML_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1)
@@ -4913,6 +4985,10 @@ def _read_spectra_file(spectra_filepath, extract_ms1 = False, peak_arrays = Fals
             except SyntaxError as e:
                 raise ValueError(f"{os.path.basename(spectra_filepath)} is not a complete mzData file ({e}); it may have been cut short while being copied or "
                                  f"downloaded") from e
+    if os.path.basename(spectra_filepath) == 'fid':
+        spectra_filepath = os.path.dirname(os.path.abspath(spectra_filepath))
+    if ext in (".t2d", ".txt", ".xy", ".csv", ".tsv") or any('fid' in files for _, _, files in os.walk(spectra_filepath)):
+        return process_maldi_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
     if ext == ".mgf":
         rows, agilent, signs, titled, timed = [], [], set(), [], []
         for spectrum in read_mgf(spectra_filepath):
@@ -5063,7 +5139,7 @@ def _read_spectra_file(spectra_filepath, extract_ms1 = False, peak_arrays = Fals
                 loaded_file.attrs[f'detected_{k}'] = detected.iloc[0] if len(detected) else None
         return loaded_file
     raise ValueError(f"{os.path.basename(os.path.normpath(spectra_filepath))} is not a file type CandyCrunch reads (Thermo .raw file, Waters .raw folder, SCIEX .wiff, Bruker or Agilent MassHunter .d folder, "
-                     f".mzML, .mzXML, mzData, .mgf, a .zip of one of these, or .cc/.xlsx made by extract_spectra)")
+                     f".mzML, .mzXML, mzData, .mgf, a MALDI spectrum as a Bruker flex folder, .t2d, or text file, a .zip of one of these, or .cc/.xlsx made by extract_spectra)")
 
 
 # Hash of the code that turns spectra files into spectra (the readers in utils.py and the loader functions above), taken at import, before the app or
@@ -5072,7 +5148,7 @@ try:
     SPECTRA_LOADER = hashlib.sha1(''.join([inspect.getsource(inspect.getmodule(read_mzml))] + [inspect.getsource(f) for f in (
         refine_precursor_mz, refine_tof_precursors, process_mzML_stack, process_mzXML_stack, process_raw_stack, process_tdf_stack, process_yep_stack,
         process_masshunter_stack, process_baf_stack, process_tsf_stack, process_waters_stack, process_wiff_stack,
-        process_mzdata_stack, load_spectra_filepath, _read_spectra_file, electron_capture_activation)]).encode()).hexdigest()[:12]
+        process_mzdata_stack, process_maldi_stack, load_spectra_filepath, _read_spectra_file, electron_capture_activation)]).encode()).hexdigest()[:12]
 except (OSError, TypeError):
     SPECTRA_LOADER = None
 # Minutes around a peak that extract_spectra(region = ...) keeps, for misprediction reports: tails and neighboring isomers of PGC peaks lie within it
@@ -5100,7 +5176,8 @@ def extract_spectra(spectra_filepath, output_filepath = None, file_format = 'xls
         raise ValueError(f"Unknown file_format {file_format!r}; use 'xlsx' or 'cc'.")
     cc = os.fspath(output_filepath or '.' + file_format).lower().endswith('.cc')
     stem = re.sub(r'(?i)(\.(d|raw|wiff|mzml|mzxml|mzdata\.xml|mzdata|mgf)\.(zip|gz)|\.mzdata\.xml)$', '', os.path.normpath(spectra_filepath))
-    stem = os.path.splitext(stem)[0] if stem == os.path.normpath(spectra_filepath) else stem
+    # (a MALDI folder's name has no extension: 'patient 1.5')
+    stem = os.path.splitext(stem)[0] if stem == os.path.normpath(spectra_filepath) and not (os.path.isdir(stem) and not stem.lower().endswith(('.d', '.raw'))) else stem
     # A whole run goes into a .cc from peak arrays, which a data-independent run needs (its peak dictionaries would take ~15 GB) and which give the file the
     # dictionaries would
     # (a .cc keeps every centroid of a TOF spectrum, up to 1,000, which the loader cuts to the tof_peaks asked when the file is read; an .xlsx holds the default's)
@@ -7276,8 +7353,8 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
    | extra_thresh (float): model probability from which to allow cross-class predictions (e.g., N-glycans in O-glycan samples); below it, they are only allowed if more likely than every in-class structure of that composition; default:0.2
    | crumbs_thresh (float): threshold for annotation score to keep predictions; 2 lower for files with orbitrap or timsTOF survey scans, whose accurate precursor mass already confirms the composition; default:3
    | ppm_thresh (float): ppm error threshold for filtering; default:300
-   | fragment_tolerance (float): fragment mass tolerance in Da, in place of the MS2 analyzer's (orbitrap 0.02 Da within 15 ppm, TOF 0.05 Da, ion traps the
-   |                             precursor window of ppm_thresh); default:None
+   | fragment_tolerance (float): fragment mass tolerance in Da, in place of the MS2 analyzer's (orbitrap 0.02 Da within 15 ppm, TOF 0.05 Da, ion traps and
+   |                             MALDI-TOF/TOF the precursor window of ppm_thresh); default:None
    | fragment_ppm (float): fragment mass tolerance in ppm, alone or on top of fragment_tolerance; default:None
    | filter_out (set): set of monosaccharide or modification types that is used to filter out compositions (e.g., if you know there is no Pen); Ac is always left out of permethylated and peracetylated samples; default:{'HexA'}
    | supplement (bool): whether to impute observed biosynthetic intermediaries from biosynthetic networks; default:True
@@ -7740,9 +7817,10 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # matched within 15 ppm, as the app annotates them: GPST000548 +0.010, GPST000403 +0.001 (10 ppm +0.010/+0.006, 20 ppm as 15). TOF MS2 keep 0.05 Da:
     # 50 ppm lost GPST000570 N 0.032 and O 0.015. A fragment tolerance of the user's replaces the analyzer's (a ppm alone with a Da window as wide as it is at
     # m/z 5000, so that the ppm decides); with ion-trap MS2 it only sets where fragments are annotated, as the steps that weigh fragments as accurate MS2 take
-    # orbitrap and TOF MS2 only
+    # orbitrap and TOF MS2 only. The fragments of a MALDI-TOF/TOF spectrum, whose calibration is made for its precursor, sit up to 0.5 Da off, all by about the same
+    # shift, so they are matched in the precursor window
     if fragment_tolerance is None and fragment_ppm is None:
-        fragment_tolerance, fragment_ppm = {'orbitrap': (0.02, 15), 'other': (0.05, None)}.get(trap, (None, None))
+        fragment_tolerance, fragment_ppm = {'orbitrap': (0.02, 15), 'other': (mass_tolerance if loaded_file.attrs.get('maldi') else 0.05, None)}.get(trap, (None, None))
     elif fragment_tolerance is None:
         fragment_tolerance = fragment_ppm * 5000 / 1e6
     annotation_tolerance = (fragment_tolerance, fragment_ppm)
@@ -8908,8 +8986,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
    | extra_thresh (float): model probability from which to allow cross-class predictions (e.g., N-glycans in O-glycan samples); below it, they are only allowed if more likely than every in-class structure of that composition; default:0.2
    | crumbs_thresh (float): threshold for annotation score to keep predictions; 2 lower for files with orbitrap or timsTOF survey scans, whose accurate precursor mass already confirms the composition; default:3
    | ppm_thresh (float): ppm error threshold for filtering; default:300
-   | fragment_tolerance (float): fragment mass tolerance in Da, in place of the MS2 analyzer's (orbitrap 0.02 Da within 15 ppm, TOF 0.05 Da, ion traps the
-   |                             precursor window of ppm_thresh); default:None
+   | fragment_tolerance (float): fragment mass tolerance in Da, in place of the MS2 analyzer's (orbitrap 0.02 Da within 15 ppm, TOF 0.05 Da, ion traps and
+   |                             MALDI-TOF/TOF the precursor window of ppm_thresh); default:None
    | fragment_ppm (float): fragment mass tolerance in ppm, alone or on top of fragment_tolerance; default:None
    | filter_out (set): set of monosaccharide or modification types to filter out; Ac is always left out of permethylated and peracetylated samples; default:{'HexA'}
    | supplement (bool): whether to impute observed biosynthetic intermediaries from biosynthetic networks; default:True

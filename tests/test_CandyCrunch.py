@@ -1957,7 +1957,7 @@ def test_run_activation_in_tables(tmp_path):
 
 def test_mzxml_without_ms2_or_rt(tmp_path):
     # Runs without MS2 spectra (full-MS profiling, MSn files of MS3 and higher stages only) load as an empty table, which extract_spectra refuses
-    # with its own error; MALDI spectra exported to mzXML have no retention times
+    # with its own error; the reader of chromatography runs asks for their retention times, which MALDI spectra (test_maldi_readers) do not have
     data = base64.b64encode(np.array([[500.0, 10.0], [600.0, 20.0]]).astype('>f8').tobytes()).decode()
     def write(name, scans):
         path = tmp_path / name
@@ -1974,6 +1974,138 @@ def test_mzxml_without_ms2_or_rt(tmp_path):
     path = write('maldi.mzXML', [(1, 2, '', '<precursorMz precursorIntensity="0">1288.6</precursorMz>')])
     with pytest.raises(ValueError, match = 'has no retentionTime'):
         process_mzXML_stack(path)
+
+
+def test_maldi_readers(tmp_path):
+    # MALDI-TOF spectra have no time axis: a Bruker flex folder (fid and acqus), a SCIEX .t2d, the text and mzXML exports of either; their MS spectra are kept as
+    # survey scans at RT 0 with their peaks picked, their MS/MS spectra as singly charged rows at RT 0
+    rng = np.random.default_rng(0)
+    peaks = {1257.42: 8000.0, 1258.42: 5000.0, 1485.53: 20000.0, 1663.58: 3000.0}
+
+    def profile(mzs, peaks, width = 0.1, background = 500.0, noise = 20.0):
+        # peaks on a baseline that falls with m/z, as the matrix gives it
+        return sum(h * np.exp(-0.5 * ((mzs - mz) / width) ** 2) for mz, h in peaks.items()) + background * np.exp(-mzs / 1000) * 3 + rng.normal(0, noise, len(mzs))
+
+    def strongest(mzs, ints, k = 4):
+        return np.sort(np.asarray(mzs)[np.argsort(-np.asarray(ints), kind = 'stable')[:k]])
+
+    def read(path, **kwargs):
+        df = load_spectra_filepath(str(path), extract_ms1 = True, **kwargs)
+        assert df.attrs['maldi'] and df.attrs['no_rt'] and (df['RT'] == 0).all() and df.attrs['detected_trap'] == 'other'
+        rts, mzs, ints, offsets = df.attrs['ms1']
+        assert (rts == 0).all() and len(rts) == len(df.attrs['spectra'])
+        return df, [(mzs[a:b], ints[a:b]) for a, b in zip(offsets[:-1], offsets[1:])]
+    grid = np.sqrt(np.arange(800, 2000, 0.02)[[0, -1]])
+    grid = np.arange(grid[0], grid[1], 0.0003) ** 2
+    ints = np.round(profile(grid, peaks))
+    found = centroid_maldi(grid, ints)
+    assert np.allclose(strongest(*found.T), list(peaks), atol = 0.02)
+    # areas are proportional to the peaks above the baseline, which is no peak itself (at 3 noise widths, a few of the 50,000 points' maxima are); the points lie
+    # ever further apart, with the square root of m/z, so fewer of them fall on a peak of the same width
+    areas = {mz: found[np.abs(found[:, 0] - mz).argmin(), 1] / h * np.sqrt(mz / 1485.53) for mz, h in peaks.items()}
+    assert np.ptp(list(areas.values())) < 0.1 * areas[1485.53] and np.sort(found[:, 1])[-5] < 0.1 * found[:, 1].max()
+    assert len(centroid_maldi(grid, np.zeros(len(grid)))) == 0 and len(centroid_maldi([1.0, 2.0], [3.0, 4.0])) == 2
+    # counts written without the points that have none
+    counts = rng.poisson(profile(grid, {mz: h / 500 for mz, h in peaks.items()}, background = 0.2, noise = 0).clip(0)).astype(float)
+    assert np.allclose(strongest(*centroid_maldi(grid[counts > 0], counts[counts > 0]).T), list(peaks), atol = 0.05)
+    # a flex folder: a sample with an MS spectrum of either calibrator and a LIFT spectrum
+    delay, step, n = 36770.0, 0.2, 110000
+    times = delay + step * np.arange(n)
+
+    def flex(folder, calibration, mzs, peaks, extra = '', **kwargs):
+        folder.mkdir(parents = True)
+        np.round(profile(mzs, peaks, **kwargs)).astype('<i4').tofile(folder / 'fid')
+        (folder / 'acqus').write_text('##TITLE=  XMASS Parameter file\n##$BYTORDA= 0 \n##$DELAY= 36770 \n##$DW= 0.2 \n##$ML1= 750000 \n##$ML2= 300 \n##$ML3= 0 \n##$POLARI= 0 \n'
+                                      f'##$NTBCal= <V3.0CCalibrator 10 1 0 0 \n V1.0CHPCData  Order 0 {calibration} > \n{extra}##END= \n')
+    s = (times - 300) / np.sqrt(1e12 / 750000)
+    flex(tmp_path / 'plate' / '0_A2' / '1' / '1SRef', f'V3.0CTOFCalibrationConstants {delay} {step} 300 750000 0 2 V3.0CTOFCalibrationConstants 0 0 0 0 0 -1', s ** 2, peaks)
+    for _ in range(20):
+        s = (times - 240 + 0.3 * s ** 2 - 0.002 * s ** 3) / np.sqrt(1e12 / 740000)
+    flex(tmp_path / 'plate' / '0_A10' / '1' / '1SRef', f'V1.0CTOF2CalibrationConstants {delay} {step} 240 740000 -0.3 0.002 0.5 2', s ** 2 - 0.5, peaks)
+    lift = [-478.6, 868.8, 0.88, -0.1675, 0.00758, -0.000174, 1.6e-06]
+    s = np.linspace(8.4, 36.7, n)
+    flight = np.polynomial.Polynomial(lift)(s) + 2000.0
+    lift_times = 9000 + 0.4 * np.arange(n)
+    # (its polynomial holds between 8.4 and 36.7, the square roots of m/z 70 and 1347; the reference mass' polynomial before it is not the precursor's)
+    lifted = np.interp(lift_times[(lift_times > flight[0]) & (lift_times < flight[-1])], flight, s) ** 2
+    numbers = ' '.join(map(str, lift))
+    flex(tmp_path / 'plate' / '0_A2' / '1' / '1135.4500.LIFT' / '1SRef', f'V1.0CLift2CalibrationConstants V3.0CTOFCalibrationConstants {lift_times[lift_times > flight[0]][0]} 0.4 0 0 0 2 9 '
+         f'V1.0CCalibPolynomial V1.0VectorDouble 7 -425.3 847.1 4.0 -0.45 0.02 -0.0005 5.2e-06  757.39 8.37 27.5  0 1990.0 2000.0 1135.45 V1.0CCalibPolynomial V1.0VectorDouble 7 {numbers}  '
+         f'1135.45 8.4 36.7  0 0 V1.0CLift2CalibrationConstants', lifted, {300.16: 9000.0, 446.21: 7000.0, 503.23: 3000.0, 989.39: 12000.0, 1135.45: 9000.0}, extra = '##$Parent= 1135.45 \n', width = 0.05)
+    df, survey = read(tmp_path / 'plate')
+    assert df.attrs['spectra'] == ['0_A2/1/1SRef', '0_A10/1/1SRef'] and df.attrs['detected_mode'] == 'negative'
+    assert all(np.allclose(strongest(*x), list(peaks), atol = 0.02) for x in survey)
+    # the LIFT spectrum has its precursor's calibration, and the precursor itself is no fragment
+    assert df['m/z'].tolist() == [1135.45] and df['precursor_charge'].tolist() == [1] and df['scan'].tolist() == ['0_A2/1/1135.4500.LIFT/1SRef'] and len(df['peak_d'][0]) <= 100
+    assert np.allclose(np.sort(list(df['peak_d'][0])[:4]), [300.16, 446.21, 503.23, 989.39], atol = 0.03) and max(df['peak_d'][0]) < 1134
+    # the same from a zip of the folder, one spectrum's folder, its fid, and a .cc
+    with zipfile.ZipFile(tmp_path / 'plate.zip', 'w') as archive:
+        for path in sorted((tmp_path / 'plate').rglob('*')):
+            if path.is_file():
+                archive.write(path, path.relative_to(tmp_path))
+        archive.writestr('__MACOSX/plate/0_A2/1/1SRef/._fid', b'')
+    zipped, again = read(tmp_path / 'plate.zip')
+    assert zipped['peak_d'].tolist() == df['peak_d'].tolist() and all(np.array_equal(a[0], b[0]) for a, b in zip(survey, again))
+    single = tmp_path / 'plate' / '0_A2' / '1' / '1SRef'
+    assert all(np.array_equal(read(path)[1][0][0], survey[0][0]) for path in (single, single / 'fid')) and read(single)[0].attrs['spectra'] == ['1SRef']
+    (tmp_path / 'plate').rename(tmp_path / 'plate 1.5')
+    written = extract_spectra(str(tmp_path / 'plate 1.5'), file_format = 'cc')
+    assert written == str(tmp_path / 'plate 1.5.cc')
+    stored, again = read(written)
+    assert stored['peak_d'].tolist() == df['peak_d'].tolist() and stored.attrs['spectra'] == df.attrs['spectra'] and np.array_equal(again[1][0], survey[1][0])
+    # a .t2d, whose flight times bend with m/z, and, in an MS/MS spectrum, with the precursor
+    for name, precursor in (('ms.t2d', 0.0), ('msms.T2D', 1700.0)):
+        a, b = 2.6e-7, 2e-5 if not precursor else 0.012
+        bend = b / np.sqrt(precursor) if precursor else b
+        s = np.linspace(28, 45, n)
+        flight = 100 + (s - bend * s ** 2) / np.sqrt(a)
+        grid_t = np.linspace(flight[0], flight[-1], n)
+        packed = zlib.compress(profile(np.interp(grid_t, flight, s) ** 2, peaks).astype('<f4').tobytes())
+        header = bytearray(0x1e4)
+        header[:8] = b'\xf1\xb6\xa4\x00\x34\x12\x5a\xa5'
+        struct.pack_into('<2I2d', header, 0xc8, n, len(packed), grid_t[0], grid_t[1] - grid_t[0])
+        struct.pack_into('<4d', header, 0x10c, 100, a, b, precursor)
+        (tmp_path / name).write_bytes(bytes(header) + packed)
+        df, survey = read(tmp_path / name)
+        assert np.allclose(strongest(*survey[0]) if not precursor else np.sort(list(df['peak_d'][0])[:4]), list(peaks), atol = 0.02) and df['m/z'].tolist() == [1700.0] * bool(precursor)
+    (tmp_path / 'short.t2d').write_bytes((tmp_path / 'ms.t2d').read_bytes()[:5000])
+    with pytest.raises(ValueError, match = 'cut short'):
+        load_spectra_filepath(str(tmp_path / 'short.t2d'))
+    # text: a profile without header lines, a table of several spectra, a peak list that names its columns, and a decimal comma
+    np.savetxt(tmp_path / 'a.xy', np.stack([grid, ints], axis = 1), fmt = ['%.4f', '%d'])
+    df, survey = read(tmp_path / 'a.xy')
+    assert df.empty and df.attrs['spectra'] == ['a'] and np.allclose(strongest(*survey[0]), list(peaks), atol = 0.02)
+    (tmp_path / 'b.csv').write_text('m/z,Control,Treated\n' + ''.join(f'{m:.4f},{i:.0f},{2 * i:.0f}\n' for m, i in zip(grid, ints)))
+    df, survey = read(tmp_path / 'b.csv')
+    assert df.attrs['spectra'] == ['Control', 'Treated'] and all(np.allclose(strongest(*x), list(peaks), atol = 0.02) for x in survey)
+    (tmp_path / 'c.txt').write_text('Spectrum: F:\\plate\\1SRef\n\nm/z\ttime\tIntens.\tSN\n1257,42\t30940,1\t730,2\t24,5\n1485,53\t33960\t987\t40\n', encoding = 'latin-1')
+    df, survey = read(tmp_path / 'c.txt')
+    assert np.allclose(survey[0], [[1257.42, 1485.53], [730.2, 987.0]])
+    (tmp_path / 'notes.txt').write_text('no spectrum\n')
+    with pytest.raises(ValueError, match = 'no columns of m/z and intensities'):
+        load_spectra_filepath(str(tmp_path / 'notes.txt'))
+    # mzXML as CompassXport writes it: time 0, neither profile nor centroids stated, and a LIFT spectrum's precursor only in its source path; without any time, too
+    fragments = {300.16: 9000.0, 446.21: 7000.0, 503.23: 3000.0, 989.39: 12000.0}
+    small = np.arange(np.sqrt(200), np.sqrt(1140), 0.0003) ** 2
+
+    def mzxml(name, level, mzs, ints, time = ' retentionTime="PT0.00000000S"', source = '', model = 'Bruker Daltonics ultraFlex TOF/TOF'):
+        data = base64.b64encode(np.stack([mzs, ints], axis = 1).astype('>f8').tobytes()).decode()
+        (tmp_path / name).write_text(f'<?xml version="1.0"?><mzXML xmlns="http://sashimi.sourceforge.net/schema_revision/mzXML_2.1"><msRun><parentFile fileName="C:/data/0_A2/1/{source}1SRef/fid" '
+                                     f'fileType="RAWData"/><msInstrument><msModel category="msModel" value="{model}"/></msInstrument><scan num="1" msLevel="{level}" polarity="+"{time}><peaks '
+                                     f'precision="64" byteOrder="network" pairOrder="m/z-int">{data}</peaks></scan></msRun></mzXML>')
+        return tmp_path / name
+    df, survey = read(mzxml('ms.mzXML', 1, grid, ints))
+    assert df.attrs['detected_mode'] == 'positive' and np.allclose(strongest(*survey[0]), list(peaks), atol = 0.02)
+    assert np.array_equal(read(mzxml('untimed.mzXML', 1, grid, ints, time = '', model = ''))[1][0][0], survey[0][0])
+    path = mzxml('msms.mzXML', 2, small, np.round(profile(small, {m - 0.2: i for m, i in fragments.items()}, width = 0.05)), source = '1135.4500.LIFT/')
+    df, survey = read(path)
+    assert df['m/z'].tolist() == [1135.45] and not survey and np.allclose(np.sort(list(df['peak_d'][0])[:4]), np.array(list(fragments)) - 0.2, atol = 0.03)
+    # fragments 0.2 m/z off, as LIFT spectra give them, are annotated
+    out = wrap_inference(str(path), 'N', modification = 'PA', max_charge = 1)
+    assert len(out) == 1 and out['composition'].iat[0] == {'Hex': 3, 'HexNAc': 2, 'dHex': 1}
+    # a time axis is still asked of electrospray files
+    with pytest.raises(ValueError, match = 'has no retentionTime'):
+        load_spectra_filepath(str(mzxml('esi.mzXML', 1, grid, ints, time = '', model = 'ESI-TOF')))
 
 
 def test_wrap_inference_refuses_dia_runs():
@@ -3398,9 +3530,10 @@ def test_library_edge_cases(tmp_path):
     assert ion_trace(pair(20.0, 10.0), end(0.4) / (1 - 1e-5), 1.0, 0.5, 10.0).tolist() == [10.0]
     with pytest.raises(FileNotFoundError, match = 'does not exist'):
         load_spectra_filepath(str(tmp_path / 'missing.d'))
-    (tmp_path / 'table.csv').write_text('a,b')
-    with pytest.raises(ValueError, match = 'not a file type'):
-        load_spectra_filepath(str(tmp_path / 'table.csv'))
+    for name, error in (('table.pdf', 'not a file type'), ('table.csv', 'no columns of m/z and intensities')):
+        (tmp_path / name).write_text('a,b')
+        with pytest.raises(ValueError, match = error):
+            load_spectra_filepath(str(tmp_path / name))
     with pytest.raises(ValueError, match = 'file_format'):
         extract_spectra(str(tmp_path / 'table.csv'), file_format = 'csv')
     with pytest.raises(ValueError, match = 'no files'):

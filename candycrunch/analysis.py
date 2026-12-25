@@ -99,6 +99,7 @@ W_SIDE_CHAIN_LOSSES['d'] = W_SIDE_CHAIN_LOSSES['C'] + 45.987721
 W_SIDE_CHAIN_LOSSES['v'] = W_SIDE_CHAIN_LOSSES['C'] + 71.037114
 W_SIDE_CHAIN_LOSSES['J'] = W_SIDE_CHAIN_LOSSES['C'] + 58.005479
 W_SIDE_CHAIN_LOSSES['m'] = W_SIDE_CHAIN_LOSSES['M'] + 15.994915  # Met sulfoxide, the lost radical keeps the oxygen
+W_SIDE_CHAIN_LOSSES['O'] = W_SIDE_CHAIN_LOSSES['M'] + 43.005814  # Met whose S-methyl carbamidomethyl replaced (Met + CHNO), the lost radical keeps the group
 # the radical lost by a labeled Lys keeps the label on its Nepsilon (j: guanidinyl CH2N2, k: TMT, g: TMTpro, b, o, u, z: dimethyl light, 2H(4), 2H(4)13C(2), 2H(6)13C(2),
 # e, h: diethyl light, 13C(4))
 W_SIDE_CHAIN_LOSSES['j'] = W_SIDE_CHAIN_LOSSES['K'] + 42.02180
@@ -133,7 +134,9 @@ PEPTIDE_MODIFICATIONS.setdefault('Carboxymethyl', '+C2H2O2')
 # Cys alkylated by methyl methanethiosulfonate (Methylthio) or acrylamide (Propionamide) in place of iodoacetamide, carboxymethyl Cys, which iodoacetic acid makes and
 # iodoacetamide digests carry beside carbamidomethyl Cys (J, as no lowercase letter is left and I = L keys never need J), phospho-Ser and phospho-Thr (s, t),
 # Guanidinyl Lys, Met sulfoxide, the variable modification of nearly every glycoproteomics search, deamidated Asn and Gln, which PNGase F leaves at
-# released N-glycosites, carbamidomethylated Met, the sulfonium iodoacetamide makes beside every Cys, the Lys of stable-isotope dimethyl labeling, light,
+# released N-glycosites, carbamidomethylated Met, the sulfonium iodoacetamide makes beside every Cys,
+# the thioether that sulfonium leaves on losing its S-methyl (S-carbamidomethylhomocysteine: Met + CHNO, which Unimod lists as Carbamyl on Met; O, as no lowercase letter is
+# left and pyrrolysine, whose letter it is, occurs in methanogens alone, where proteomes hold B, U, X, and Z), the Lys of stable-isotope dimethyl labeling, light,
 # 2H(4), 2H(4)13C(2), and 2H(6)13C(2), and of diethyl labeling, light (Unimod 518) and 13C(4) (no Unimod entry; named after its pattern), whose letters are no amino
 # acid's, and the N-terminal cyclizations of a Gln to pyro-Glu and of a carbamidomethyl Cys to pyro-carbamidomethyl Cys, each less NH3, which leave the b and c ions with
 # the loss and the y, z, and Y ions as the plain peptide's), so that peptide_to_glycowork can write them as glycowork does
@@ -141,7 +144,7 @@ TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j
                        'q': ('Q', 'Deamidated'), 'x': ('M', 'Carbamidomethyl'), 'b': ('K', 'Dimethyl'), 'o': ('K', 'Dimethyl:2H(4)'), 'u': ('K', 'Dimethyl:2H(4)13C(2)'),
                        'z': ('K', 'Dimethyl:2H(6)13C(2)'), 'e': ('K', 'Diethyl'), 'h': ('K', 'Diethyl:13C(4)'), 'p': ('Q', 'Gln->pyro-Glu'),
                        'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'f': ('W', 'Dioxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl'),
-                       'g': ('K', 'TMTpro'), 'd': ('C', 'Methylthio'), 'v': ('C', 'Propionamide'), 'J': ('C', 'Carboxymethyl'), 's': ('S', 'Phospho'),
+                       'g': ('K', 'TMTpro'), 'd': ('C', 'Methylthio'), 'v': ('C', 'Propionamide'), 'J': ('C', 'Carboxymethyl'), 'O': ('M', 'Carbamyl'), 's': ('S', 'Phospho'),
                        't': ('T', 'Phospho')}
 def peptide_modification_mass(modification):
     """Mass of a peptide modification: a number, or its Unimod name in glycowork's PEPTIDE_MODIFICATIONS (e.g., 'Carbamidomethyl')"""
@@ -173,7 +176,7 @@ MODIFICATION_TOKENS = {
     'Gln->pyro-Glu': {'Q': 'p'},
     'Pyro-carbamidomethyl': {'C': 'a'},
     'AEBS': {'Y': 'y'},
-    'Carbamyl': {'K': 'r'},
+    'Carbamyl': {'K': 'r', 'M': 'O'},
     'Dioxidation': {'W': 'f'},
     'Phospho': {'S': 's', 'T': 't'},
 }
@@ -2713,7 +2716,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
 
 
 def peptide_to_glycowork(peptide):
-    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, d, e, f, g, h, j, J, k, m, n, o, p, q, r, s, t, u, v, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
+    """Writes a peptide in CandyCrunch's one-letter code (a, b, c, d, e, f, g, h, j, J, k, m, n, o, O, p, q, r, s, t, u, v, w, x, y, z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
     and formulas\n
     | Arguments:
     | :-

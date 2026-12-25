@@ -936,6 +936,8 @@ def test_dimethyl_labels():
     assert [round(AA_masses[t] - AA_masses[t.upper()], 6) for t in 'st'] == [79.966332, 79.966332] and MODIFICATION_TOKENS['Phospho'] == {'S': 's', 'T': 't'}
     assert build_glycopeptide_input('NSSK', 'S2(Phospho)')['peptide'] == 'NsSK' and peptide_to_glycowork('NsSK') == 'NS[Phospho]SK'
     assert build_glycopeptide_input('NCSK', 'C2(Carboxymethyl)')['peptide'] == 'NJSK' and peptide_to_glycowork('NJSK') == 'NC[Carboxymethyl]SK'
+    assert round(AA_masses['O'] - AA_masses['M'], 6) == 43.005814 == round(fragment_residue_mass('O') - AA_masses['M'], 6) and MODIFICATION_TOKENS['Carbamyl'] == {'K': 'r', 'M': 'O'}
+    assert build_glycopeptide_input('WQMNFTVR', 'M3(Carbamyl);N4(HexNAc(3)Hex(3))')['peptide'] == 'WQONFTVR' and peptide_to_glycowork('WQONFTVR') == 'WQM[Carbamyl]NFTVR'
     from candycrunch.analysis import infer_glycosites
     assert all(infer_glycosites(p, 'N') == [0] for p in ('NAdK', 'NAvK', 'NAcK', 'NACK', 'NAJK', 'NAsK', 'NAtK')) and infer_glycosites('AsAtK', 'O') == []
     assert build_glycopeptide_input('NGWK', 'W3(Dioxidation)')['peptide'] == 'NGfK' and peptide_to_glycowork('NGf') == 'NGW[Dioxidation]' and abs(AA_masses['f'] - AA_masses['W'] - 31.98983) < 1e-5

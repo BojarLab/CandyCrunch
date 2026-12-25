@@ -35,7 +35,7 @@ def build_parser():
     parser.add_argument('--spectra', help='Whether to output representative spectra; default: False', type=str_to_bool, required=False)
     parser.add_argument('--get_missing', help='Whether to output peaks without prediction; default: False', type=str_to_bool, required=False)
     parser.add_argument('--ppm_thresh', help='Mass tolerance in ppm for peak grouping, composition matching, and ppm error filtering (precursors), and for fragments of ion-trap MS2 unless a fragment tolerance is given; default: 300', type=float, required=False)
-    parser.add_argument('--fragment_tolerance', help='Fragment (MS2) mass tolerance in Da; default: by MS2 analyzer (orbitrap 0.02 Da within 15 ppm, TOF 0.05 Da, ion traps --ppm_thresh at m/z 1600)', type=float, required=False)
+    parser.add_argument('--fragment_tolerance', help='Fragment (MS2) mass tolerance in Da; default: by MS2 analyzer (orbitrap 0.02 Da within 15 ppm, TOF 0.05 Da, ion traps and MALDI-TOF/TOF --ppm_thresh at m/z 1600)', type=float, required=False)
     parser.add_argument('--fragment_ppm', help='Fragment (MS2) mass tolerance in ppm, alone or on top of --fragment_tolerance; default: by MS2 analyzer', type=float, required=False)
     parser.add_argument('--pred_thresh', help='Minimum model probability of a structure among the isomers of its composition; default: 0.01', type=float, required=False)
     parser.add_argument('--crumbs_thresh', help='Fragment score (CandyCrumbs annotation score) a peak has to exceed to be kept; 2 lower for files with orbitrap or TOF survey scans; default: 3', type=float, required=False)

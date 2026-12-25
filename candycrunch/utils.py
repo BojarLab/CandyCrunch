@@ -1,4 +1,4 @@
-"""Readers for mzML, mzXML, mzData, mgf, Thermo .raw, Waters .raw, Agilent MassHunter .d, Bruker Q-TOF and timsTOF (.tsf) .d and SCIEX .wiff spectra files, on the standard library and numpy; and
+"""Readers for mzML, mzXML, mzData, mgf, Thermo .raw, Waters .raw, Agilent MassHunter .d, Bruker Q-TOF and timsTOF (.tsf) .d, SCIEX .wiff, and MALDI-TOF (Bruker flex, SCIEX .t2d, text) spectra files, on the standard library and numpy; and
 the palette of CandyCrunch's figures, drawn with viscose in the app's colors, lilac and candy red"""
 import base64
 import heapq
@@ -156,6 +156,81 @@ def centroid_tof(mzs, ints, max_peaks = None, valley = 0.7, min_height = 0):
         top.sort()
         peak_mzs, peak_ints = peak_mzs[top], peak_ints[top]
     return np.stack([peak_mzs, peak_ints], axis = 1)
+
+
+def centroid_maldi(mzs, ints, min_sn = 3.0):
+    """picks the peaks of a MALDI-TOF profile, whose baseline and noise change with m/z\n
+   | Arguments:
+   | :-
+   | mzs (array): profile m/z values
+   | ints (array): profile intensities
+   | min_sn (float): lowest height of a peak above the baseline, as a multiple of the noise around it; default:3\n
+   | Returns:
+   | :-
+   | Returns an (n, 2) array of centroid m/z and peak area: the summed signal above the baseline between the valleys on both sides of a peak, at the
+   | intensity-weighted m/z of the peak's top
+   """
+    from scipy.ndimage import gaussian_filter1d, median_filter, minimum_filter1d
+    from scipy.signal import find_peaks
+    # (exports that round m/z repeat it over neighboring points)
+    mzs, same = np.unique(np.asarray(mzs, dtype = np.float64), return_inverse = True)
+    ints = np.bincount(same, weights = ints) / np.maximum(np.bincount(same), 1)
+    if len(mzs) < 50:
+        return np.stack([mzs, ints], axis = 1)
+    if ints.min() == 1:
+        # Exports of counts leave out the points without any (CompassXport), up to half of a spectrum, which are put back on the grid of flight times
+        steps = np.diff(np.sqrt(mzs))
+        holes = np.round(steps / minimum_filter1d(steps, 101)).astype(np.intp) - 1
+        left = np.repeat(np.arange(len(holes)), holes)
+        nth = np.arange(len(left)) - np.repeat(np.cumsum(holes) - holes, holes) + 1
+        filled = np.concatenate([mzs, (np.sqrt(mzs[left]) + steps[left] * nth / (holes[left] + 1)) ** 2])
+        order = np.argsort(filled, kind = 'stable')
+        mzs, ints = filled[order], np.concatenate([ints, np.zeros(len(left))])[order]
+    # Baseline and noise of every 2% of the m/z range (at least 20 m/z): the median and the scatter below it, of the points left once those more than 3 noise
+    # widths above the median are taken out
+    edges = [mzs[0]]
+    while edges[-1] < mzs[-1]:
+        edges.append(edges[-1] + max(20.0, 0.02 * edges[-1]))
+    cuts = np.searchsorted(mzs, edges[:-1] + [np.inf])
+    spans = [(a, b) for a, b in zip(cuts[:-1], cuts[1:]) if b - a >= 10] or [(0, len(mzs))]
+    # The noise is at least one count where many points have none
+    count = ints[ints > 0].min(initial = np.inf) if np.mean(ints == ints.min()) > 0.05 else 0.0
+
+    def baseline(values, floor):
+        levels = []
+        for a, b in spans:
+            kept, n = values[a:b], 0
+            while len(kept) != n and len(kept) >= 10:
+                n, base = len(kept), np.median(kept)
+                noise = 1.4826 * np.median(base - kept[kept < base]) if base > kept.min() else 0.0
+                kept = kept[kept <= base + 3 * noise]
+            levels.append((base, noise))
+        bases, noises = median_filter(np.array(levels), (3, 1), mode = 'nearest').T
+        centers = [mzs[a:b].mean() for a, b in spans]
+        return np.interp(mzs, centers, bases), np.interp(mzs, centers, np.maximum(noises, max(0.1 * np.median(noises), floor, 1e-9)))
+
+    # The width of a peak in points, from the narrower ones of the 50 tallest (isotopes that merge are wide), sets how much the profile is smoothed
+    base, noise = baseline(ints, count)
+    apex, tall = find_peaks(gaussian_filter1d(ints - base, 1), height = 10 * noise, prominence = 5 * noise, width = 0, rel_height = 0.5)
+    width = max(1.0, np.quantile(tall['widths'][np.argsort(-tall['peak_heights'], kind = 'stable')[:50]], 0.25)) if len(apex) else 5.0
+    smooth = gaussian_filter1d(ints, 0.2 * width)
+    base, noise = baseline(smooth, count / max(1.0, 0.5 * width))
+    smooth = smooth - base
+    apex, _ = find_peaks(smooth, height = min_sn * noise, prominence = min_sn / 2 * noise)
+    if not len(apex):
+        return np.zeros((0, 2))
+    # A peak reaches from its apex to the next points at the baseline, or to the valley between it and its neighbor
+    low = np.concatenate([[-1], np.flatnonzero(smooth <= 0), [len(smooth)]])
+    k = np.searchsorted(low, apex)
+    valleys = [a + int(np.argmin(smooth[a:b])) for a, b in zip(apex[:-1], apex[1:])]
+    starts, stops = np.maximum(low[k - 1] + 1, [0] + valleys), np.minimum(low[k], valleys + [len(smooth)])
+    sums = np.concatenate([[0.0], np.cumsum(ints - base)])
+    areas = sums[stops] - sums[starts]
+    around = apex[:, None] + np.arange(-max(1, round(width / 2)), max(1, round(width / 2)) + 1)
+    inside = (around >= starts[:, None]) & (around < stops[:, None])
+    around = np.clip(around, 0, len(mzs) - 1)
+    weights = np.maximum(smooth[around], 0) * inside
+    return np.stack([(weights * mzs[around]).sum(axis = 1) / weights.sum(axis = 1), areas], axis = 1)[areas > 0]
 
 
 def centroid_gaussian(mzs, ints):
@@ -366,11 +441,14 @@ def read_mzxml(filepath, centroid_levels = ()):
    | :-
    | Yields a dict per scan: its attributes as strings (msLevel as int, retentionTime in minutes, id as num), precursorMz (a list of the
    | precursorMz elements' attributes, their value as precursorMz, precursorCharge as int, precursorIntensity as float), m/z array,
-   | intensity array, and instrument (msModel and msMassAnalyzer of the scan's msInstrument, lower-case; of the first one if the scan names none)
+   | intensity array, instrument (msModel and msMassAnalyzer of the scan's msInstrument, lower-case; of the first one if the scan names none), and parent (the path
+   | of the file it was converted from, None if there are several)
    """
-    queue, order, instruments = [], itertools.count(), {}
+    queue, order, instruments, parents = [], itertools.count(), {}, []
     for _, el in ET.iterparse(filepath):
         tag = el.tag.rsplit('}', 1)[-1]
+        if tag == 'parentFile':
+            parents.append(el.get('fileName'))
         if tag == 'msInstrument':
             instruments[el.get('msInstrumentID', el.get('id'))] = ' '.join(c.get('value', '') for c in el if c.tag.rsplit('}', 1)[-1] in ('msModel', 'msMassAnalyzer')).lower()
         if tag != 'scan':
@@ -385,9 +463,9 @@ def read_mzxml(filepath, centroid_levels = ()):
             scan['retentionTime'] = m + h * 60.0 + s / 60.0
         elif 'retentionTime' in scan:
             scan['retentionTime'] = float(scan['retentionTime'])
-        else:
-            # MALDI spectra exported to mzXML have none; as for MGF spectra without RTINSECONDS
-            raise ValueError(f"{os.path.basename(filepath)} has no retentionTime for scan {scan.get('num')} (e.g., MALDI spectra); CandyCrunch needs retention times")
+        elif centroid_levels:
+            # (as for MGF spectra without RTINSECONDS; MALDI spectra, which have none, are read without centroid_levels: untimed_export)
+            raise ValueError(f"{os.path.basename(filepath)} has no retentionTime for scan {scan.get('num')}; CandyCrunch needs the retention times of a chromatography run")
         scan['precursorMz'] = []
         for p in el.findall(f'{ns}precursorMz'):
             prec = dict(p.attrib)
@@ -402,6 +480,7 @@ def read_mzxml(filepath, centroid_levels = ()):
         values = np.frombuffer(data, ('>' if peaks.get('byteOrder', 'network') in ('network', 'big') else '<') + precision).astype(precision)
         scan['m/z array'], scan['intensity array'] = values[0::2], values[1::2]
         scan['instrument'] = instruments.get(scan.get('msInstrumentID'), next(iter(instruments.values()), ''))
+        scan['parent'] = parents[0] if len(parents) == 1 else None
         # Profile scans (e.g., Bruker ion-trap files converted by msconvert) are centroided like those of mzML files
         if scan['msLevel'] in centroid_levels and scan.get('centroided') == '0' and len(values):
             if str(scan.get('filterLine', '')).startswith('ITMS'):
@@ -420,6 +499,149 @@ def read_mzxml(filepath, centroid_levels = ()):
                 yield heapq.heappop(queue)[2]
     while queue:
         yield heapq.heappop(queue)[2]
+
+
+def untimed_export(filepath):
+    """whether an .mzML or .mzXML file holds MALDI spectra, i.e., has no time axis\n
+   | Arguments:
+   | :-
+   | filepath (string): absolute filepath to the .mzML or .mzXML file\n
+   | Returns:
+   | :-
+   | Returns True if its first two spectra have no time or time 0, unless its source is an electrospray one; two spectra at time 0 also need a source or
+   | an instrument named as a MALDI one
+   """
+    times, source = [], ''
+    with open(filepath, 'rb') as f:
+        for _, el in ET.iterparse(f):
+            tag = el.tag.rsplit('}', 1)[-1]
+            if tag in ('msModel', 'msIonisation', 'parentFile') or tag == 'cvParam' and not times:
+                source += f" {el.get('value', '')} {el.get('name', '')} {el.get('fileName', '')}".lower()
+            # (an mzML spectrum also has a scan element, without a level)
+            if tag == 'spectrum' or el.get('msLevel'):
+                time = el.get('retentionTime') if tag != 'spectrum' else next((cv.get('value') for cv in el.iter() if cv.get('accession') == 'MS:1000016'), None)
+                times.append(None if time is None else float(re.sub(r'^PT([\d.]+)S$', r'\1', time)) if re.match(r'(PT)?[\d.]+S?$', time) else 1.0)
+                if len(times) == 2:
+                    break
+    if not times or any(times) or re.search(r'electrospray|nanospray|\b[en]si\b', source):
+        return False
+    return len(times) == 1 or times == [None, None] or bool(re.search(r'maldi|laser desorption|flex|\.lift', source))
+
+
+def read_flex(folder):
+    """iterates over the spectra of a Bruker flex series MALDI-TOF folder (autoflex, ultraflex, rapifleX), each a folder holding a fid beside its acqus\n
+   | Arguments:
+   | :-
+   | folder (string): absolute path to the folder of one spectrum (e.g., 1SRef) or to any folder above it, such as a sample's\n
+   | Returns:
+   | :-
+   | Yields a dict per spectrum, in the order of their paths: name (its path below the folder), ms_level (2 for a LIFT fragment spectrum, else 1), precursor
+   | (its m/z; None for MS spectra), polarity ('+', '-', or None if not stated), m/z array, and intensity array (the profile as recorded)
+   """
+    paths = sorted((os.path.join(d, 'fid') for d, _, files in os.walk(folder) if {'fid', 'acqus'} <= set(files)), key = lambda p: [int(x) if x.isdigit() else x for x in re.split(r'(\d+)', p)])
+    for path in paths:
+        with open(os.path.join(os.path.dirname(path), 'acqus'), encoding = 'latin-1') as f:
+            params = dict(re.findall(r'##\$?([^=\n]+)=\s*(.*?)\s*(?=\n##|\Z)', f.read(), re.S))
+        ints = np.fromfile(path, '>i4' if params.get('BYTORDA') == '1' else '<i4').astype(np.float64)
+        # The flight time (ns) of an ion is a polynomial of s = sqrt(m/z), which holds the calibration's constants. MS spectra: t = c0 + sqrt(1e12 / ML1) s + c2 s^2, to
+        # which later instruments add c3 s^3 and a shift of m/z. LIFT spectra: a polynomial of degree 6 made for the precursor, which its tangents continue
+        # outside its range of s. Both give the m/z of the vendor's own peak lists to its last digit
+        cal, lift, low, high, shift = params.get('NTBCal', ''), None, 0.0, np.inf, 0.0
+        if 'CLift2CalibrationConstants' in cal:
+            # The precursor's polynomial (number of coefficients, the coefficients, its m/z, and its range of s) follows the m/z and its offset in time, among
+            # those of the instrument's reference masses
+            blocks = [b.split() for b in cal.split('CLift2CalibrationConstants')[1].split('V1.0CCalibPolynomial V1.0VectorDouble')]
+            lift = next(([float(x) for x in blocks[0][1:3] + before[-2:-1] + own[1:8] + own[9:11]] for before, own in zip(blocks, blocks[1:]) if own[0] == '7' and own[8] == before[-1]), None)
+        if lift:
+            start, step, coefs, (low, high) = lift[0], lift[1], [lift[2] + lift[3]] + lift[4:10], lift[10:]
+        elif 'Lift' in cal or '.LIFT' in path:
+            raise ValueError(f"{path} is a LIFT spectrum without the calibration of its precursor; export it from flexAnalysis as mzXML")
+        else:
+            # (older files give only the constants, without the calibrator's own line)
+            tof = re.search(r'CTOF(2?)CalibrationConstants([-+.\deE\s]+)', cal)
+            values = [float(x) for x in tof.group(2).split()] if tof else [float(params[k]) for k in ('DELAY', 'DW', 'ML2', 'ML1', 'ML3')]
+            later = bool(tof and tof.group(1))
+            start, step, coefs = values[0], values[1], [values[2], np.sqrt(1e12 / values[3])] + values[4:6 if later else 5]
+            shift = values[6] if later else 0.0
+        times = start + step * np.arange(len(ints))
+        poly = np.polynomial.Polynomial(coefs)
+        slope, s = poly.deriv(), (times - coefs[0]) / coefs[1]
+        for _ in range(8):
+            inside = np.clip(s, low, high)
+            s = s - (poly(inside) - times) / slope(inside) - (s - inside)
+        mzs = s * s - shift
+        kept = (s > 0) & (mzs > 0)
+        yield {'name': os.path.relpath(os.path.dirname(path), folder).replace(os.sep, '/').strip('.'), 'ms_level': 2 if lift else 1, 'precursor': float(params['Parent']) if lift else None,
+               'polarity': {'1': '+', '0': '-'}.get(params.get('POLARI')), 'm/z array': mzs[kept], 'intensity array': ints[kept]}
+
+
+def read_t2d(filepath):
+    """reads the spectrum of a SCIEX (Applied Biosystems) TOF/TOF .t2d file (4700, 4800, 5800)\n
+   | Arguments:
+   | :-
+   | filepath (string): absolute filepath to the .t2d file\n
+   | Returns:
+   | :-
+   | Returns its spectrum as read_flex yields them, with an empty name (the file does not state its polarity)
+   """
+    with open(filepath, 'rb') as f:
+        data = f.read()
+    # The header holds the number of points and the size of the packed intensities, the flight time (ns) of the first point and the step to the next, and
+    # the calibration: time offset, slope, a term of second order, and the precursor m/z (0 in an MS spectrum)
+    if data[:8] != b'\xf1\xb6\xa4\x00\x34\x12\x5a\xa5' or len(data) < 0x1e4 + struct.unpack_from('<I', data, 0xcc)[0]:
+        raise ValueError(f"{os.path.basename(filepath)} is not a .t2d file of a SCIEX TOF/TOF instrument, or it was cut short while being copied or downloaded")
+    n, size, start, step = struct.unpack_from('<2I2d', data, 0xc8)
+    offset, slope, second, precursor = struct.unpack_from('<4d', data, 0x10c)
+    ints = np.frombuffer(zlib.decompress(data[0x1e4:0x1e4 + size]), '<f4', count = n).astype(np.float64)
+    # (t - offset) sqrt(slope) = s - bend s^2 with s = sqrt(m/z). The bend of an MS/MS spectrum goes with 1 / sqrt(precursor), as fragments enter the second source at
+    # their precursor's speed; without it, fragments read 1-3% low, and the peaks of an MS spectrum drift by 100 ppm between m/z 700 and 1700
+    s = (start + step * np.arange(n) - offset) * np.sqrt(slope)
+    bend = second / np.sqrt(precursor) if precursor else second
+    s = 2 * s / (1 + np.sqrt(np.maximum(1 - 4 * bend * s, 0)))
+    return {'name': '', 'ms_level': 2 if precursor else 1, 'precursor': precursor or None, 'polarity': None, 'm/z array': s[s > 0] ** 2, 'intensity array': ints[s > 0]}
+
+
+def read_spectrum_text(filepath):
+    """iterates over the spectra of a text file of m/z and intensities (.txt, .xy, .csv, .tsv), as MALDI software exports them\n
+   | Arguments:
+   | :-
+   | filepath (string): absolute filepath to the text file: m/z in the first column and the intensities of a spectrum in each column after it, separated by
+   |                    tabs, semicolons, commas, or spaces, with any lines above the numbers; or a peak list that names its columns (e.g., flexAnalysis' m/z,
+   |                    time, Intens., SN), of which the first one named as intensities is read\n
+   | Returns:
+   | :-
+   | Yields its spectra as read_flex yields them (MS spectra of unknown polarity), named by the lines above their columns
+   """
+    import io
+    import pandas as pd
+    with open(filepath, 'rb') as f:
+        raw = f.read()
+    try:
+        text = raw.decode('utf-16' if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig')
+    except UnicodeDecodeError:
+        text = raw.decode('latin-1')
+    lines, number = text.split('\n', 200)[:200], re.compile(r'[-+]?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?$')
+
+    def cells(line, sep):
+        return [c.strip().strip('"') for c in line.strip('\r\n').split(sep)]
+
+    # The first line of numbers and its separator (a comma last but spaces, as it is also a decimal mark: 1257,42 113)
+    first, sep = next(((k, sep) for k, line in enumerate(lines) for sep in ('\t', ';', ',', None) if len(c := cells(line, sep)) > 1 and c[0] and any(c[1:]) and
+                       all(number.match(x) for x in c if x)), (None, None))
+    if first is None:
+        raise ValueError(f"{os.path.basename(filepath)} holds no columns of m/z and intensities; CandyCrunch reads text files of spectra, not result tables")
+    row = cells(lines[first], sep)
+    table = pd.read_csv(io.StringIO(text), sep = sep or r'\s+', header = None, skiprows = first, names = range(len(row)), index_col = False, on_bad_lines = 'skip', skip_blank_lines = False,
+                        decimal = ',' if sep != ',' and any(',' in x for x in row) else '.').apply(pd.to_numeric, errors = 'coerce')
+    table = table[table[0] > 0].dropna(axis = 1, how = 'all')
+    heads = [h for h in (cells(line, sep) for line in lines[:first]) if len(h) > 1 and not h[0].startswith('#')]
+    intensity = re.compile(r'(?i)(abs\.? ?)?int(ens|\b)|abundance')
+    named = [k for k in table.columns[1:] if heads and k < len(heads[-1]) and intensity.match(heads[-1][k])]
+    for k in named[:1] or table.columns[1:]:
+        peaks = table[[0, k]].dropna().to_numpy(float)
+        peaks = peaks[np.argsort(peaks[:, 0], kind = 'stable')]
+        yield {'name': ' '.join(h[k] for h in heads if k < len(h) and h[k] and not intensity.match(h[k])), 'ms_level': 1, 'precursor': None, 'polarity': None,
+               'm/z array': peaks[:, 0], 'intensity array': peaks[:, 1]}
 
 
 # mzData terms by their PSI accession; a term a writer gives by name alone is read by its name in lower case
