@@ -1798,6 +1798,20 @@ def test_glycosylaminitol_without_its_glycan():
         assert dict(zip(out['top1_pred'], out['num_spectra'])) == counts
 
 
+def test_mass_cut_without_a_window():
+    # Too few rows to center a window on: accurate survey scans still read no glycan more than 20 ppm off the run's calibration
+    glycans = ['Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc', 'Man(a1-3)[Man(a1-6)]Man(a1-6)[Man(a1-3)]Man(b1-4)GlcNAc(b1-4)GlcNAc',
+               'Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc']
+    rows = pd.DataFrame([{'m/z': (composition_to_mass(get_comp(g), modification = 'reduced') + 2 * PROTON_MASS) / 2 * (1 + ppm * 1e-6), 'predictions': [(g, 0.9)], 'composition': get_comp(g), 'num_spectra': 3,
+                          'charge': 2, 'RT': rt, 'rel_abundance': 1e6, 'top_fragments': [366.14, 528.19], 'peak_d': {366.14: 100.0, 528.19: 50.0}, 'annotation_score': 12.0, 'evidence': 'strong',
+                          'adduct': None, 'top1_pred': g} for g, ppm, rt in zip(glycans, (-3.0, 16.0, 60.0), (20.0, 25.0, 30.0))]).set_index('m/z')
+    for calibration, accurate, kept in (((1.0, 15.0), True, 2), ((1.0, 15.0), False, 3), (None, True, 3)):
+        given = rows.copy()
+        given.attrs['precursor_calibration'] = calibration
+        out, _ = finalise_predictions(given, False, 'positive', 'reduced', None, 300, 1.0, glycan_class = 'N', accurate_ms1 = accurate)
+        assert sorted(out['top1_pred']) == sorted(glycans[:kept])
+
+
 def test_glucose_oligomer_notes():
     # A glucose oligomer gets its own note, whatever the run's class, instead of the other-class note; a sulfated core 2 O-glycan in an N+O run and
     # a galacto-oligosaccharide in a free-glycan run get none, and a galacto-oligosaccharide in an N run keeps the other-class note
@@ -2081,6 +2095,19 @@ def test_maldi_readers(tmp_path):
     (tmp_path / 'c.txt').write_text('Spectrum: F:\\plate\\1SRef\n\nm/z\ttime\tIntens.\tSN\n1257,42\t30940,1\t730,2\t24,5\n1485,53\t33960\t987\t40\n', encoding = 'latin-1')
     df, survey = read(tmp_path / 'c.txt')
     assert np.allclose(survey[0], [[1257.42, 1485.53], [730.2, 987.0]])
+    (tmp_path / 'd.txt').write_text('1257. 730.\n1485.53 987\n1663.58 .5\n')
+    assert np.allclose(read(tmp_path / 'd.txt')[1][0], [[1257.0, 1485.53, 1663.58], [730.0, 987.0, 0.5]])
+    # a last column without a value, intensities in percent beside the intensities, and numbered peaks
+    for name, text in (('e.txt', 'm/z\ttime\tIntens.\tSN\tComment\n1257.42\t30940\t730\t24\n1485.53\t33960\t987\t40\n'), ('f.csv', 'm/z,Intensity,Intensity (%)\n1257.42,730,74\n1485.53,987,100\n'),
+                       ('g.txt', '#\tm/z\tIntens.\tSN\n1\t1257.42\t730\t24\n2\t1485.53\t987\t40\n'), ('h.txt', '# m/z intensity\n1257.42 730\n1485.53 987\n')):
+        (tmp_path / name).write_text(text)
+        listed = [(s['m/z array'].tolist(), s['intensity array'].tolist()) for s in candycrunch.utils.read_spectrum_text(str(tmp_path / name))]
+        assert listed == [([1257.42, 1485.53], [730.0, 987.0])], name
+    # an NMR spectrum lies in an fid and an acqus as well
+    flex(tmp_path / 'nmr', '', grid, peaks)
+    (tmp_path / 'nmr' / 'acqus').write_text('##TITLE= Parameter file, TopSpin\n##$BYTORDA= 0 \n##$TD= 65536 \n##$SFO1= 600.13 \n##END= \n')
+    with pytest.raises(ValueError, match = 'no MALDI-TOF spectrum'):
+        load_spectra_filepath(str(tmp_path / 'nmr'))
     (tmp_path / 'notes.txt').write_text('no spectrum\n')
     with pytest.raises(ValueError, match = 'no columns of m/z and intensities'):
         load_spectra_filepath(str(tmp_path / 'notes.txt'))
@@ -2108,7 +2135,7 @@ def test_maldi_readers(tmp_path):
         load_spectra_filepath(str(mzxml('esi.mzXML', 1, grid, ints, time = '', model = 'ESI-TOF')))
 
 
-def test_maldi_quantification(tmp_path, capsys):
+def test_maldi_quantification(tmp_path, capsys, monkeypatch):
     # The MS spectra of a MALDI-TOF file are its glycan composition table: sodium adducts of N-glycans with a free reducing end, in amounts of our choosing, on a
     # falling baseline, 150 ppm off, beside matrix peaks between the glycans' masses
     rng = np.random.default_rng(0)
@@ -2173,6 +2200,54 @@ def test_maldi_quantification(tmp_path, capsys):
     assert len(tables['msms']) == 1 and named['top1_pred'].endswith('GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc') and named[['n_files_ms2', 'evidence_msms', 'evidence_plate']].tolist() == [1, 'ms2', 'ms1_only']
     assert abs(named['plate'] - shares(df, 'rel_abundance')['H5N4F1']) < 1e-6 and (features['n_files_ms2'] == 0).sum() == len(features) - 1 == len(df) - 1
     assert np.allclose(np.sort(features['plate']), np.sort(df['rel_abundance'])) and (tables['plate']['evidence'] == 'ms1_only').all()
+    # (a run with MS/MS spectra that starts over keeps its MS spectra, here for a class its glycans are of)
+    several = (tmp_path / 'msms.mzXML').read_text()
+    scan = several[several.index('<scan'):several.index('</msRun>')]
+    peaks = base64.b64encode(np.stack([grid, spectrum(amounts['Control'])], axis = 1).astype('>f8').tobytes()).decode()
+    (tmp_path / 'one.mzXML').write_text(several.replace(scan, f'<scan num="1" msLevel="1" polarity="+" retentionTime="PT0.00000000S"><peaks precision="64" byteOrder="network" pairOrder="m/z-int">{peaks}</peaks></scan>'
+                                                       + scan.replace('num="1"', 'num="2"')))
+    switched, check = [], candycrunch.prediction.check_reducing_end
+    monkeypatch.setattr(candycrunch.prediction, 'check_reducing_end', lambda *args, **kwargs: switched.append(1) or ('custom', None))
+    kept = wrap_inference(str(tmp_path / 'one.mzXML'), 'N', modification = 'reduced', max_charge = 1)
+    monkeypatch.setattr(candycrunch.prediction, 'check_reducing_end', check)
+    assert len(kept) >= 25 and kept['rel_abundance'].notna().all()
+    # a taxon without glycans of the other class has none to compare
+    assert check_maldi_settings((candycrunch.prediction.load_spectra_filepath(path, extract_ms1 = True).attrs['ms1'], ['Control', 'Treated']), ({tuple(sorted(c.items())): 5 for c in comps}, None), 'plate',
+                                rivals = {'O': {}}, modification = None) == {'adducts': ['Na+']}
+    # with the wrong glycan class, N- and O-glycans together choose the reducing end, and a warning names the class
+    capsys.readouterr()
+    assert wrap_inference(path, 'O').attrs['overrides']['modification'] == 'custom'
+    assert 'fit N-glycans at least twice as well' in capsys.readouterr().out
+    # a peak list that numbers its peaks and gives several values for each is one spectrum
+    peaks = centroid_maldi(grid, spectrum(amounts['Control']))
+    pd.DataFrame({'Index': range(1, len(peaks) + 1), 'Centroid Mass': peaks[:, 0].round(4), 'Height': (peaks[:, 1] / 10).round(1), 'Area': peaks[:, 1].round(1), 'S/N Ratio': 9.0}).to_csv(tmp_path / 'list.csv', index = False)
+    listed = wrap_inference(str(tmp_path / 'list.csv'), 'N', modification = 'custom', max_charge = 1)
+    assert not [c for c in listed.columns if c.startswith('rel_abundance_')] and len(set(names) & set(shares(listed, 'rel_abundance'))) >= 25
+
+    def mzxml(name, scans):
+        # (each scan its polarity and a spectrum)
+        body = ''.join(f'<scan num="{k + 1}" msLevel="1" polarity="{sign}" retentionTime="PT0.00000000S"><peaks precision="64" byteOrder="network" pairOrder="m/z-int">'
+                       f'{base64.b64encode(np.stack([grid, ints], axis = 1).astype(">f8").tobytes()).decode()}</peaks></scan>' for k, (sign, ints) in enumerate(scans))
+        (tmp_path / name).write_text('<?xml version="1.0"?><mzXML xmlns="http://sashimi.sourceforge.net/schema_revision/mzXML_2.1"><msRun><parentFile fileName="C:/data/0_A2/1/1SRef/fid" fileType="RAWData"/>'
+                                     f'<msInstrument><msModel category="msModel" value="Bruker Daltonics ultraFlex TOF/TOF"/></msInstrument>{body}</msRun></mzXML>')
+        return str(tmp_path / name)
+    # a file of both ion modes gives the spectra of the one asked for, and files of both in one batch keep their own
+    positive, negative = spectrum(amounts['Control']), spectrum(amounts['Treated'], masses - mass_dict['Na+'] - PROTON_MASS)
+    both = mzxml('both.mzXML', [('+', positive), ('-', negative)])
+    for charge, amount in ((1, amounts['Control']), (-1, amounts['Treated'])):
+        found = shares(wrap_inference(both, 'N', modification = 'custom', max_charge = charge), 'rel_abundance')
+        assert len(set(names) & set(found)) >= 25 and all(abs(found.get(n, 0) - x) < 0.15 * x + 0.5 for n, x in zip(names, amount / amount.sum() * 100)) and 'both ion modes' in capsys.readouterr().out
+    features, tables = wrap_inference_batch([mzxml('neg.mzXML', [('-', negative)]), mzxml('pos.mzXML', [('+', positive)])], 'N', 1.0, modification = 'custom', max_charge = 1)
+    assert len(tables['neg']) >= 25 and len(tables['pos']) >= 25 and tables['neg']['adduct'].isna().all() and (tables['pos']['adduct'] == 'Na+').all()
+    # a transition list needs retention times, which these files do not have
+    features, _ = wrap_inference_batch([path], 'N', 1.0, modification = 'custom', max_charge = 1, transitions = [{'name': 'x', 'composition': {'Hex': 5, 'HexNAc': 4}, 'RT': 10.0}])
+    assert 'give its glycans as glycan_database' in capsys.readouterr().out and np.allclose(np.sort(features['plate']), np.sort(df['rel_abundance']))
+    # a batch without any glycan has the columns of one with glycans, and a folder of spectra keeps its whole name
+    blank = [write(f'blank {k}.csv', {'x': 300 * np.exp(-grid / 1000)}) for k in range(2)]
+    features, _ = wrap_inference_batch(blank, 'N', 1.0, modification = 'custom', max_charge = 1)
+    assert features.empty and set(features.columns) >= {'top1_pred', 'm/z', 'RT', 'composition', 'blank 0', 'blank 1', 'evidence_blank 0'}
+    (tmp_path / 'patient 1.5').mkdir()
+    assert candycrunch.utils.run_labels([str(tmp_path / 'patient 1.5'), 'runs/a.b.mzML']) == ['patient 1.5', 'a.b']
 
 
 def test_wrap_inference_refuses_dia_runs():
@@ -2704,6 +2779,18 @@ def test_tims_scans(tmp_path):
     assert np.isfinite(area).all() and area[0] > 0
 
 
+def test_peptide_share():
+    # Spectra with immonium and y1 ions are of peptides; those of amines alone are not, and neither are oxonium ions
+    def share(ions, n = 60, trap = 'orbitrap'):
+        df = pd.DataFrame({'peak_d': [{**{300.0 + 7.3 * i: 10.0 + i for i in range(60)}, **(dict.fromkeys(ions, 100.0) if k < n / 2 else {})} for k in range(n)]})
+        df.attrs['detected_trap'] = trap
+        return peptide_share(df)
+
+    assert share((86.0964, 129.1022, 120.0808)) == share((70.0651, 86.0964, 175.1190)) == 0.5
+    assert share((70.0651, 86.0964, 129.1022)) == share((86.0964, 120.0808)) == share((138.0550, 204.0867, 366.1395)) == share((86.0964, 129.1022, 120.0850)) == 0
+    assert share((86.0964, 129.1022, 120.0808), trap = 'linear') == share((86.0964, 129.1022, 120.0808), n = 40) == 0
+
+
 def test_spectra_sample_prep():
     # The derivatization a run's accurate positive-mode MS2 show: permethylated oxonium ions (HexNAc 260.149, HexHexNAc 464.249) or underivatized ones
     # (HexNAc 204.087, 186.076, 138.055), among the 50 most intense peaks of at least 10% of the spectra and five times as many as the other's
@@ -2719,6 +2806,86 @@ def test_spectra_sample_prep():
     # not told: ion-trap MS2, fewer than 50 spectra, ions in under 10% of them, or both kinds alike
     assert run((260.1492,), trap = 'linear') is None and run((260.1492,), n = 40) is None and run((260.1492,), share = 0.05) is None
     assert run((260.1492, 204.0867)) is None
+
+
+def test_spectra_reducing_end():
+    # The reducing end a run's accurate positive-mode MS2 name: its reducing-end residue and that residue with Fuc, HexNAc, or Hex beside it (or Hex and Hex2) among
+    # the 50 most intense peaks of at least 1% of the spectra, twice as often as any other reducing end's
+    rng = np.random.default_rng(0)
+
+    def run(ends, residues = ('HexNAc', 'HexNAc2'), n = 60, trap = 'orbitrap', share = 0.1, sample_prep = 'underivatized', given = None):
+        masses = {'HexNAc': 203.07937, 'HexNAc2': 406.15874, 'HexNAcdHex': 349.13728, 'Hex': 162.05282, 'Hex2': 324.10565}
+        if sample_prep == 'permethylated':
+            # (the residues with their methyls and one on the reducing end's oxygen, and in reduced ones two more hydrogens and a methyl)
+            masses = {'HexNAc': 259.14197, 'HexNAcdHex': 433.23118, 'reduced': 16.0313}
+        ions = [(masses.get(end, 0) if sample_prep == 'permethylated' else {**modification_mass_dict, 'sixplex': 301.2317, 'light': 134.0844, 'heavy': 140.1045}.get(end, 0)) + masses[r] + 18.01056 + 1.00728 for end in ends for r in residues]
+        spectra = [{**{float(m): float(i) for m, i in zip(rng.uniform(700, 1500, 80), rng.uniform(1, 50, 80))}, **({m: 100.0 for m in ions} if k < share * n else {})} for k in range(n)]
+        df = pd.DataFrame({'peak_d': spectra})
+        df.attrs['detected_trap'] = trap
+        return spectra_reducing_end(df, sample_prep, given = given)
+
+    for end in ('reduced', '2AA', '2AB', 'procainamide', 'PA', 'APTS', 'aminoxyTMT', 'GirardP', 'RFMS', 'InstantPC', 'sixplex'):
+        named = ('custom', 301.2317) if end == 'sixplex' else (end, None)
+        assert run((end,)) == named and run((end,), ('HexNAc', 'HexNAcdHex')) == named and run((end,), ('Hex', 'Hex2')) == named
+    for end, named in (('reduced', ('reduced', None)), ('unreduced', ('custom', None))):
+        assert run((end,), ('HexNAc',), sample_prep = 'permethylated') == run((end,), ('HexNAcdHex',), sample_prep = 'permethylated') == named
+    assert run(('reduced', 'unreduced'), ('HexNAc',), sample_prep = 'permethylated') is None
+    # not told: the residue without a neighbor, unreduced glycans, ion-trap MS2, fewer than 50 spectra, or two reducing ends alike
+    assert run(('2AB',), ('HexNAc',)) is None and run(('unreduced',)) is None and run(('2AB',), trap = 'linear') is None and run(('2AB',), n = 40) is None
+    assert run(('2AB', 'PA')) is None
+    # ... or two spectra, as a blank can hold by chance
+    assert run(('2AB',), n = 79, share = 0.02) is None
+    # a run's own reducing end that is none of those listed stands against a trace of one of them
+    benzyl = composition_to_mass({'HexNAc': 1}, modification = 'benzyl') + 1.00728
+    spectra = pd.DataFrame({'peak_d': [{**{700.0 + 10 * k: 1.0 for k in range(5)}, **({benzyl: 90.0, benzyl + 162.05282: 80.0} if k % 2 else {}), **({224.1129: 50.0, 370.1708: 50.0} if k < 6 else {})} for k in range(200)]})
+    spectra.attrs['detected_trap'] = 'orbitrap'
+    assert spectra_reducing_end(spectra) == ('reduced', None) and spectra_reducing_end(spectra, given = ('benzyl', None)) == ('benzyl', None)
+    assert run(('2AB',), given = ('benzyl', None)) == ('2AB', None)
+    # the light and the heavy form of one label share a run
+    assert run(('light',)) == ('custom', 134.0844) and run(('light', 'heavy', 'heavy')) in (('custom', 134.0844), ('custom', 140.1045)) and run(('light', '2AA')) is None
+
+
+def test_spectra_label_masses():
+    # A label without a name is told by its mass: the lighter ion of a pair a HexNAc or a core fucose apart that no unlabeled glycan explains is HexNAc and the label
+    rng = np.random.default_rng(0)
+
+    def run(ions, n = 100, trap = 'orbitrap', share = 0.1):
+        spectra = [{**{float(m): float(i) for m, i in zip(rng.uniform(900, 1500, 80), rng.uniform(1, 50, 80))}, **({m + 1.00728: 100.0 for m in ions} if k < share * n else {})} for k in range(n)]
+        df = pd.DataFrame({'peak_d': spectra})
+        df.attrs['detected_trap'] = trap
+        return [tag for tag, _ in spectra_label_masses(df)]
+
+    y = lambda label, *residues: [label + 203.07937 + 18.01056 + r for r in (0, *residues)]
+    assert run(y(218.1056, 203.07937)) == run(y(218.1056, 146.05791)) == [218.1056]
+    # (its larger Y ions and its isotope peaks are no other label)
+    assert run(y(218.1056, 203.07937, 365.13219, 568.21156) + [x + 1.00335 for x in y(218.1056, 203.07937)]) == [218.1056]
+    # not told: the lighter ion alone, unlabeled and reduced glycans, B ions with their isotope peaks, ion-trap MS2, and too few spectra
+    assert run(y(218.1056)) == run(y(0, 203.07937)) == run(y(2.01565, 146.05791, 203.07937)) == run([365.13219, 366.13554, 568.21156, 569.21491]) == []
+    assert run(y(218.1056, 203.07937), trap = 'linear') == run(y(218.1056, 203.07937), n = 40) == run(y(218.1056, 203.07937), share = 0.02) == []
+    # where 3% of the spectra or more hold its ions, the reducing end check takes it over as it is, and a listed label by its name
+    for tag, named in ((218.1056, ('custom', 218.1056)), (219.1735, ('procainamide', None)), (690.4433, None)):
+        df = pd.DataFrame({'peak_d': [{204.0867: 90.0, **({m + 1.00728: 100.0 for m in y(tag, 203.07937)} if k < 10 else {}), **{900.0 + 7 * k: 1.0}} for k in range(100)]})
+        df.attrs['detected_trap'] = 'orbitrap'
+        assert check_reducing_end('run.raw', 'N', {'modification': 'reduced', 'mass_tag': None, 'sample_prep': 'underivatized', 'max_charge': 3, 'adducts': None, 'trap': 'orbitrap'}, loaded = df,
+                                  n_top = (30, 20), n_chosen = (60, 30)) == named
+
+
+def test_spectra_sialic_derivatization():
+    # The derivatization of the sialic acids a run's accurate positive-mode MS2 name by their B ions, alone and with Hex-HexNAc, in at least 1% of the spectra
+    rng = np.random.default_rng(0)
+    ions = {'none': (292.1027, 657.2349), 'methylamide': (305.1343, 670.2665), 'amide': (291.1187, 656.2509), 'ethyl ester': (320.1340, 685.2662), 'isopropylamide': (333.1656, 698.2978)}
+
+    def run(*products, n = 100, trap = 'orbitrap', share = 0.03, sizes = 2):
+        spectra = [{**{float(m): float(i) for m, i in zip(rng.uniform(700, 1500, 80), rng.uniform(1, 50, 80))}, **({m: 100.0 for p in products for m in ions[p][:sizes]} if k < share * n else {})}
+                   for k in range(n)]
+        df = pd.DataFrame({'peak_d': spectra})
+        df.attrs['detected_trap'] = trap
+        return spectra_sialic_derivatization(df)
+
+    assert run('methylamide') == run('methylamide', 'none') == ('methylamide', 'methylamide') and run('amide') == run('amide', 'ethyl ester') == 'EEA'
+    # not told: underivatized sialic acids, the smaller ion alone, SALSA's two amides, two spectra, ion-trap MS2, or fewer than 50 spectra
+    assert run('methylamide', share = 0.02) is None and run('none') is None and run('methylamide', sizes = 1) is None and run('methylamide', 'isopropylamide') is None
+    assert run('methylamide', trap = 'linear') is None and run('methylamide', n = 40, share = 0.5) is None
 
 
 def test_tof_precursors():
@@ -2815,6 +2982,17 @@ def test_tdf_frames(tmp_path):
     assert outputs[0]['peak_d'][0] == outputs[1]['peak_d'][0]
     # Details from the PASEF table and frames; this file has no collision energy column and no acquisition range
     assert outputs[0][['analyzer', 'polarity', 'isolation_width']].values.tolist() == [['tof', '-', 3.0]] * 2 and outputs[0][['collision_energy', 'scan_low']].isna().all(axis = None)
+    # Without PASEF (auto MS/MS, MRM), an MS2 frame is one precursor's over all its mobility scans
+    db = sqlite3.connect(folder / 'analysis.tdf')
+    db.execute('DELETE FROM Precursors')
+    db.execute('UPDATE Frames SET MsMsType = 2 WHERE Id = 2')
+    db.execute('CREATE TABLE FrameMsMsInfo (Frame INTEGER, Parent INTEGER, TriggerMass REAL, IsolationWidth REAL, PrecursorCharge INTEGER, CollisionEnergy REAL)')
+    db.execute('INSERT INTO FrameMsMsInfo VALUES (2, 1, ?, 2.0, 2, -40.0)', (mz(tof(1111.392)),))
+    db.commit()
+    db.close()
+    df = process_tdf_stack(str(folder), intensity = True, extract_ms1 = True)
+    assert len(df) == 1 and abs(df['m/z'][0] - mz(tof(1111.392))) < 1e-4 and df['precursor_charge'][0] == 2 and df['collision_energy'][0] == 40.0
+    assert np.allclose(sorted(df['peak_d'][0]), [mz(tof(500.0)), mz(tof(600.0) + 1), mz(tof(700.0)), mz(tof(800.0))], rtol = 1e-6)
 
 
 def test_thermo_raw(tmp_path):
@@ -2968,6 +3146,16 @@ def test_agilent_mgf(tmp_path):
     assert loaded['scan'].tolist() == [100, 101, 102, 103] and loaded['source_run'].tolist() == ['01_fraction', '02_fraction'] * 2
     # wrap_inference sets missing intensities to 0 before condensing
     assert condense_dataframe(df.assign(intensity = 0))['num_spectra'].tolist() == [2, 2]
+    # MassHunter's own export names the run, the charge, and the ion mode in its titles; its precursors are the targets' m/z, which the neighbors of the next check judge
+    path.write_text(''.join(f'BEGIN IONS\nTITLE=run.d, MS/MS of 548.2237{i} {z} at {8 + i / 10} mins\nCHARGE={z[0] if z != "0" else 1}\nRTINSECONDS={480 + 6 * i}\nPEPMASS=548.2237{i}\n'
+                            '204.0867 500\n366.1395 300\nEND IONS\n' for i, z in enumerate(['1+', '0', '2+', '3+'])))
+    df = load_spectra_filepath(str(path))
+    assert df.attrs == {'detected_trap': 'other', 'detected_mode': 'positive'} and df['precursor_charge'].tolist()[2:] == [2, 3]
+    # Other titles do not name the survey scans' analyzer, but accurate precursor m/z lie within a few ppm when an ion is fragmented again, those of ion traps do not
+    rng = np.random.default_rng(0)
+    for spread, trap in ((2e-6, 'tof'), (1e-4, None)):
+        path.write_text(''.join(f'BEGIN IONS\nTITLE=run.{i}.{i}.2\nRTINSECONDS={600 + i}\nPEPMASS={(600 + i // 15 * 20) * (1 + rng.normal(0, spread)):.5f}\nCHARGE=2-\n204.0867 500\nEND IONS\n' for i in range(300)))
+        assert load_spectra_filepath(str(path)).attrs.get('detected_ms1_trap') == trap
 
 
 def test_mzdata(tmp_path):

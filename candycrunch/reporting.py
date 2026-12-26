@@ -293,6 +293,7 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
         activation, adduct = t.attrs.get('activation'), t['adduct'].iat[k] if 'adduct' in t.columns else None
         kwargs = {'metal_cations': 'adduct' not in t.columns or (precursor_metals([adduct]) if isinstance(adduct, str) else False)}
         kwargs |= {'fragmentation_method': activation} if activation in RADICAL_METHODS else {'disable_X_cross_rings': True, 'disable_A_cross_rings': True} if sample_prep in ('permethylated', 'deuteropermethylated') else {}
+        kwargs |= {'sialic_derivatization': sialic_derivatization} if sialic_derivatization is not None else {}
         preds = t['predictions'].iat[k] if 'predictions' in t.columns else None
         spectrum_rows.append({'Glycan': g if g in structures else format_composition(meta.loc[g, '_composition'], 'names'), 'Sample': names[r], 'RT (min)': float(t['RT'].iat[k]),
                               'Precursor m/z': float(t['m/z'].iat[k] if 'm/z' in t.columns else t.index[k]), 'Charge': int(t['charge'].iat[k]), 'Confidence': rank[0] if rank[0] >= 0 else np.nan,
@@ -530,7 +531,7 @@ def write_report(report, filepath, drawings = True, spectra = True):
             # (where it cannot place a structure, its spectrum is drawn without diagnostic ions, as there)
             try:
                 support = supporting_ions(a['structure'], a['peaks'], charge = a['charge'], candidates = a['candidates'], mass_tag = a['mass_tag'],
-                                          sample_prep = a['sample_prep']) if '(' in a['structure'] else None
+                                          sample_prep = a['sample_prep'], sialic_derivatization = a['kwargs'].get('sialic_derivatization')) if '(' in a['structure'] else None
             except Exception:
                 support = None
             diagnostic = sorted({s[0] for e in support['residues'] for s in e['support']} | {s[0] for c in support['candidates'] for s in c['support']} |
@@ -561,6 +562,7 @@ MIRAGE_ENDS = {'reduced': 'Reduction to alditols', 'reduced_D': 'Reduction to al
 MIRAGE_PREPS = {'permethylated': 'Permethylation', 'deuteropermethylated': 'Permethylation (deuterated)', 'peracetylated': 'Peracetylation'}
 MIRAGE_LC = {'PGC': 'Porous graphitized carbon (PGC)', 'C18': 'Reversed phase (C18)', 'infusion': 'Direct infusion (no LC)'}
 SIALIC_NAMES = {'EE': 'ethyl esterification', 'EEA': 'ethyl esterification and amidation', 'ME': 'methyl esterification', 'DMA': 'dimethylamidation',
+                ('methylamide', 'methylamide'): 'methylamidation',
                 'SALSA': 'linkage-specific alkylamidation (SALSA)', 'GQ': 'glycoqueuing (aniline)', 'GQ-d5': 'glycoqueuing (d5-aniline on a2-6, d0 on a2-3)'}
 MIRAGE_TAXA = ['Arabidopsis thaliana (Mouse-ear cress)', 'Caenorhabditis elegans', 'Drosophila melanogaster (Fruit fly)', 'Escherichia coli', 'Homo sapiens (Human)',
                'Mus musculus (Mouse)', 'Rattus rattus (Black rat)', "Saccharomyces cerevisiae (Baker's yeast)", 'Schizosaccharomyces pombe (Fission yeast)']
@@ -624,34 +626,42 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
     # (a batch's feature table names the run its RTs are on, and holds no drift where no run was aligned to it, as runs that share too few glycans)
     reference = features.attrs.get('rt_reference') if features is not None else None
     aligned = multiple and not (features is not None and features.attrs.get('rt_drift') == {})
+    # (MALDI-TOF files, whose glycans have a q-value from their MS spectra, LC runs, or both, and whether any glycan was read from MS2 spectra)
+    maldi = any('q_value' in t.columns for t in runs.values())
+    lc = not maldi or any(len(t) and 'q_value' not in t.columns for t in runs.values())
+    spectra = lc or any((t['num_spectra'].fillna(0) > 0).any() for t in runs.values() if 'num_spectra' in t.columns)
+    aligned = aligned and lc
     rows = [
         ('Sample preparation', 'Defined sample', 'Sample name', '; '.join(MIRAGE_SAMPLES[c] for c in classes if c in MIRAGE_SAMPLES)),
         ('Sample preparation', 'Sample Processing – Modification', 'Type of modification', '; '.join(
             [f"Label of {s['mass_tag']:g} Da" if e == 'custom' and s.get('mass_tag') else MIRAGE_ENDS.get(e, str(e)) for e in ends if e] + ([MIRAGE_PREPS[prep]] if prep in MIRAGE_PREPS else []) + (
                 [f'Sialic acid {SIALIC_NAMES.get(sialic, str(sialic))}'] if sialic else []))),
-        ('Liquid chromatography', 'Column details & characteristics', 'Separation Mode', MIRAGE_LC.get(s['lc'], '')),
+        ('Liquid chromatography', 'Column details & characteristics', 'Separation Mode', MIRAGE_LC.get(s['lc'], '') if lc else ''),
         ('Peak list generation', 'MS raw data processing software', 'Software name', 'CandyCrunch'),
         ('Peak list generation', 'MS raw data processing software', 'Software version', __version__),
         ('Peak list generation', 'MS raw data processing strategy', 'Strategy', '; '.join(
-            ['Peak picking', 'De-isotoping', 'Precursor recalculation', 'm/z calibration', 'Charge state calculation', 'Adduct deconvolution', 'Data filtering'] +
+            (['Peak picking', 'De-isotoping', 'm/z calibration', 'Adduct deconvolution', 'Data filtering'] if not lc else
+             ['Peak picking', 'De-isotoping', 'Precursor recalculation', 'm/z calibration', 'Charge state calculation', 'Adduct deconvolution', 'Data filtering']) +
             (['Retention time alignment'] if aligned else []))),
         ('Peak list generation', 'MS raw data processing strategy', 'Parameters',
+         '; '.join(["each MALDI-TOF MS spectrum calibrated on its glycans and resolved into isotope envelopes"] * maldi + [
          f"MS2 spectra of one precursor m/z (within {s['ppm_thresh']:g} ppm) and chromatographic peak (within {s['rt_diff']:g} min) pooled into one peak; "
          "precursor m/z refined on the survey scans (monoisotopic peak, charge from the isotope spacing); the ions of one glycan at other charge states and "
          "with adducts combined" + ("; runs aligned by their retention time drift" if aligned else '') + (
              f"{',' if aligned else ';'} a glycan's peaks across runs within {s['intra_cat_thresh']:g} min" if multiple and s.get('intra_cat_thresh') is not None else '') + (
-             f"; the Quantification sheet's retention times on the clock of {reference}, the run the others are aligned to" if reference else '')),
+             f"; the Quantification sheet's retention times on the clock of {reference}, the run the others are aligned to" if reference else '')] * lc)),
         ('Peak list generation', 'Processed data file', 'Format', ', '.join(formats)),
         ('Glycomic search', 'Identification software', 'Software name', 'CandyCrunch'),
         ('Glycomic search', 'Identification software', 'Software version', __version__),
         ('Glycomic search', 'Identification software', 'Identification strategy',
+         '. '.join(["Compositions matched to the isotope envelopes of the MALDI-TOF MS spectra, with q-values from masses no glycan has"] * maldi + [
          f"Structures predicted from each peak's MS2 spectra by CandyCrunch's deep learning model ({len(vocabulary):,} glycan structures) among the compositions "
          "that fit the precursor, checked by the annotation of their fragments (CandyCrumbs, Domon-Costello nomenclature) and by the biosynthetic context of "
          "the run's other glycans" + (f"; spectra the model does not name searched against glycowork's glycan database ({s['taxonomy_level']} {taxon})"
                                        if s['experimental'] else '') + (
-             f"; the user's glycan database {'in place of' if s['database_mode'] == 'only' else 'beside'} glycowork's" if s['glycan_database'] is not None else '')),
+             f"; the user's glycan database {'in place of' if s['database_mode'] == 'only' else 'beside'} glycowork's" if s['glycan_database'] is not None else '')] * spectra)),
         ('Glycomic search', 'Scoring algorithm', 'Scoring method/Score name',
-         'Calibrated confidence (probability that the reported structure is right); model probability of each candidate structure; annotation score (fragments explained)'),
+         '; '.join(['q-value of each composition in the MALDI-TOF MS spectra'] * maldi + ['Calibrated confidence (probability that the reported structure is right); model probability of each candidate structure; annotation score (fragments explained)'] * spectra)),
         ('Glycomic search', 'Scoring algorithm', 'Software name', 'CandyCrunch'),
         ('Glycomic search', 'Scoring algorithm', 'Software version', __version__),
         ('Glycomic search', 'Glycomic Search', 'Taxonomy', next((t for t in MIRAGE_TAXA if t.lower().startswith(taxon.lower())), '') if s['taxonomy_level'] == 'Species' else ''),
@@ -661,35 +671,36 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
         ('Glycomic search', 'Glycomic Search', 'Allowed adducts', '; '.join(adducts[m] for m in modes) + (f"; {', '.join(user_adducts)}" if user_adducts else '') +
          f"; up to charge {abs(s['max_charge'])}"),
         ('Glycomic search', 'Glycomic Search', 'Loss of small molecules', 'H2O'),
-        ('Glycomic search', 'Glycomic Search', 'Glycan fragmentation', 'A; B; C; X; Y; Z'),
-        ('Glycomic search', 'Precursor-ion and fragment-ion mass tolerance for tandem MS', 'Precursor-ion mass tolerance',
+        ('Glycomic search', 'Glycomic Search', 'Glycan fragmentation', 'A; B; C; X; Y; Z' if spectra else ''),
+        ('Glycomic search', 'Precursor-ion and fragment-ion mass tolerance for tandem MS', 'Precursor-ion mass tolerance', '' if not spectra else
          f"{s['ppm_thresh']:g} ppm of m/z {MZ_REF:g} ({tolerance:.2f} Da)" + (
              f"; with Orbitrap or TOF survey scans each run's own calibrated window, {'-'.join(dict.fromkeys(f'{f(c[1] for c in calibrations):.1f}' for f in (min, max)))} ppm"
              if calibrations else '')),
-        ('Glycomic search', 'Precursor-ion and fragment-ion mass tolerance for tandem MS', 'Fragment-ion mass tolerance',
+        ('Glycomic search', 'Precursor-ion and fragment-ion mass tolerance for tandem MS', 'Fragment-ion mass tolerance', '' if not spectra else
          ', '.join(fragment_tolerances) or {'orbitrap': '0.02 Da', 'other': '0.05 Da'}.get(s['trap'], f'{tolerance:.2f} Da')),
-        ('Glycomic search', 'Glycomic Search', 'Thresholding and filtering',
+        ('Glycomic search', 'Glycomic Search', 'Thresholding and filtering', '; '.join(['q-value of at most 0.05' + ' in MALDI-TOF MS spectra' * spectra] * maldi + [
          f"Model probability of at least {s['pred_thresh']:g} among the isomers of a composition; annotation score above {s['crumbs_thresh']:g} (2 lower with "
          f"Orbitrap or TOF survey scans); structures of another glycan class from a model probability of {s['extra_thresh']:g}; with survey scans, a peak of its "
          "own in MS1 and, with Orbitrap or TOF survey scans, the isotope envelope of its composition" + (
-             f"; compositions with {', '.join(sorted(s['filter_out']))} ignored" if s['filter_out'] else '')),
-        ('Glycomic search', 'Glycomic Search', 'Any other relevant parameters', '; '.join(
+             f"; compositions with {', '.join(sorted(s['filter_out']))} ignored" if s['filter_out'] else '')] * spectra)),
+        ('Glycomic search', 'Glycomic Search', 'Any other relevant parameters', '' if not spectra else '; '.join(
             (["biosynthetic intermediates of the run's glycans imputed"] if s['supplement'] else []) +
             (['MS1-only peaks of glycans that other runs show by MS2 (gap filling)'] if multiple else []) +
             (['glycans of a transition list quantified from the survey scans'] if listed else []))),
-        ('Glycomic annotation', 'Peak List & Identification Annotation', 'MS level', '; '.join((['MS1'] if ms1_only else []) + ['MS2'] + (['MS3'] if ms3 else []))),
+        ('Glycomic annotation', 'Peak List & Identification Annotation', 'MS level', '; '.join((['MS1'] if ms1_only else []) + (['MS2'] if spectra else []) + (['MS3'] if ms3 else []))),
         ('Glycomic annotation', 'Peak List & Identification Annotation', 'Fragmentation type', '; '.join(activations) or ('CID' if s['trap'] in ('linear', 'amazon') else '')),
         ('Glycomic annotation', 'Peak List & Identification Annotation', 'Ion mode', '; '.join(modes)),
         ('Glycomic annotation', 'Validation', 'Manual curation and validation',
          f"{curated} peak{'s' if curated != 1 else ''} curated in CandyCrunch (structure reassigned or entered, area edited), as the Curation column of the Annotation "
-         "sheet names" if curated else 'Every peak as CandyCrunch reports it, with its calibrated confidence'),
+         "sheet names" if curated else f"Every peak as CandyCrunch reports it, with its {' or '.join(['calibrated confidence'] * spectra + ['q-value'] * maldi)}"),
         ('Glycomic annotation', 'Validation', 'Structural ambiguity',
          "Structures in IUPAC-condensed notation; linkages the spectra do not resolve are written with their alternatives (b1-3/4) or ?, a residue at an open "
          "position in braces {}, and a glycan without a structure by its composition; the Structure features column of the Annotation sheet names each peak's level"),
         ('Quantification', 'Quantification method', 'Method', 'MS1 precursor intensity'),
         ('Quantification', 'Quantification method', 'Customizations',
+         '. '.join(["Each glycan's isotope envelope integrated in every MALDI-TOF MS spectrum, its adduct ions summed; a file of several spectra gives the mean of its shares"] * maldi + [
          "Each glycan's MS1 isotope envelope integrated above baseline over its chromatographic peak, at every charge state and adduct ion of it, summed "
-         "(the precursor intensities of its MS2 spectra where there are no survey scans)"),
+         "(the precursor intensities of its MS2 spectra where there are no survey scans)"] * lc)),
         ('Quantification', 'Quantification software', 'Software name', 'CandyCrunch'),
         ('Quantification', 'Quantification software', 'Software version', __version__),
         ('Quantification', 'Reference points', 'Standards', 'No standard used'),
@@ -742,7 +753,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
                                'Composition': format_composition(composition, 'names') if isinstance(composition, dict) else '',
                                'Glycan class': CLASS_NAMES.get(get_class(structure), '') if structure else '',
                                'GlyTouCan ID': row['GlyTouCan_ID'] if isinstance(row.get('GlyTouCan_ID'), str) else '', 'Structure features': level(structure),
-                               'Confidence': row.get('confidence', np.nan),
+                               'Confidence': row.get('confidence', np.nan), **({'q-value': row['q_value']} if 'q_value' in t.columns else {}),
                                'Diagnostic ions': re.sub(r'^\d+/\d+ residues supported(: |; |$)', '', support) if isinstance(support, str) else '',
                                'Relative abundance (%)': row.get('rel_abundance', np.nan), 'Notes': row['notes'] if isinstance(row.get('notes'), str) else '',
                                'Curation': row['curation'] if isinstance(row.get('curation'), str) else ''})

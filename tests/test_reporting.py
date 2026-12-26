@@ -188,7 +188,7 @@ def test_glycan_report_drifted_run(tmp_path, monkeypatch):
     assert 'Retention times of the Glycans and Peaks sheets are on the clock of run1' in about and 'the Samples sheet gives' in about
 
 
-def test_glycan_report_evidence(tmp_path):
+def test_glycan_report_evidence(tmp_path, monkeypatch):
     """each glycan's diagnostic ions come from the spectrum of its best confidence, and link to that spectrum, annotated, in the Spectra sheet"""
     features, runs = batch()
     support = {GLYCANS['G2'][0]: '1/2 residues supported: Neu5Ac(a2-6) on reducing-end GalNAc (513.2 Y1b)', GLYCANS['G3'][0]: '0/1 residues supported',
@@ -235,6 +235,17 @@ def test_glycan_report_evidence(tmp_path):
     report = glycan_report(features, with_spectra, sample_names = {r: r.replace('run', 'S') for r in AMOUNTS})
     assert report['spectra'].set_index('Glycan').loc[GLYCANS['G2'][0], 'Sample'] != 'S5'
     assert report['glycans'].set_index('Structure').loc[GLYCANS['G2'][0], 'Diagnostic ions'] == ''
+    # the spectra are annotated and drawn with the sialic acids as derivatized, each with the diagnostic ions its peaks give
+    from candycrunch import analysis
+    drawn, given, plot, ions = [], [], analysis.plot_annotated_spectrum, analysis.supporting_ions
+    monkeypatch.setattr(analysis, 'plot_annotated_spectrum', lambda *args, **kwargs: drawn.append(kwargs['diagnostic']) or plot(*args, **kwargs))
+    monkeypatch.setattr(analysis, 'supporting_ions', lambda *args, **kwargs: given.append(kwargs['sialic_derivatization']) or ions(*args, **kwargs))
+    for sialic in (None, ('methylamide', 'methylamide')):
+        drawn.clear()
+        given.clear()
+        report = glycan_report(features, with_spectra, str(path), sialic_derivatization = sialic)
+        assert all(a['kwargs'].get('sialic_derivatization') == sialic for a in report['spectra']['_annotation'])
+        assert [d is None for d in drawn] == ['(' not in a['structure'] for a in report['spectra']['_annotation']] and any(drawn) and set(given) == {sialic}
 
 
 def test_glycan_report_without_standard():
@@ -296,6 +307,18 @@ def test_mirage_report(tmp_path):
     from openpyxl import load_workbook
     sheet = load_workbook(tmp_path / 'grouped.xlsx')['Quantification']
     assert sheet.cell(row = 1, column = list(quantification.columns).index('low: CV (%)') + 1).value == 'low\nCV (%)'
+    # MALDI-TOF MS spectra: no chromatography, precursor, or fragment settings, and q-values in place of confidences
+    maldi = {r: t.assign(q_value = 0.01, num_spectra = 0, RT = 0.0) for r, t in runs.items()}
+    fields = mirage_report(maldi, None, settings = {'glycan_class': 'N', 'max_charge': 1})['glycopost'].set_index('Field')['Value']
+    assert not set(fields.index) & {'Separation Mode', 'Glycan fragmentation', 'Precursor-ion mass tolerance', 'Fragment-ion mass tolerance'}
+    assert fields['MS level'] == 'MS1' and 'MALDI-TOF' in fields['Identification strategy'] and 'q-value' in fields['Thresholding and filtering']
+    assert (mirage_report(maldi, None, settings = {'glycan_class': 'N', 'max_charge': 1})['annotation']['q-value'] == 0.01).all() and 'q-value' not in report['annotation'].columns
+    # ... beside LC runs, both are described
+    both = mirage_report({**runs, 'plate': maldi['run1']}, None, settings = {'glycan_class': 'N'})['glycopost'].set_index('Field')['Value']
+    assert 'Separation Mode' in both.index and all('MALDI-TOF' in both[f] for f in ('Identification strategy', 'Parameters', 'Customizations', 'Thresholding and filtering'))
+    assert 'survey scans' in both['Parameters'] and 'deep learning model' in both['Identification strategy'] and 'chromatographic peak' in both['Customizations']
+    prepared = mirage_report(runs, None, settings = {'glycan_class': 'N', 'sialic_derivatization': ('methylamide', 'methylamide')})['glycopost'].set_index('Field')['Value']
+    assert prepared['Type of modification'].endswith('Sialic acid methylamidation')
     # A glycan added from a transition list (in the run, or to its results afterward) is named among the search's parameters
     from candycrunch.prediction import TRANSITION_NOTE
     others = lambda report: ' '.join(report['glycopost'].query("Field == 'Any other relevant parameters'")['Value'])

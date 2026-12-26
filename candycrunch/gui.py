@@ -53,13 +53,14 @@ from viscose.qt import DPI, Canvas, ChartEvent, ChartView, Target, Toolbar, edit
 
 # Python 3.14.0 to 3.14.4 collect cycles incrementally, and a collection that starts in one of the window's threads while it works (GlycanImages, Annotator)
 # can crash the process inside the collector (an access violation); 3.14.5 brought back the generational collector. There, a thread of its own collects at
-# the usual threshold instead, which never crashed
+# the usual threshold instead, the young objects only and now and then all of them, as an increment (gc.collect(1)) reads the stacks of all threads and crashed
+# from this thread, too. A full collection takes up to 1 s in a large session, hence every 500th
 if (3, 14) <= sys.version_info[:3] < (3, 14, 5) and gc.isenabled():
     def _collect_cycles():
         while True:
             time.sleep(0.05)
             if gc.get_count()[0] > gc.get_threshold()[0]:
-                gc.collect(1)
+                gc.collect(2 if gc.get_count()[1] >= 500 else 0)
 
     gc.disable()
     threading.Thread(target = _collect_cycles, daemon = True, name = 'cycle collector').start()
@@ -119,7 +120,7 @@ REDUCING_ENDS = [('Reduced (alditol)', 'reduced'), ('Unreduced (free reducing en
 SAMPLE_PREPS = [('Underivatized', 'underivatized'), ('Permethylated', 'permethylated'), ('Deuteropermethylated (CD3)', 'deuteropermethylated'), ('Peracetylated', 'peracetylated')]
 # Linkage-specific sialic acid derivatizations of underivatized samples, as wrap_inference's sialic_derivatization
 SIALIC_DERIVATIZATIONS = [('None', None), ('Ethyl esterification (EE)', 'EE'), ('Ethyl esterification + amidation (EEA)', 'EEA'), ('Methyl esterification (ME)', 'ME'),
-                          ('Dimethylamidation (DMA)', 'DMA'), ('SALSA', 'SALSA'), ('Glycoqueuing, aniline (GQ)', 'GQ'), ('Glycoqueuing, d5/d0-aniline (GQ-d5)', 'GQ-d5')]
+                          ('Dimethylamidation (DMA)', 'DMA'), ('Methylamidation', ('methylamide', 'methylamide')), ('SALSA', 'SALSA'), ('Glycoqueuing, aniline (GQ)', 'GQ'), ('Glycoqueuing, d5/d0-aniline (GQ-d5)', 'GQ-d5')]
 SIALIC_TIP = 'Linkage-specific sialic acid derivatization: precursor masses then tell a2-6 from a2-3/8/9 sialic acids, and fragments carry the derivatized sialic acids'
 # The main adduct of a run, by ion mode: a cation carries the charge of its precursors in place of protons (wrap_inference's adducts), an anion is its mobile phase's (run_anion)
 MAIN_ADDUCTS = {'positive': [('Automatic', None), ('Na+', 'Na+'), ('K+', 'K+'), ('NH4+', 'NH4+'), ('Li+', 'Li+')],
@@ -136,6 +137,8 @@ TAXONOMY_LEVELS = ['Species', 'Genus', 'Family', 'Order', 'Class', 'Phylum', 'Ki
 FRAGMENTATIONS = [('Any', None), ('CID', 'CID'), ('HCD', 'HCD'), ('ETD', 'ETD'), ('ECD', 'ECD'), ('EThcD', 'EThcD'), ('ETciD', 'ETciD'), ('EED', 'EED'),
                   ('EDD', 'EDD'), ('NETD', 'NETD'), ('UVPD', 'UVPD')]
 SPECTRA_SUFFIXES = ('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mzdata.gz', '.mzdata.xml.gz', '.mgf.gz')
+# MALDI-TOF spectra beside mzML and mzXML: SCIEX .t2d and text files of m/z and intensity (a Bruker flex folder is told by the fid files in it)
+MALDI_SUFFIXES = ('.t2d', '.txt', '.xy', '.csv', '.tsv')
 # What can be wrong with a peak's prediction, for misprediction reports from the spectrum view; the value tags the report
 MISPREDICTIONS = [('Choose what is wrong…', None), ('Wrong structure (the composition is right)', 'structure'), ('Wrong composition', 'composition'),
                   ('No structure, though it is a glycan', 'missing'), ('Not a glycan (noise, contaminant, adduct, or isotope)', 'not_glycan'),
@@ -602,8 +605,11 @@ def _pool_initializer(messages, weights, n_files, initializer, initargs):
 
 
 def _run_folder(path):
-    """The Bruker or Agilent .d or Waters .raw folder that path is or lies in (analysis.tdf, AcqData, _FUNC001.DAT), else None"""
+    """The Bruker or Agilent .d or Waters .raw folder that path is or lies in (analysis.tdf, AcqData, _FUNC001.DAT), or the folder of the MALDI-TOF spectrum
+    (Bruker flex) whose fid or acqus file path is, else None"""
     path = os.path.normpath(path)
+    if os.path.basename(path).lower() in ('fid', 'acqus') and os.path.isfile(path):
+        return os.path.dirname(path)
     return next((p for p in (path, os.path.dirname(path), os.path.dirname(os.path.dirname(path))) if p.lower().endswith(('.d', '.raw')) and os.path.isdir(p)), None)
 
 
@@ -611,10 +617,19 @@ def run_paths(paths, suffixes = SPECTRA_SUFFIXES):
     """The runs that files and folders dropped or chosen in an app stand for, as absolute paths in their order: a file or folder inside a .d or Waters .raw folder
     (analysis.tdf, AcqData) is that run, any other folder adds the runs it holds (not the ._ files of metadata macOS writes beside every file it copies to a drive
     or share), a run given in several files is taken once (its .cc, else its vendor file rather than a copy converted from it), and only files ending in suffixes
-    are kept; MaillardMorsels' app adds its runs with it too"""
-    runs = []
+    are kept; with .t2d among suffixes, a folder's .t2d files are runs too, and a folder without runs that holds MALDI-TOF spectra (Bruker flex, a fid up to five
+    folders below it, among the first 100 folders of each level) is one run; MaillardMorsels' app adds its runs with it too"""
+    runs, maldi = [], '.t2d' in suffixes
     for path in one_file_per_run([_run_folder(p) or p for p in map(os.path.normpath, paths)]):
-        found = [os.path.join(path, x) for x in sorted(os.listdir(path)) if x.lower().endswith(SPECTRA_SUFFIXES) and not x.startswith('._')] if os.path.isdir(path) and not path.lower().endswith(('.d', '.raw')) else [path]
+        folder = os.path.isdir(path) and not path.lower().endswith(('.d', '.raw'))
+        found = [os.path.join(path, x) for x in sorted(os.listdir(path)) if x.lower().endswith(SPECTRA_SUFFIXES + ('.t2d',) * maldi) and not x.startswith('._')] if folder else [path]
+        # (every folder five levels down took 20 s of a home folder added by mistake, in the window's thread)
+        level = [path] if maldi and folder and not found else []
+        for _ in range(6):
+            if any(os.path.isfile(os.path.join(x, 'fid')) for x in level):
+                runs.append(os.path.abspath(path))
+                break
+            level = list(itertools.islice((os.path.normpath(inner) for x in level for inner in glob.iglob(os.path.join(glob.escape(x), '*', ''))), 100))
         runs += [os.path.abspath(file) for file in one_file_per_run(found) if file.lower().endswith(suffixes)]
     return list(dict.fromkeys(runs))
 
@@ -652,7 +667,7 @@ def _detect_run(path, results):
                 '.mzml': (rb'"MS:10001(29|30)"', rb'"MS:1000512"[^>]*?value="(ITMS|FTMS)[^"]* ms2 ', rb'"MS:1000041"[^>]*?value="(\d+)"', rb'"MS:1000511"[^>]*?value="2"'),
                 '.mzxml': (rb'polarity="([+-])"', rb'filterLine="(ITMS|FTMS)[^"]* ms2 ', rb'precursorCharge="(\d+)"', rb'msLevel="2"'),
                 '.mzdata': (rb'name="Polarity" value="(Positive|Negative)', None, rb'name="ChargeState" value="(\d+)"', rb'<spectrumInstrument msLevel="2"'),
-                '.mgf': (rb'(?m)^CHARGE=\d+([+-])', None, rb'(?m)^CHARGE=(\d+)', rb'(?m)^BEGIN IONS')}['.mzdata' if ext == '.xml' else ext]]
+                '.mgf': (rb'(?m)^(?:CHARGE=\d+|TITLE=.*\.d, MS/MS of [\d.]+ \d+)([+-])', None, rb'(?m)^CHARGE=(\d+)', rb'(?m)^BEGIN IONS')}['.mzdata' if ext == '.xml' else ext]]
             cut, tail, header = b'\n' if ext == '.mgf' else b'>', b'', None
             with (gzip.open if gz else open)(path, 'rb') as file:
                 while True:
@@ -679,8 +694,8 @@ def _detect_run(path, results):
                 # The analyzer terms of an mzData file, their names and values in lower-case letters only, as the loader reads them
                 analyzers = re.sub(rb'[^a-z]', b'', b''.join(re.findall(rb'(?:name|value)="([^"]*)"', b''.join(re.findall(rb'(?s)<analyzer>(.*?)</analyzer>', header)))).lower()).decode()
                 found['trap'] = next((t for a, t in MZDATA_ANALYZER_TRAPS.items() if a in analyzers), None)
-            elif 'trap' not in found and ext == '.mgf' and b'NativeID:"scanId=' in header:
-                # Agilent MassHunter native IDs (in msconvert's titles): a Q-TOF, read as TOF by the loader
+            elif 'trap' not in found and ext == '.mgf' and (b'NativeID:"scanId=' in header or b'.d, MS/MS of ' in header):
+                # Agilent MassHunter native IDs (in msconvert's titles) or its own export's titles: a Q-TOF, read as TOF by the loader
                 found['trap'] = 'other'
         elif ext == '.xlsx':
             # Files written by extract_spectra carry the ion mode and analyzer of their raw file
@@ -719,8 +734,11 @@ def _detect_run(path, results):
             db = sqlite3.connect(pathlib.Path(path, 'analysis.tdf').resolve().as_uri() + '?mode=ro', uri = True)
             try:
                 polarity = db.execute('SELECT Polarity FROM Frames WHERE Polarity IS NOT NULL LIMIT 1').fetchone()
-                charges = dict(db.execute('SELECT Charge, COUNT(*) FROM Precursors WHERE Charge > 0 GROUP BY Charge').fetchall())
-                n_ms2 = db.execute('SELECT COUNT(*) FROM Precursors').fetchone()[0]
+                # (without PASEF, FrameMsMsInfo lists the precursor of each MS2 frame)
+                for table, charge in (('Precursors', 'Charge'), ('FrameMsMsInfo', 'PrecursorCharge')):
+                    if not n_ms2 and db.execute('SELECT 1 FROM sqlite_master WHERE name = ?', (table,)).fetchone():
+                        charges = dict(db.execute(f'SELECT {charge}, COUNT(*) FROM {table} WHERE {charge} > 0 GROUP BY {charge}').fetchall())
+                        n_ms2 = db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0]
             finally:
                 db.close()
             found.update(mode = {'+': 'positive', '-': 'negative'}.get(polarity[0] if polarity else None), trap = 'other')
@@ -746,6 +764,16 @@ def _detect_run(path, results):
             ms2 = scans[scans['level'] == 2]
             charges, n_ms2 = {int(z): int(k) for z, k in zip(*np.unique(ms2['charge'][ms2['charge'] > 0], return_counts = True))}, len(ms2)
             found.update(mode = ('negative' if scans['polarity'][0] == 1 else 'positive') if len(scans) else None, trap = 'other')
+        elif ext in MALDI_SUFFIXES or ext not in ('.d', '.raw') and os.path.isdir(path):
+            # MALDI-TOF spectra, whose ion mode only a flex folder states (not the .d folder of an ion trap, which none of the above reads)
+            acqus = next(glob.iglob(os.path.join(glob.escape(path), '**', 'acqus'), recursive = True), None)
+            polarity = re.search(rb'##\$POLARI= *([01])', open(acqus, 'rb').read()) if acqus else None
+            found.update(mode = {b'1': 'positive', b'0': 'negative'}[polarity.group(1)] if polarity else None, trap = 'other', lc = 'infusion')
+        if ext in ('.mzml', '.mzxml') and not gz:
+            from candycrunch.utils import untimed_export
+            # (an export of MALDI-TOF spectra has no time axis)
+            if untimed_export(path):
+                found.update(trap = 'other', lc = 'infusion')
     except Exception:
         # An unreadable file is reported when it is run; here it only tells nothing
         pass
@@ -2200,13 +2228,14 @@ class QuantPanel(QWidget):
         self.message.setText(text)
         self.stack.setCurrentWidget(self.message)
 
-    def show(self, records, abundance, keep = 0, sign = 1, others = None):
+    def show(self, records, abundance, keep = 0, sign = 1, others = None, maldi = False):
         # others: per integration the RTs of the other peaks in its chromatogram that the run reports
         if not isinstance(records, list):
             self.show_message('These results were made by an earlier CandyCrunch, which kept no record of how it integrated the peaks; predict the run again to see it')
             return
         if not records:
-            self.show_message('Not integrated from survey scans: this run has none (e.g., an .xlsx or .mgf file), so abundances are the precursor intensities of the '
+            self.show_message('Abundances are the areas of the glycans in the MALDI-TOF MS spectra, which have no chromatogram to show' if maldi else
+                              'Not integrated from survey scans: this run has none (e.g., an .xlsx or .mgf file), so abundances are the precursor intensities of the '
                               'MS2 spectra')
             return
         self.records, self.sign, self.others = records, sign, others or [[] for _ in records]
@@ -2375,7 +2404,7 @@ class SettingsPanel(QScrollArea):
             buttons.addWidget(button, n // 2, n % 2)
         layout.addLayout(buttons)
         # Short enough to keep Advanced settings in view in a 702 px high window at the panel's usual width; the formats in full are its tooltip
-        self.file_hint = _label('Thermo, Waters, SCIEX, Bruker, or Agilent raw data, mzML, mzXML, mzData, mgf, or CandyCrunch .cc or .xlsx. Drop files or folders anywhere here.', 'hint')
+        self.file_hint = _label('Thermo, Waters, SCIEX, Bruker, or Agilent raw data, mzML, mzXML, mzData, mgf, MALDI-TOF .t2d or text, or CandyCrunch .cc or .xlsx. Drop files or folders anywhere here.', 'hint')
         self.file_hint.setToolTip('Thermo .raw, Waters .raw folders, SCIEX .wiff (with its .wiff.scan), Bruker (timsTOF, Q-TOF, ion trap) or Agilent MassHunter .d, mzML, mzXML, mzData, mgf, or a CandyCrunch .cc or .xlsx')
         layout.addWidget(self.file_hint)
         self.inputs = {}
@@ -2686,7 +2715,7 @@ class SettingsPanel(QScrollArea):
         existing, target = set(self.paths()), self.current_experiment()
         empty = target is None or not target.childCount()
         # The runs the files and folders stand for (run_paths), of which those not in the list yet are added
-        for file in run_paths(paths, SPECTRA_SUFFIXES + ('.xlsx',)):
+        for file in run_paths(paths, SPECTRA_SUFFIXES + MALDI_SUFFIXES + ('.xlsx',)):
             if file not in existing:
                 existing.add(file)
                 if target is None:
@@ -2923,7 +2952,9 @@ class SettingsPanel(QScrollArea):
         if values.get('modification') == 'custom' and not values.get('mass_tag'):
             _set_combo(self.inputs['modification'], 'unreduced')
         self.sample_form.setRowVisible(self.inputs['mass_tag'], self.inputs['modification'].currentData() == 'custom')
-        self.sialic.setCurrentIndex(max(self.sialic.findData(values.get('sialic_derivatization')), 0) if values.get('sialic_derivatization') else 0)
+        # (a pair of products comes back from saved settings as a list, and Qt finds no pair by its content)
+        sialic = values.get('sialic_derivatization')
+        self.sialic.setCurrentIndex(next((i for i, (_, v) in enumerate(SIALIC_DERIVATIZATIONS) if v == (tuple(sialic) if isinstance(sialic, list) else sialic)), 0))
         unit = 'ppm' if values.get('fragment_ppm') else 'Da' if values.get('fragment_tolerance') else None
         _set_combo(self.fragment_unit, unit)
         self.advanced_form.setRowVisible(self.fragment_value, unit is not None)
@@ -3217,7 +3248,7 @@ class ResultsView(QWidget):
                 for column, empty in (('curation', ''), ('excluded', False), ('_top1', experiment['features'].get('top1_pred'))):
                     if column not in experiment['features'].columns:
                         experiment['features'][column] = empty
-        self.session, self.dirty = session, False
+        self.session, self.dirty, self.linked = session, False, (None, {})
         self.experiment.blockSignals(True)
         self.experiment.clear()
         self.experiment.addItems([experiment['name'] for experiment in session['experiments']])
@@ -3358,7 +3389,7 @@ class ResultsView(QWidget):
                     'in Skyline or MZmine. Sorts by mass, then RT, so that a glycan\'s charge states, adducts, and isomers, and its isobars, stand together'},
                    # sorted by m/z, the rows of one ion (a composition and charge, whose m/z differ by noise) go by RT
                    dict(_number_column('m/z', df['m/z'], 4), sort = mz_order(df['m/z'], df['RT'], df['charge'].values, df['composition'].tolist()).tolist()),
-                   _number_column('z', df['charge'], 0, 'Precursor charge'), _number_column('RT', df['RT'], 2, 'Retention time (min)')]
+                   _number_column('z', df['charge'], 0, 'Precursor charge')] + ([_number_column('RT', df['RT'], 2, 'Retention time (min)')] if self.timed(df) else [])
         if label == FEATURES:
             columns.append(_number_column('MS2 runs', df['n_files_ms2'], 0, 'Runs in which this feature has MS2 evidence'))
             for run in self.payload['tables']:
@@ -3381,9 +3412,13 @@ class ResultsView(QWidget):
                                     'Relative abundance (%), from MS1 peak areas where the file has MS1 scans, else from precursor intensities; a pale bar: '
                                     'MS1 signal only, no MS2 spectrum')
             top = max([v for v in column['raw'] if v is not None] or [1]) or 1
-            evidence = list(df.get('evidence', [None] * len(df)))
-            column.update(kind = 'bar', bar = [None if v is None else (v / top, e == 'ms1_only') for v, e in zip(column['raw'], evidence)])
+            column.update(kind = 'bar', bar = [None if v is None else (v / top, n == 0) for v, n in zip(column['raw'], df['num_spectra'])])
             columns.append(column)
+            if 'q_value' in df.columns:
+                columns.append(_number_column('q', df['q_value'], 3, 'q-value of the glycan in the MALDI-TOF MS spectra: the share of false ones among those found at least as well, '
+                                                                     'judged by masses no glycan has'))
+            columns += [_number_column(c.removeprefix('rel_abundance_'), df[c], 2, f'Relative abundance (%) in the MS spectrum {c.removeprefix("rel_abundance_")} alone')
+                        for c in df.columns if c.startswith('rel_abundance_')]
             confidence = list(df.get('confidence', [None] * len(df)))
             column = _number_column('Confidence', confidence, 2, 'Probability that the structure shown is the glycan of the peak, as written (calibrated on '
                                                                  'curated test sets: of peaks at 0.8, about 8 in 10 have exactly this structure, and from 0.5 a '
@@ -3463,22 +3498,51 @@ class ResultsView(QWidget):
         if rows:
             self.show_row(self.proxy.mapToSource(rows[0]).row())
 
-    def matched_rows(self, row):
-        """Per run with feature row (MS2 or MS1 signal), its per-run row: the feature table keeps no link to them, so the one with the same structure
-        closest in m/z and RT, the run's RTs with its drift added, as the feature's RT is on the clock of the run the batch aligned the others to"""
-        df, rows = self.payload['features'], {}
-        drifts = df.attrs.get('rt_drift', {})
+    def feature_rows(self, row):
+        """Per run with feature row (MS2 or MS1 signal), its rows of the run's table, the nearest first. The feature table keeps no link to them and sums
+        what a run holds of the glycan (charge states and neighboring m/z clusters, also under another isomer's name), so they are the rows of its composition
+        (without one, of its m/z) and reducing end, those of its structure and nearest in RT first, that add up to its abundance in the run, else the one row
+        of that abundance, else the nearest; the run's RTs with its drift added, as the feature's RT is on the clock of the run the batch aligned the others
+        to"""
+        df = self.payload['features']
+        if self.linked[0] is not df:
+            self.linked = (df, {})
+        if row in self.linked[1]:
+            return self.linked[1][row]
+        rows, drifts, structure, composition = {}, df.attrs.get('rt_drift', {}), df['_top1'].iat[row], df['composition'].iat[row]
         for run, (table, _) in self.payload['tables'].items():
             evidence = df[f'evidence_{run}'].iat[row] if f'evidence_{run}' in df.columns else None
             if not isinstance(evidence, str) or table.empty:
                 continue
-            same = (table['_top1'] == df['_top1'].iat[row]) if isinstance(df['_top1'].iat[row], str) else table['_top1'].isna()
-            near = table[same & ((table['m/z'] - df['m/z'].iat[row]).abs() < 1)]
+            named = (table['_top1'] == structure) if isinstance(structure, str) else table['_top1'].isna()
+            near = table[[c == composition for c in table['composition']] if isinstance(composition, dict) else named & ((table['m/z'] - df['m/z'].iat[row]).abs() < 1)]
+            if 'reducing_end' in df.columns and 'reducing_end' in near.columns:
+                end = df['reducing_end'].iat[row]
+                near = near[near['reducing_end'] == end if isinstance(end, str) else near['reducing_end'].isna()]
             rts = near['RT'] + (rt_drift(drifts[run], near['RT'].values, [acidic_count(c) for c in near['composition']]) if run in drifts and len(near) else 0)
-            distance = (near['m/z'] - df['m/z'].iat[row]).abs() * 10 + (rts - df['RT'].iat[row]).abs()
-            if len(distance):
-                rows[run] = int(distance.idxmin())
+            order = ((rts - df['RT'].iat[row]).abs() + ~named[near.index]).sort_values(kind = 'stable').index.tolist()
+            # (beside runs with abundances, one without them has its spectrum counts in the feature table in percent)
+            amount, part = df[run].iat[row], near['rel_abundance'] if 'rel_abundance' in near.columns else near['num_spectra'] * (
+                100 / max(table['num_spectra'].sum(), 1) if any('rel_abundance' in t.columns for t, _ in self.payload['tables'].values()) else 1)
+            found, left = [], amount
+            for i in order if amount > 0 else []:
+                if part[i] <= left + 1e-6 * amount:
+                    found.append(i)
+                    left -= part[i]
+            if order:
+                rows[run] = found if found and left <= 1e-6 * amount else [i for i in order if np.isclose(part[i], amount, rtol = 1e-6, atol = 0)][:1] or order[:1]
+        self.linked[1][row] = rows
         return rows
+
+    def matched_rows(self, row):
+        """Per run with feature row, the nearest of its rows there (feature_rows), whose spectrum and integration are shown for it"""
+        return {run: rows[0] for run, rows in self.feature_rows(row).items()}
+
+    def feature_of(self, run, i):
+        """The feature that row i of a run's table is part of (feature_rows), else None"""
+        composition = self.payload['tables'][run][0]['composition'].iat[i]
+        return next((f for f, c in enumerate(self.payload['features']['composition']) if (c == composition if isinstance(composition, dict) else not isinstance(c, dict)) and
+                     i in self.feature_rows(f).get(run, [])), None)
 
     def show_row(self, row):
         self.row, self.alternative, self.support_highlight = row, None, None
@@ -3513,7 +3577,7 @@ class ResultsView(QWidget):
         self.structure.setFixedHeight(int(self.structure.document().size().height() * self.structure.fontMetrics().lineSpacing()) + 10)
         self.composition.setText(_shown_composition(df['composition'].iat[row]))
         self.update_drawing()
-        facts = [('m/z', _fmt(df['m/z'].iat[row], 4)), ('Charge', _fmt(df['charge'].iat[row], 0)), ('RT', f'{_fmt(df["RT"].iat[row], 2)} min')]
+        facts = [('m/z', _fmt(df['m/z'].iat[row], 4)), ('Charge', _fmt(df['charge'].iat[row], 0)), ('RT', f'{_fmt(df["RT"].iat[row], 2)} min' if self.timed(df) else '')]
         if self.dataset.currentData() == FEATURES:
             facts.append(('MS2 runs', f'{df["n_files_ms2"].iat[row]} of {len(self.payload["tables"])}'))
         else:
@@ -3527,7 +3591,7 @@ class ResultsView(QWidget):
             shared = self.shared_scans[1]
             scans = [' '.join(t for t in str(s).split() if t not in shared) for s in df['scans'].iat[row]] if 'scans' in df.columns and isinstance(df['scans'].iat[row], list) else []
             facts += [('Abundance', f'{_fmt(df["rel_abundance"].iat[row], 2)}%' if 'rel_abundance' in df.columns else ''),
-                      ('Peak area' if isinstance(xic, list) and xic else 'Intensity', f'{absolute:,.0f}' if isinstance(absolute, (int, float)) and np.isfinite(absolute) else ''),
+                      ('Peak area' if isinstance(xic, list) and xic or 'q_value' in df.columns else 'Intensity', f'{absolute:,.0f}' if isinstance(absolute, (int, float)) and np.isfinite(absolute) else ''),
                       ('Confidence', _fmt(df['confidence'].iat[row], 2) if 'confidence' in df.columns else ''),
                       ('Spectra', str(df['num_spectra'].iat[row])), ('ppm error', _fmt(df['ppm_error'].iat[row], 1) if 'ppm_error' in df.columns else ''),
                       ('Scans', ', '.join(scans[:3]) + (f', … <a href="scans">copy all {len(scans)}</a>' if len(scans) > 3 else '')),
@@ -3660,7 +3724,7 @@ class ResultsView(QWidget):
         records = table['xic'].iat[source[1]] if 'xic' in table.columns else None
         shown = [d['times'][d['apex']] if d['apex'] >= 0 else d['rt'] for d in records] if isinstance(records, list) else []
         self.quant.show(records, float(table['rel_abundance'].iat[source[1]]) if 'rel_abundance' in table.columns else None, keep, -1 if table['charge'].iat[source[1]] < 0 else 1,
-                        [sorted({rt for _, rt in self.reported_peaks(table, d) if abs(rt - t) > 0.05}) for d, t in zip(records, shown)] if shown else None)
+                        [sorted({rt for _, rt in self.reported_peaks(table, d) if abs(rt - t) > 0.05}) for d, t in zip(records, shown)] if shown else None, 'q_value' in table.columns)
 
     def reported_peaks(self, table, d):
         """(row, RT of its peak) of every row of a run's table that integrated the ion of integration d: as its own or added to it (charge states, adducts)"""
@@ -3694,9 +3758,7 @@ class ResultsView(QWidget):
             self.status.emit(f'The peak at {rt:.2f} min is the one shown')
             return
         if self.dataset.currentData() == FEATURES:
-            features = self.payload['features']
-            same = (features['_top1'] == table['_top1'].iat[i]) if isinstance(table['_top1'].iat[i], str) else features['_top1'].isna()
-            feature = next((f for f in np.flatnonzero(same.values & ((features['m/z'] - table['m/z'].iat[i]).abs() < 1).values) if self.matched_rows(f).get(run) == i), None)
+            feature = self.feature_of(run, i)
             if feature is not None:
                 self.select_row(int(feature))
                 # (Quantification stays on the run clicked, not the run of the feature's spectrum)
@@ -3738,13 +3800,13 @@ class ResultsView(QWidget):
             table.loc[table.index[r], 'abundance'] = table['abundance'].iat[r] + after - before
         feature = None
         if features is not None and run in features.columns:
-            feature = self.row if self.dataset.currentData() == FEATURES else next((f for f in range(len(features)) if self.matched_rows(f).get(run) == r), None)
+            feature = self.row if self.dataset.currentData() == FEATURES else self.feature_of(run, r)
             features[run] = features[run] * scale
             if feature is not None:
                 features.loc[features.index[feature], run] += (after - before) / (total + after - before) * 100
         # 'area edited' in the curation column while any integration of the row (of a feature: of its rows in any run) is not CandyCrunch's own
         edited = lambda pairs: any('auto' in x for t, i in pairs if 'xic' in t.columns and isinstance(t['xic'].iat[i], list) for x in t['xic'].iat[i])
-        for df, i, pairs in [(table, r, [(table, r)])] + ([(features, feature, [(self.payload['tables'][a][0], b) for a, b in self.matched_rows(feature).items()])]
+        for df, i, pairs in [(table, r, [(table, r)])] + ([(features, feature, [(self.payload['tables'][a][0], b) for a, rows in self.feature_rows(feature).items() for b in rows])]
                                                          if feature is not None else []):
             notes = [n for n in str(df['curation'].iat[i]).split('; ') if n and n != 'area edited']
             df.loc[df.index[i], 'curation'] = '; '.join(notes + (['area edited'] if edited(pairs) else []))
@@ -3875,6 +3937,16 @@ class ResultsView(QWidget):
         if key[1] is True and any(self.alternatives.item(i).data(Qt.UserRole) == key[0] for i in range(self.alternatives.count())):
             self.update_alternative_icons()
 
+    def timed(self, df):
+        """Whether the rows of a table have retention times, which those of MALDI-TOF spectra (all at RT 0) do not"""
+        return df.empty or bool((df['RT'] != 0).any())
+
+    def map_place(self, df):
+        """Where the glycan map has a table's rows: RT and m/z, or m/z and abundance (of a feature table, the mean over its runs; spectrum counts
+        where a run has no abundances) without retention times"""
+        runs = [run for run in self.payload['tables'] if run in df.columns]
+        return (df['RT'], df['m/z']) if self.timed(df) else (df['m/z'], (df[runs].mean(axis = 1) if runs else df.get('rel_abundance', df['num_spectra'])).fillna(0))
+
     def draw_map(self, figure = None):
         """Draws the glycan map in the window, or into figure (a file's); gives the figure"""
         shown = figure is None
@@ -3914,14 +3986,18 @@ class ResultsView(QWidget):
             size = (df['rel_abundance'] if 'rel_abundance' in df.columns else df['num_spectra']).astype(float).values
         size = 12 + 380 * np.sqrt(np.nan_to_num(size) / (np.nanmax(size, initial = 0) or 1))
         known = ~np.isnan(color)
-        ax.scatter(df['RT'].values[~known], df['m/z'].values[~known], s = size[~known], color = _gray(ax, '#cccccc'), edge = ('paper', 0.5))
+        x, y = (v.to_numpy(dtype = float) for v in self.map_place(df))
+        if not self.timed(df):
+            ax.vlines(x, 0, y, color = 'muted', lw = 0.8)
+        ax.scatter(x[~known], y[~known], s = size[~known], color = _gray(ax, '#cccccc'), edge = ('paper', 0.5))
         if known.any():
-            ax.scatter(df['RT'].values[known], df['m/z'].values[known], s = size[known], c = color[known], edge = ('paper', 0.5), alpha = 0.9)
+            ax.scatter(x[known], y[known], s = size[known], c = color[known], edge = ('paper', 0.5), alpha = 0.9)
             # A number of runs: whole numbers only (it was labeled 1.2, 1.4, ..., or 0.925 to 1.075 when every feature had MS2 in one run)
             ax.colorbar(color_label, integer = self.dataset.currentData() == FEATURES)
-        points, chromatogram = Target(ax, df['RT'].values, df['m/z'].values, radius = 4.0), None
-        ax.set_xlabel('Retention time (min)')
-        ax.set_ylabel('m/z')
+        points, chromatogram = Target(ax, x, y, radius = 4.0), None
+        ax.set_xlabel('Retention time (min)' if self.timed(df) else 'm/z')
+        weighed = any('rel_abundance' in t.columns for t, _ in self.payload['tables'].values()) if features else 'rel_abundance' in df.columns
+        ax.set_ylabel('m/z' if self.timed(df) else 'Relative abundance (%)' if weighed else 'MS2 spectra')
         if traces:
             # Above the map on its time axis. A feature table's runs at their own retention times (before alignment), where their drift shows, each scaled to
             # its highest point, as runs differ in loading and spray (one run 10x another's left it flat); up to four told apart by shade and named. The title
@@ -3965,7 +4041,7 @@ class ResultsView(QWidget):
         df, row = self.frame, self.row
         # A ring the canvas paints over the map's kept image, so selecting another peak draws nothing again (a full draw of the map took 0.2-0.5 s on every row
         # change), and one on the run's chromatogram where the peak stands
-        rings = [(self.map_points.ax, df['RT'].iat[row], df['m/z'].iat[row])]
+        rings = [(self.map_points.ax, *(float(v.iat[row]) for v in self.map_place(df)))]
         if self.map_chromatogram is not None:
             top, grid, total = self.map_chromatogram
             rings.append((top, df['RT'].iat[row], float(np.interp(df['RT'].iat[row], grid, total))))
@@ -4003,23 +4079,27 @@ class ResultsView(QWidget):
             self.glytoucan[structure] = next((i for g, i in zip((structure, f'{structure}-ol'), ids) if i != g), '')
         # A feature's structure also goes to the per-run rows it was matched to, so their tables, exports, and the spectrum shown agree with it; also to those
         # with MS1 signal only (gap filled), as its exclusion does, which kept the old structure in their run's table
-        targets = [(self.frame, self.row)] + ([(self.payload['tables'][run][0], r) for run, r in self.matched_rows(self.row).items()]
+        targets = [(self.frame, self.row)] + ([(self.payload['tables'][run][0], r) for run, rows in self.feature_rows(self.row).items() for r in rows]
                                              if self.dataset.currentData() == FEATURES else [])
+        assigned, undone = structure, structure == self.frame['_top1'].iat[self.row]
         for df, row in targets:
+            # (the pipeline's own structure of a feature gives each of its rows its own back, which can be another isomer or none)
+            structure = df['_top1'].iat[row] if undone else assigned
             # (a table without any structure, such as one of a transition list's compositions only, holds its structure column as numbers)
             if df['top1_pred'].dtype.kind == 'f':
                 df['top1_pred'] = df['top1_pred'].astype(object)
-            # (an edited integration stays noted)
-            df.loc[df.index[row], ['top1_pred', 'curation']] = [structure, '; '.join([how] + (['area edited'] if 'area edited' in str(df['curation'].iat[row]).split('; ') else []))]
             # The pipeline's supporting peaks and confidence were those of the old structure; one assigned by hand has none (the spectrum panel shows its
-            # supporting peaks)
-            for column in ('supported_by', 'confidence', 'confidence_terms', 'flag'):
-                if column in df.columns:
-                    df.loc[df.index[row], column] = np.nan
+            # supporting peaks), and the pipeline's own structure assigned again gets them back and is no curation
+            columns = [c for c in ('supported_by', 'confidence', 'confidence_terms', 'flag', 'GlyTouCan_ID') if c in df.columns]
+            pipeline, back = df.attrs.setdefault('uncurated', {}).setdefault(int(row), {c: df[c].iat[row] for c in columns}), undone or structure == df['_top1'].iat[row]
+            # (an edited integration stays noted)
+            df.loc[df.index[row], ['top1_pred', 'curation']] = [structure, '; '.join([how] * (not back) + (['area edited'] if 'area edited' in str(df['curation'].iat[row]).split('; ') else []))]
+            for column in columns:
+                df.at[df.index[row], column] = pipeline.get(column, np.nan) if back else np.nan
             if 'GlyTouCan_ID' in df.columns:
-                df.loc[df.index[row], 'GlyTouCan_ID'] = self.glytoucan.get(structure, '')
+                df.loc[df.index[row], 'GlyTouCan_ID'] = self.glytoucan.get(structure, pipeline.get('GlyTouCan_ID', '') if back else '')
         self.dirty = True
-        self.status.emit(f'Assigned {structure}')
+        self.status.emit(f'Assigned {assigned}')
         self.refresh()
 
     def enter_structure(self):
@@ -4057,7 +4137,7 @@ class ResultsView(QWidget):
             df = self.frame
             excluded = not df['excluded'].iat[self.row]
             # A feature's exclusion also goes to the per-run rows it was matched to, as its structure does
-            targets = [(df, self.row)] + ([(self.payload['tables'][run][0], r) for run, r in self.matched_rows(self.row).items()] if self.dataset.currentData() == FEATURES else [])
+            targets = [(df, self.row)] + ([(self.payload['tables'][run][0], r) for run, rows in self.feature_rows(self.row).items() for r in rows] if self.dataset.currentData() == FEATURES else [])
             for frame, row in targets:
                 frame.loc[frame.index[row], 'excluded'] = excluded
             self.dirty = True
@@ -4332,8 +4412,10 @@ class ResultsView(QWidget):
             filled.add(run)
             new = df.iloc[len(live):].assign(curation = '', excluded = False, _top1 = lambda x: x['top1_pred'])
             live = live.assign(rel_abundance = df['rel_abundance'].values[:len(live)])
-            payload['tables'][run] = (new[live.columns].reset_index(drop = True) if live.empty else pd.concat([live, new[live.columns]], ignore_index = True),
-                                      list(live_spectra) + [None] * len(new))
+            table = new[live.columns].reset_index(drop = True) if live.empty else pd.concat([live, new[live.columns]], ignore_index = True)
+            # (concat keeps attrs only where both tables have the same, which curation meanwhile changes)
+            table.attrs = {**df.attrs, **live.attrs}
+            payload['tables'][run] = (table, list(live_spectra) + [None] * len(new))
             added += len(new)
         if features is not None and 'top1_pred' in features.columns:
             live = payload['features']
@@ -4342,6 +4424,7 @@ class ResultsView(QWidget):
             live = live.assign(**{c: features[c].values[:len(live)] for c in changed})
             new = features.iloc[len(live):].assign(curation = '', excluded = False, _top1 = lambda x: x['top1_pred'])
             payload['features'] = new.reindex(columns = live.columns).reset_index(drop = True) if live.empty else pd.concat([live, new.reindex(columns = live.columns)], ignore_index = True)
+            payload['features'].attrs = {**features.attrs, **live.attrs}
         if added:
             self.dirty = True
             if payload is self.payload:
@@ -4656,7 +4739,8 @@ class CrumbsTab(QWidget):
         _set_combo(self.modification, 'unreduced' if modification == 'custom' and not settings.get('mass_tag') else modification)
         self.mass_tag.setValue(settings.get('mass_tag') or 0)
         _set_combo(self.sample_prep, settings.get('sample_prep'))
-        self.sialic.setCurrentIndex(max(self.sialic.findData(settings.get('sialic_derivatization')), 0) if settings.get('sialic_derivatization') else 0)
+        sialic = settings.get('sialic_derivatization')
+        self.sialic.setCurrentIndex(next((i for i, (_, v) in enumerate(SIALIC_DERIVATIZATIONS) if v == (tuple(sialic) if isinstance(sialic, list) else sialic)), 0))
         self.ms3_precursor.setValue(request.get('ms3_precursor') or 0)
         metals = request.get('metal_cations', True)
         self.carrier.setCurrentIndex(0 if metals is True else 2 if metals and '+Li' in metals else 1)
@@ -6055,12 +6139,13 @@ class MainWindow(QMainWindow):
         count = len(self.settings.paths())
         self.settings.add_paths(paths)
         if paths and len(self.settings.paths()) == count:
-            self.statusBar().showMessage('No new runs added. CandyCrunch reads Thermo and Waters .raw, SCIEX .wiff, Bruker and Agilent .d, mzML, mzXML, mzData, mgf, and CandyCrunch .cc or .xlsx; '
+            self.statusBar().showMessage('No new runs added. CandyCrunch reads Thermo and Waters .raw, SCIEX .wiff, Bruker and Agilent .d, mzML, mzXML, mzData, mgf, MALDI-TOF spectra (Bruker flex folders, .t2d, and text), and CandyCrunch .cc or .xlsx; '
                                          'a folder adds its runs but not its .xlsx files, which are added one by one', 10000)
 
     def choose_files(self):
         paths, opened = choose_runs(self, 'Add LC-MS/MS runs', self.store.value('folder', os.path.expanduser('~')),
-                                    'Spectra (*.raw *.RAW *.wiff *.mzML *.mzXML *.mzdata *.mzdata.xml *.mgf *.cc *.xlsx *.mzML.gz *.mzXML.gz *.mzdata.gz *.mzdata.xml.gz *.mgf.gz);;All files (*)')
+                                    'Spectra (*.raw *.RAW *.wiff *.mzML *.mzXML *.mzdata *.mzdata.xml *.mgf *.cc *.xlsx *.mzML.gz *.mzXML.gz *.mzdata.gz *.mzdata.xml.gz *.mgf.gz);;'
+                                    'MALDI-TOF spectra (fid *.t2d *.mzML *.mzXML *.txt *.xy *.csv *.tsv);;All files (*)')
         if opened:
             self.statusBar().showMessage(f'{os.path.basename(paths[0])} added. Add folder… adds every .d or Waters .raw run of a folder at once, as does dropping them here', 10000)
         if paths:
@@ -6297,7 +6382,7 @@ class MainWindow(QMainWindow):
         # wrap_inference(_batch) processes files as another glycan class or with another reducing end or derivatization if their predictions or spectra say so,
         # which the user has to know
         notes = [line.removeprefix('WARNING: ') for line in self.log.toPlainText().splitlines() if 'the glycan class' in line or 'the reducing end' in line or 'the main adduct set' in line
-                 or 'the derivatization' in line]
+                 or 'the derivatization' in line or 'hardly any' in line]
         if notes:
             QMessageBox.warning(self, 'CandyCrunch', '\n\n'.join(notes))
         QApplication.alert(self)

@@ -915,6 +915,29 @@ def test_n_terminal_modification():
         CandyCrumbs('VQPFN*H3N4F1*VTQGK', [b3], None, charge = 2, n_term_modification = 'Pepsinated')
 
 
+def test_glycopeptide_strings():
+    # An unfinished glycopeptide says so, a glycan without its closing asterisk sits on the peptide's sequon, and a derivatization reaches structures and compositions
+    for text in ('NGT*', '*Hex5HexNAc2', '*Hex5HexNAc2*NGT', '**'):
+        with pytest.raises(ValueError, match = 'no complete glycopeptide'):
+            CandyCrumbs(text, [366.14], 0.5, charge = 1)
+    ester = 671.25054
+    for glycan in ('H5N4A2', 'Neu5Ac(a2-6)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'):
+        placed, still_open, given = [CandyCrumbs(x, [ester], None, charge = 2, mass_threshold_ppm = 10, sialic_derivatization = ('methyl ester',) * 2) for x in
+                                     (f'KN*{glycan}*GT', f'KNGT*{glycan}', {'peptide': 'KNGT', 'glycans': [glycan], 'glycosites': [1]})]
+        assert placed[ester] and placed == still_open == given
+
+
+def test_substituents_without_smiles():
+    # A sulfate on the amine is an N-sulfate however it is written, and a residue glycowork writes no SMILES of keeps its mass from its composition
+    from glycowork.motif.tokenization import PROTON_MASS, glycan_to_mass
+    for plain, numbered in (('GlcNS(b1-4)Glc', 'GlcN2S(b1-4)Glc'), ('GlcNS6S(b1-4)Glc', 'GlcN2S6S(b1-4)Glc')):
+        b1 = glycan_to_mass(plain, sample_prep = 'permethylated') - glycan_to_mass('Glc', sample_prep = 'permethylated') + PROTON_MASS + 14.01565
+        hits = [CandyCrumbs(g, [b1], 0.01, max_cleavages = 1, charge = 1, sample_prep = 'permethylated', mass_tag = 0.0, simplify = False)[b1] for g in (plain, numbered)]
+        assert hits[0] and ['B_1_Alpha'] in hits[0]['Domon-Costello nomenclatures'] and hits[0]['Theoretical fragment masses'] == hits[1]['Theoretical fragment masses']
+    b1 = glycan_to_mass('Fru6P(b2-1)Glc') - glycan_to_mass('Glc') + PROTON_MASS
+    assert CandyCrumbs('Fru6P(b2-1)Glc', [b1], 0.01, max_cleavages = 1, charge = 1, mass_tag = 0.0)[b1]['Domon-Costello nomenclatures'][0] == ['B_1_Alpha']
+
+
 def test_dimethyl_labels():
     # The Lys of stable-isotope dimethyl labeling as tokens: their masses, their glycowork names, a named label parsed to its token, the label on every fragment holding its
     # Lys, and an N-terminal label on the b and c ions a site ranking reads

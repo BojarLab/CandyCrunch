@@ -290,7 +290,8 @@ def run_labels(paths):
    | :-
    | Returns the run names in the same order
    """
-    labels = [os.path.splitext(os.path.basename(os.path.normpath(p)))[0] for p in paths]
+    # (a MALDI folder's name has no extension: 'patient 1.5')
+    labels = [name if os.path.isdir(p) and not name.lower().endswith(('.d', '.raw')) else os.path.splitext(name)[0] for p in paths for name in [os.path.basename(os.path.normpath(p))]]
     # (compared without case, as Windows and macOS file systems compare the files named after them)
     while len({label.lower() for label in labels}) < len(labels):
         lowered = [label.lower() for label in labels]
@@ -559,6 +560,8 @@ def read_flex(folder):
         else:
             # (older files give only the constants, without the calibrator's own line)
             tof = re.search(r'CTOF(2?)CalibrationConstants([-+.\deE\s]+)', cal)
+            if not tof and not {'DELAY', 'DW', 'ML2', 'ML1', 'ML3'} <= set(params):
+                raise ValueError(f"{path} is no MALDI-TOF spectrum: its acqus file, such as that of an NMR spectrum, has no calibration of flight times")
             values = [float(x) for x in tof.group(2).split()] if tof else [float(params[k]) for k in ('DELAY', 'DW', 'ML2', 'ML1', 'ML3')]
             later = bool(tof and tof.group(1))
             start, step, coefs = values[0], values[1], [values[2], np.sqrt(1e12 / values[3])] + values[4:6 if later else 5]
@@ -607,7 +610,7 @@ def read_spectrum_text(filepath):
    | :-
    | filepath (string): absolute filepath to the text file: m/z in the first column and the intensities of a spectrum in each column after it, separated by
    |                    tabs, semicolons, commas, or spaces, with any lines above the numbers; or a peak list that names its columns (e.g., flexAnalysis' m/z,
-   |                    time, Intens., SN), of which the first one named as intensities is read\n
+   |                    time, Intens., SN), of which the first one named as intensities, else as areas or heights, is read against that named m/z or mass\n
    | Returns:
    | :-
    | Yields its spectra as read_flex yields them (MS spectra of unknown polarity), named by the lines above their columns
@@ -620,7 +623,7 @@ def read_spectrum_text(filepath):
         text = raw.decode('utf-16' if raw[:2] in (b'\xff\xfe', b'\xfe\xff') else 'utf-8-sig')
     except UnicodeDecodeError:
         text = raw.decode('latin-1')
-    lines, number = text.split('\n', 200)[:200], re.compile(r'[-+]?\d+(?:[.,]\d+)?(?:[eE][-+]?\d+)?$')
+    lines, number = text.split('\n', 200)[:200], re.compile(r'[-+]?(?:\d+(?:[.,]\d+|\.)?|\.\d+)(?:[eE][-+]?\d+)?$')
 
     def cells(line, sep):
         return [c.strip().strip('"') for c in line.strip('\r\n').split(sep)]
@@ -633,14 +636,22 @@ def read_spectrum_text(filepath):
     row = cells(lines[first], sep)
     table = pd.read_csv(io.StringIO(text), sep = sep or r'\s+', header = None, skiprows = first, names = range(len(row)), index_col = False, on_bad_lines = 'skip', skip_blank_lines = False,
                         decimal = ',' if sep != ',' and any(',' in x for x in row) else '.').apply(pd.to_numeric, errors = 'coerce')
-    table = table[table[0] > 0].dropna(axis = 1, how = 'all')
-    heads = [h for h in (cells(line, sep) for line in lines[:first]) if len(h) > 1 and not h[0].startswith('#')]
-    intensity = re.compile(r'(?i)(abs\.? ?)?int(ens|\b)|abundance')
-    named = [k for k in table.columns[1:] if heads and k < len(heads[-1]) and intensity.match(heads[-1][k])]
-    for k in named[:1] or table.columns[1:]:
-        peaks = table[[0, k]].dropna().to_numpy(float)
+    # (a comment starts with #, but # can also name the column that numbers the peaks before their m/z)
+    heads = [h for h in (cells(line, sep) for line in lines[:first]) if len(h) > 1 and (not h[0].startswith('#') or sep and h[0] == '#')]
+    # (the names can go on after the last number, as those of an empty last column do; words with spaces between them name columns only if they are no more)
+    titles = dict(enumerate(heads[-1])) if heads and (sep or len(heads[-1]) <= len(row)) else {}
+    mz = next((k for k in table.columns if re.match(r'(?i)(centroid |observed )?(m/z|mass)\b', titles.get(k, ''))), 0)
+    table = table[table[mz] > 0].dropna(axis = 1, how = 'all')
+    values = [k for k in table.columns if k != mz]
+    # The columns named as intensities, else as areas or heights: a peak list has one beside its times, S/N, or resolutions, a table of spectra has nothing else
+    named = next((n for pattern in (r'(?i)(abs\.? ?)?int(ens|\b)|abundance', r'(?i)area\b', r'(?i)height\b') if (n := [k for k in values if re.match(pattern, titles.get(k, ''))])), [])
+    # (the same intensities in percent are no other spectrum)
+    named = [k for k in named if not re.search(r'(?i)%|\brel', titles[k])] or named
+    unit = re.compile(r'(?i)((abs\.? ?)?int(ens\w*)?\.?|abundance|area|height)$')
+    for k in values if len(named) == len(values) else named[:1] or values:
+        peaks = table[[mz, k]].dropna().to_numpy(float)
         peaks = peaks[np.argsort(peaks[:, 0], kind = 'stable')]
-        yield {'name': ' '.join(h[k] for h in heads if k < len(h) and h[k] and not intensity.match(h[k])), 'ms_level': 1, 'precursor': None, 'polarity': None,
+        yield {'name': ' '.join(h[k] for h in heads if k < len(h) and h[k] and not unit.match(h[k])), 'ms_level': 1, 'precursor': None, 'polarity': None,
                'm/z array': peaks[:, 0], 'intensity array': peaks[:, 1]}
 
 

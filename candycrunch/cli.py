@@ -23,7 +23,7 @@ def build_parser():
     parser.add_argument('--modification', help='Reducing-end modification: reduced (alditol), reduced_D (NaBD4), unreduced (free reducing end), a label, benzyl (benzyl glycoside), glycolate or lactate (O-glycans released oxidatively, on the glycolic acid of their Ser or the lactic acid of their Thr), or custom: a label of --mass_tag Da; several for glycans of several reducing ends side by side (e.g., glycolate lactate), the first being the run\'s own; default: reduced', type=str, nargs='+', choices=['reduced', 'reduced_D', 'unreduced', '2AA', '2AB', 'procainamide', 'PA', 'APTS', 'RFMS', 'InstantPC', 'aminoxyTMT', 'GirardP', 'benzyl', 'glycolate', 'lactate', 'custom'], required=False)
     parser.add_argument('--mass_tag', help='Mass in Da of a --modification custom label', type=float, required=False)
     parser.add_argument('--sample_prep', help='Sample preparation; default: underivatized', type=str, choices=['underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated'], required=False)
-    parser.add_argument('--sialic_derivatization', help='Linkage-specific sialic acid derivatization of underivatized samples (or of samples permethylated after it): EE (ethyl esterification), EEA (ethyl esterification + amidation), ME (methyl esterification), DMA (dimethylamidation), SALSA, GQ (glycoqueuing: aniline on every sialic acid, which tells no linkage; with GirardP), GQ-d5 (d5-aniline on a2-6, d0 on a2-3)', type=str, choices=['EE', 'EEA', 'ME', 'DMA', 'SALSA', 'GQ', 'GQ-d5'], required=False)
+    parser.add_argument('--sialic_derivatization', help='Linkage-specific sialic acid derivatization of underivatized samples (or of samples permethylated after it): EE (ethyl esterification), EEA (ethyl esterification + amidation), ME (methyl esterification), DMA (dimethylamidation), MA (methylamidation of every sialic acid), SALSA, GQ (glycoqueuing: aniline on every sialic acid, which tells no linkage; with GirardP), GQ-d5 (d5-aniline on a2-6, d0 on a2-3)', type=str, choices=['EE', 'EEA', 'ME', 'DMA', 'MA', 'SALSA', 'GQ', 'GQ-d5'], required=False)
     parser.add_argument('--adducts', help='Ions that carry the charge of the precursors in place of protons, e.g., Li+ for lithium salts in the mobile phase; the usual adducts (Na+, K+, and NH4+ in positive mode; acetate, formate, and HCO3- in negative mode) are always considered; default: none (Na+ for permethylated glycans in positive mode)', type=str, nargs='+', required=False)
     parser.add_argument('--run_anion', help='Anion of the mobile phase in negative mode: read before the other anion adducts, and its adduct ions count for abundances; default: all are considered, and with survey scans the anion that neutral glycans show counts for abundances', type=str, choices=['HCO3-', 'Formate', 'Acetate'], required=False)
     parser.add_argument('--reducing_end_variants', help='Other reducing ends the glycans may carry: free (glycans that escaped reduction or labeling, counted for their glycan), ethyl_glycoside (rows of their own), glycosylamine (PA glycans whose label was not reduced, counted for their glycan), glycosylaminitol (reduced N-glycans that were glycosylamines when reduced, counted for their glycan); default: free, plus ethyl_glycoside for lipid, glycosylamine for PA, and glycosylaminitol for reduced N-glycans; give none of them to turn this off', type=str, nargs='*', choices=['free', 'ethyl_glycoside', 'glycosylamine', 'glycosylaminitol'], required=False)
@@ -100,7 +100,7 @@ def main(argv=None):
     from candycrunch.utils import format_composition, one_file_per_run, write_excel
     filepaths = one_file_per_run(filepaths)
     if not filepaths:
-        parser.error('no .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files (or gzipped .mzML/.mzXML/.mzdata/.mgf) or MALDI-TOF spectra (Bruker flex, .t2d) found in --spectra_filepath')
+        parser.error('no .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files (or gzipped .mzML/.mzXML/.mzdata/.mgf) or MALDI-TOF spectra (Bruker flex, .t2d; text files are given one by one) found in --spectra_filepath')
     missing = [f for f in filepaths if not os.path.exists(f)]
     if missing:
         parser.error(f"not found: {', '.join(missing)}")
@@ -153,6 +153,8 @@ def main(argv=None):
         args_dict['max_charge'] = abs(args.max_charge or 3) * (1 if args.mode == 'positive' else -1)
     if args.filter_out is not None:
         args_dict['filter_out'] = set(args.filter_out)
+    if args.sialic_derivatization == 'MA':
+        args_dict['sialic_derivatization'] = ('methylamide', 'methylamide')
     if args.reducing_end_variants is not None:
         args_dict['reducing_end_variants'] = {k: v for k, v in {'free': 0, 'ethyl glycoside': 'C2H4', 'glycosylamine': 'C5H4N2-O', 'glycosylaminitol': 'NH3-O'}.items() if k.replace(' ', '_') in args.reducing_end_variants}
     # Imported only now: it loads the model, which --help and argument errors do not need, and every process of --n_jobs imports this module again

@@ -71,12 +71,12 @@ footer a, header a { color: var(--accent); }
   <h2>1. Spectra</h2>
   <div class="row">
     <label class="button" for="pick-files">Choose files</label>
-    <input type="file" id="pick-files" multiple accept=".raw,.mzML,.mzml,.mzXML,.mzxml,.mzdata,.xml,.wiff,.scan,.mgf,.cc,.xlsx,.gz">
+    <input type="file" id="pick-files" multiple accept=".raw,.mzML,.mzml,.mzXML,.mzxml,.mzdata,.xml,.wiff,.scan,.mgf,.cc,.xlsx,.gz,.t2d,.txt,.xy,.csv,.tsv">
     <label class="button" for="pick-folder">Choose a folder</label>
     <input type="file" id="pick-folder" webkitdirectory>
     <button id="example" type="button" disabled>Try the example run</button>
   </div>
-  <p class="note">Thermo .raw, SCIEX .wiff (with its .wiff.scan), .mzML, .mzXML, mzData, .mgf, .cc, .xlsx, or a folder: a Bruker or Agilent .d folder, a Waters .raw folder, or a folder of runs. Several runs are combined into one feature table.</p>
+  <p class="note">Thermo .raw, SCIEX .wiff (with its .wiff.scan), .mzML, .mzXML, mzData, .mgf, .cc, .xlsx, MALDI-TOF .t2d or text, or a folder: a Bruker or Agilent .d folder, a Waters .raw folder, a Bruker flex folder, or a folder of runs. Several runs are combined into one feature table.</p>
   <ul class="files" id="files"></ul>
 </section>
 
@@ -202,8 +202,9 @@ function argv() {
   return out;
 }
 
-// The runs among the chosen files: a .d or Waters .raw folder is one run (all its files are mounted), any other file of a spectra format is one run, and
-// a .wiff.scan is mounted beside its .wiff
+// The runs among the chosen files: a .d or Waters .raw folder is one run (all its files are mounted), as is a folder with MALDI-TOF spectra of Bruker flex
+// (a fid and an acqus each) and no other run, any other file of a spectra format is one run (a text file only if chosen itself), and a .wiff.scan is mounted
+// beside its .wiff
 function setFiles(list) {
   files = [];
   const found = new Map();
@@ -215,12 +216,18 @@ function setFiles(list) {
       const run = parts.slice(0, d + 1).join('/');
       found.set(run, (found.get(run) || 0) + file.size);
       files.push({path, file});
-    } else if (/\.(raw|wiff|mzml|mzxml|mzdata|mzdata\.xml|mgf|cc|xlsx|mzml\.gz|mzxml\.gz|mgf\.gz)$/i.test(path)) {
+    } else if (parts.length > 1 && /^(fid|acqus)$/.test(parts[parts.length - 1])) {
+      found.set(parts[0], (found.get(parts[0]) || 0) + file.size);
+      files.push({path, file});
+    } else if (/\.(raw|wiff|cc|xlsx|t2d|(mzml|mzxml|mzdata|mzdata\.xml|mgf)(\.gz)?)$/i.test(path) || (parts.length === 1 && /\.(txt|xy|csv|tsv)$/i.test(path))) {
       found.set(path, file.size);
       files.push({path, file});
     } else if (/\.wiff\.scan$/i.test(path)) {
       files.push({path, file});
     }
+  }
+  for (const file of files) {
+    if (/\/(fid|acqus)$/.test(file.path) && [...found.keys()].some((x) => x.split('/').length === 2 && x.startsWith(file.path.split('/')[0] + '/'))) found.delete(file.path.split('/')[0]);
   }
   runs = [...found.keys()];
   $('files').innerHTML = runs.length ? [...found].map(([r, s]) => `<li>${r} (${(s / 2 ** 20).toFixed(1)} MB)</li>`).join('') : '<li>No spectra files found there.</li>';

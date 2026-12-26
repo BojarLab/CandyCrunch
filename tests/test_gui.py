@@ -39,6 +39,9 @@ def test_gui_settings_match_wrap_inference(app):
     # the sialic acid derivatization is no combo text: None stays None, as wrap_inference's default
     panel.set_values({**values, 'sialic_derivatization': 'EEA'})
     assert panel.values()['sialic_derivatization'] == 'EEA'
+    # (a pair of products comes back from saved settings as a list)
+    panel.set_values({**values, 'sialic_derivatization': ['methylamide', 'methylamide']})
+    assert panel.values()['sialic_derivatization'] == ('methylamide', 'methylamide')
     panel.set_values(values)
     assert panel.values()['sialic_derivatization'] is None
     # the fragment tolerance: automatic (None), or the user's in Da or ppm
@@ -191,6 +194,7 @@ def test_gui_add_glycans(app, tmp_path, monkeypatch):
     assert not view.add_glycans.isEnabled()
     # (curation, and run b integrated again, while the runs are read)
     view.payload['tables']['a'][0].loc[0, 'curation'] = 'checked'
+    view.payload['tables']['a'][0].attrs, view.payload['features'].attrs = {'activation': 'CID', 'uncurated': {0: {}}}, {'rt_drift': {}, 'uncurated': {0: {}}}
     view.payload['features'].loc[0, 'b'] = 90.0
     end = time.time() + 120
     while not shown and time.time() < end:
@@ -201,6 +205,7 @@ def test_gui_add_glycans(app, tmp_path, monkeypatch):
     feats = view.payload['features']
     assert list(feats['a']) == [80.0, 20.0] and list(feats['curation']) == ['', ''] and feats['evidence_a'].iloc[1] == 'ms1_only' and shown[0].startswith('a: 1 quantified')
     assert 'rel_abundance' not in view.payload['tables']['b'][0].columns and feats['b'].iloc[0] == 90.0
+    assert table.attrs == {'activation': 'CID', 'uncurated': {0: {}}} and feats.attrs == {'rt_drift': {}, 'uncurated': {0: {}}}
     # a list that cannot be read is named, and nothing runs
     warned = []
     monkeypatch.setattr(gui.QMessageBox, 'warning', lambda parent, title, text: warned.append(text))
@@ -789,6 +794,44 @@ def test_gui_run_folders_from_add_files(app, tmp_path):
     assert window.statusBar().currentMessage().startswith('a.d added')
 
 
+def test_gui_maldi(app, tmp_path):
+    import queue
+    from candycrunch import gui
+    # A folder that holds Bruker flex spectra is one run, its .t2d files are runs, and a fid is its spectrum's; other apps' run lists take none of them
+    for inner in ('plate/0_A1/1/1SRef/fid', 'plate/0_A1/1/1SRef/acqus', 'sciex/a.t2d', 'sciex/notes.txt', 'peaks.csv'):
+        (tmp_path / inner).parent.mkdir(parents = True, exist_ok = True)
+        (tmp_path / inner).write_bytes(b'##$POLARI= 0 \n')
+    panel = gui.SettingsPanel()
+    panel.add_paths([str(tmp_path / x) for x in ('plate', 'sciex', 'peaks.csv')], detect = False)
+    assert [os.path.basename(p) for p in panel.paths()] == ['plate', 'a.t2d', 'peaks.csv']
+    assert gui.run_paths([str(tmp_path / 'plate/0_A1/1/1SRef/fid')], ('.t2d',)) == [str(tmp_path / 'plate' / '0_A1' / '1' / '1SRef')] and gui.run_paths([str(tmp_path / 'plate')]) == []
+    results = queue.Queue()
+    gui._detect_run(str(tmp_path / 'plate'), results)
+    assert results.get()[1] == {'mode': 'negative', 'trap': 'other', 'lc': 'infusion'}
+    # (an ion trap's .d folder is an LC run, whose file tells nothing here)
+    (tmp_path / 'trap.d').mkdir()
+    (tmp_path / 'trap.d' / 'Analysis.yep').write_bytes(b'')
+    gui._detect_run(str(tmp_path / 'trap.d'), results)
+    assert results.get()[1] == {}
+    # Its table has q-values and each spectrum's shares instead of retention times, and its map the abundances over m/z
+    table = pd.DataFrame({'top1_pred': [None] * 2, 'predictions': [[]] * 2, 'composition': [{'Hex': 5, 'HexNAc': 2}, {'Hex': 5, 'HexNAc': 4}], 'num_spectra': [0, 0], 'charge': [1, 1], 'RT': [0.0, 0.0],
+                          'abundance': [3e4, 7e4], 'rel_abundance': [30.0, 70.0], 'rel_abundance_A1': [20.0, 80.0], 'q_value': [0.0, 0.01], 'notes': ['', ''], 'ppm_error': [3.0, 4.0], 'GlyTouCan_ID': ['', ''],
+                          'adduct': ['Na+'] * 2}, index = pd.Index([1257.42, 1663.58], name = 'm/z'))
+    view = gui.ResultsView(gui.GlycanImages())
+    view.set_results({'files': [str(tmp_path / 'plate')], 'settings': dict(gui.DEFAULTS), 'tables': {'plate': (table, [None, None])}, 'features': None})
+    titles = [c['title'] for c in view.model.columns]
+    assert 'RT' not in titles and {'q', 'A1'} <= set(titles)
+    view.select_row(1)
+    assert 'Peak area' in view.facts.text() and 'min' not in view.facts.text()
+    view.draw_map()
+    assert (view.map_points.ax.xlabel, view.map_points.ax.ylabel) == ('m/z', 'Relative abundance (%)')
+    # ... or its spectrum counts, in a run without retention times and intensities (an .mgf of m/z alone)
+    view.set_results({'files': ['a.mgf'], 'settings': dict(gui.DEFAULTS), 'features': None,
+                      'tables': {'a': (table.drop(columns = ['abundance', 'rel_abundance', 'rel_abundance_A1', 'q_value']).assign(num_spectra = [3, 1]), [{204.09: 1.0}] * 2)}})
+    view.draw_map()
+    assert view.map_points.ax.ylabel == 'MS2 spectra'
+
+
 def test_gui_glycan_class_list(app):
     from candycrunch import gui
     panel = gui.SettingsPanel()
@@ -1231,7 +1274,7 @@ def test_gui_session_files(app):
         gui._SessionUnpickler(io.BytesIO(pickle.dumps({'experiments': [], 'code': Code()}))).load()
 
 
-def test_gui_unreduced_and_detection(app):
+def test_gui_unreduced_and_detection(app, tmp_path):
     import multiprocessing as mp
     import time
     from candycrunch import gui
@@ -1245,6 +1288,10 @@ def test_gui_unreduced_and_detection(app):
     gui._detect_run(gui.EXAMPLE_RUN, results)
     path, found, charges, n_ms2 = results.get(timeout = 10)
     assert found == {'mode': 'negative', 'trap': 'linear', 'glycan_class': 'O'} and max(charges) == 2 and n_ms2 == 275
+    # Agilent MassHunter's own .mgf export names the ion mode in its titles only, and its Q-TOF by them
+    (tmp_path / 'export.mgf').write_text('BEGIN IONS\nTITLE=run.d, MS/MS of 548.2237 2+ at 9.48 mins\nCHARGE=2\nRTINSECONDS=568.8\nPEPMASS=548.2237\n204.0867 500\nEND IONS\n')
+    gui._detect_run(str(tmp_path / 'export.mgf'), results)
+    assert {k: v for k, v in results.get(timeout = 10)[1].items() if k in ('mode', 'trap')} == {'mode': 'positive', 'trap': 'other'}
     # Found settings are set where the user has not changed them since adding the run (here the chromatography)
     experiment = panel.add_experiment({**panel.values(), 'glycan_class': 'N', 'max_charge': 4, 'lc': 'C18'})
     experiment.detecting = (path, {**experiment.settings, 'lc': 'PGC'}, time.time())
@@ -1607,6 +1654,30 @@ def test_gui_feature_curation_filter_and_crumbs_peaks(app):
     view.filter('H1N1')
     assert view.proxy.rowCount() == 1
     view.filter('')
+    # A feature sums what a run holds of its glycan: an exclusion reaches all of those rows, also one named as another isomer, and no other row of the composition
+    two = pd.concat([row(True), row(True), row(True)]).assign(top1_pred = ['Gal(b1-3)GalNAc', 'Gal(b1-4)GlcNAc', 'Gal(b1-3)GalNAc'], RT = [11.0, 11.3, 25.0], rel_abundance = [60.0, 30.0, 10.0])
+    summed = gui.ResultsView(gui.GlycanImages())
+    summed.set_results({'files': ['a.mzML'], 'settings': dict(gui.DEFAULTS), 'tables': {'a': (two, [{204.09: 1.0}] * 3)}, 'features': features.drop(columns = ['b', 'evidence_b']).assign(a = 90.0)})
+    summed.select_row(0)
+    summed.toggle_excluded()
+    assert summed.payload['tables']['a'][0]['excluded'].tolist() == [True, True, False]
+    # A structure assigned to it reaches them as well, and the pipeline's own, taken back, gives each row its own back
+    summed.curate('Fuc(a1-2)Gal(b1-3)GalNAc', 'reassigned')
+    table = summed.payload['tables']['a'][0]
+    assert table['top1_pred'].tolist() == ['Fuc(a1-2)Gal(b1-3)GalNAc'] * 2 + ['Gal(b1-3)GalNAc'] and table['curation'].tolist() == ['reassigned'] * 2 + ['']
+    summed.curate('Gal(b1-3)GalNAc', 'reassigned')
+    assert table['top1_pred'].tolist() == ['Gal(b1-3)GalNAc', 'Gal(b1-4)GlcNAc', 'Gal(b1-3)GalNAc'] and table['curation'].tolist() == [''] * 3
+    # The rows are matched by amounts on the feature table's scale (beside runs with abundances, spectrum counts are there in percent), of one reducing end
+    counts = pd.concat([row(True)] * 3).assign(RT = [11.4, 11.1, 31.0], num_spectra = [19, 1, 2]).drop(columns = 'rel_abundance')
+    mixed = gui.ResultsView(gui.GlycanImages())
+    mixed.set_results({'files': ['a.mzML', 'b.mgf'], 'settings': dict(gui.DEFAULTS), 'tables': {'a': (row(True), [{204.09: 1.0}]), 'b': (counts, [{204.09: 1.0}] * 3)},
+                       'features': features.assign(b = 100 * 19 / 22, evidence_b = 'ms2')})
+    assert mixed.feature_rows(0) == {'a': [0], 'b': [0]}
+    ends = two.assign(top1_pred = 'Gal(b1-3)GalNAc', RT = [11.0, 11.2, 11.3], rel_abundance = [20.0, 15.0, 10.0], reducing_end = ['free', 'ethyl glycoside', 'free'])
+    split = gui.ResultsView(gui.GlycanImages())
+    split.set_results({'files': ['a.mzML'], 'settings': dict(gui.DEFAULTS), 'tables': {'a': (ends, [{204.09: 1.0}] * 3)},
+                       'features': pd.concat([features.drop(columns = ['b', 'evidence_b'])] * 2, ignore_index = True).assign(a = [30.0, 15.0], reducing_end = ['free', 'ethyl glycoside'])})
+    assert split.feature_rows(0) == {'a': [0, 2]} and split.feature_rows(1) == {'a': [1]}
     # Open in CandyCrumbs writes intensities as they are, also those below 1
     sent = []
     view.open_in_crumbs.connect(sent.append)

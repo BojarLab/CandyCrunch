@@ -564,21 +564,24 @@ def glycan_to_graph_monos(glycan):
         # only derived if its substituents, an alditol, a stereo prefix, a lactone or an aglycone fully explain it; a substituent
         # written straight after another one belongs to it (GlcNAc1PP, Man3PMe, GlcN4PPEtN) and does not sit at an unknown position; a furanose (Galf2Ac,
         # GalfNAc) is no modified pyranose, though glycowork's composition counts it as one, and a modified inositol (Ins3PEtN) keeps only its residue
-        if (len(base) != 1 or comp[base[0]] != 1 or base[0] not in derivatization_sites['permethylated'] or
-                (core := map_to_basic(get_core(label), obfuscate_ptm = False)) not in (base[0], 'Ins') or
-                Counter(s for _, s in positions) != {k: v for k, v in comp.items() if k in SUBSTITUENTS and k != '-H2O'} or
-                re.sub(r'((?:\d/)*\d|O)?(PCho|PEtN|Ac|Me|S|P)|\d,\dlactone|^[DL]-|-ol$|^1(Ser|Thr|Asn|Cer)$', '', modification) or
-                re.search(r'(?<=[A-NP-Za-z])(PCho|PEtN|Ac|Me|S|P)', modification)):
-            # everything else (Kdo, heptoses, furanoses, QuiNAc, diphosphates, ...) is read off its atoms, if glycowork can write it as SMILES
+        explained = not (len(base) != 1 or comp[base[0]] != 1 or base[0] not in derivatization_sites['permethylated'] or
+                         Counter(s for _, s in positions) != {k: v for k, v in comp.items() if k in SUBSTITUENTS and k != '-H2O'} or
+                         re.sub(r'((?:\d/)*\d|O)?(PCho|PEtN|Ac|Me|S|P)|\d,\dlactone|^[DL]-|-ol$|^1(Ser|Thr|Asn|Cer)$', '', modification) or
+                         re.search(r'(?<=[A-NP-Za-z])(PCho|PEtN|Ac|Me|S|P)', modification))
+        core = map_to_basic(get_core(label), obfuscate_ptm = False)
+        if not explained or core not in (base[0], 'Ins'):
+            # everything else (Kdo, heptoses, furanoses, QuiNAc, diphosphates, ...) is read off its atoms, if glycowork can write it as SMILES; one it cannot
+            # write (Fru6P) keeps its residue, without cross-rings, where its composition explains it
             try:
                 mono_attributes[key] = smiles_mono_attributes(label)
+                continue
             except ValueError:
-                pass
-            continue
+                if not explained:
+                    continue
         base = base[0]
-        # a substituent without a number sits on the amine of a hexosamine (GlcNS, a sulfate there an N-sulfate), one on O at an unknown hydroxyl, one at
-        # alternative positions (Gal3/6S) at one of them, so like O on every fragment keeping one of them
-        subs = [(s, {int(x) for x in p.split('/')}) if p[:1].isdigit() else ('NS' if s == 'S' else s, {2}) if not p and get_core(label).endswith('N') else (s, None)
+        # a substituent without a number sits on the amine of a hexosamine (GlcNS, a sulfate there an N-sulfate, also written GlcN2S), one on O at an unknown
+        # hydroxyl, one at alternative positions (Gal3/6S) at one of them, so like O on every fragment keeping one of them
+        subs = [('NS' if s == 'S' else s, {2}) if (not p or p == '2' and ('', 'S') not in positions) and get_core(label).endswith('N') else (s, {int(x) for x in p.split('/')} if p[:1].isdigit() else None)
                 for p, s in positions] + [('-H2O', None)] * comp.get('-H2O', 0)
         base_attr = mono_attributes[base]
         frags = [f for f in base_attr['mass'] if f == base or core == base]
@@ -3585,6 +3588,12 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
     # Any other sample_prep would be annotated at underivatized masses
     if sample_prep not in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated'):
         raise ValueError(f"Unknown sample_prep {sample_prep!r}; CandyCrumbs annotates 'underivatized', 'permethylated', 'deuteropermethylated', or 'peracetylated' glycans.")
+    if isinstance(input_string, str) and '*' in input_string:
+        # A glycopeptide string is read as its peptide, glycans, and glycosites; a last glycan without its closing asterisk names no site and gets one as in a dict without glycosites
+        parts = glycopeptide_string_to_input(input_string)
+        if input_string[0] == '*' or not all(g.strip() for g in parts['glycans']):
+            raise ValueError(f"{input_string!r} is no complete glycopeptide, whose glycans stand between asterisks after the residues they sit on, e.g., 'VQPFN*Hex5HexNAc4*VTQGK'")
+        input_string = parts | {'glycosites': list(parts['glycosites'])}
     if sialic_derivatization is not None:
         if sample_prep not in ('underivatized', 'permethylated', 'deuteropermethylated'):
             raise ValueError(f"sialic_derivatization is a derivatization of underivatized glycans or of glycans (deutero)permethylated after it, not of {sample_prep} ones.")
@@ -3592,8 +3601,6 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
             raise ValueError(f"A lactone does not survive permethylation; give the product its sialic acids end up as, e.g., ('dimethylamide', 'methyl ester') instead of {sialic_derivatization!r}.")
         if isinstance(input_string, dict) and 'peptide' in input_string:
             input_string = input_string | {'glycans': [derivatize_carboxyls(g, sialic_derivatization) for g in input_string.get('glycans', [])]}
-        elif isinstance(input_string, str) and '*' in input_string:
-            input_string = re.sub(r'\*([^*]+)\*', lambda m: f'*{derivatize_carboxyls(m[1], sialic_derivatization)}*', input_string)
         else:
             input_string = derivatize_carboxyls(input_string, sialic_derivatization)
     # Glycans in the order of their sites, as a peptide*glycan* string numbers them
@@ -3602,8 +3609,7 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
         input_string = input_string | {'glycosites': list(sites), 'glycans': list(glycans)}
     if isinstance(input_string, dict) and 'peptide' in input_string and not input_string['peptide'] and len(input_string.get('glycans', [])) == 1:
         input_string = input_string['glycans'][0]
-    glycopeptide_input = (isinstance(input_string, dict) and bool(input_string.get('peptide'))) or (
-            isinstance(input_string, str) and '*' in input_string)
+    glycopeptide_input = isinstance(input_string, dict) and bool(input_string.get('peptide'))
     if n_term_modification is not None and not glycopeptide_input:
         raise ValueError(f"n_term_modification modifies a glycopeptide's N-terminus, and {input_string!r} has no peptide")
     if max_global_mods is None:
@@ -3692,31 +3698,6 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
                                         fragment_charges = fragment_charges, alternatives = alternatives)
     hit_dict = {}
     input_dict = glycopeptide_string_to_input(input_string)
-    if input_dict['peptide'] and input_dict['glycans']:
-        glycan_comps, all_comp = [], True
-        for g in input_dict['glycans']:
-            if is_composition(g):
-                c = canonicalize_composition(g)
-                if c:
-                    glycan_comps.append(c)
-                else:
-                    all_comp = False
-                    break
-            else:
-                all_comp = False
-                break
-        if all_comp and glycan_comps:
-            return composition_to_fragments(
-                glycan_comps if len(glycan_comps) > 1 else glycan_comps[0],
-                sorted(fragment_masses), mass_threshold, max_cleavages = max_cleavages,
-                charge = charge, mass_tag = mass_tag, simplify = simplify,
-                disable_global_mods = disable_global_mods,
-                disable_X_cross_rings = disable_X_cross_rings,
-                sample_prep = sample_prep, fragmentation_method = fragmentation_method,
-                max_global_mods = max_global_mods, mass_threshold_ppm = mass_threshold_ppm,
-                peptide_seq = input_dict['peptide'],
-                glycosites = list(input_dict['glycosites']), glycan_class = glycan_class, metal_cations = metal_cations, n_term_modification = n_term_modification,
-                fragment_charges = fragment_charges, alternatives = alternatives)
     if n_term_modification is not None:
         raise ValueError(f"n_term_modification is read for glycopeptides with glycan compositions (e.g., 'PEPN*H5N4F1*TIDE'), not for {input_string!r}")
     if intensities is not None:
@@ -5782,7 +5763,7 @@ def reporter_intensities(peaks, label = 'TMTpro', channels = None, tolerance_ppm
     ions = np.asarray(REPORTER_IONS[label] if isinstance(label, str) else label, dtype = float)
     ions = ions[:channels] if channels else ions
     mz = np.fromiter(peaks.keys(), float, len(peaks))
-    region = (mz >= ions[0] - 1.0) & (mz <= ions[-1] + 1.0)
+    region = (mz >= ions.min() - 1.0) & (mz <= ions.max() + 1.0)
     if not region.any():
         return np.zeros(len(ions))
     keys = mz[region]
