@@ -962,7 +962,9 @@ def test_dimethyl_labels():
     assert round(AA_masses['O'] - AA_masses['M'], 6) == 43.005814 == round(fragment_residue_mass('O') - AA_masses['M'], 6) and MODIFICATION_TOKENS['Carbamyl'] == {'K': 'r', 'M': 'O'}
     assert build_glycopeptide_input('WQMNFTVR', 'M3(Carbamyl);N4(HexNAc(3)Hex(3))')['peptide'] == 'WQONFTVR' and peptide_to_glycowork('WQONFTVR') == 'WQM[Carbamyl]NFTVR'
     assert all(round(AA_masses[k] - AA_masses[r], 6) == 57.021464 == round(fragment_residue_mass(k) - AA_masses[r], 6) for k, r in ('BK', 'ZH'))
-    assert MODIFICATION_TOKENS['Carbamidomethyl'] == {'C': 'c', 'M': 'x', 'K': 'B', 'H': 'Z'} and {'B', 'Z'} <= BASIC_RESIDUES
+    assert MODIFICATION_TOKENS['Carbamidomethyl'] == {'C': 'c', 'M': 'x', 'K': 'B', 'H': 'Z'} and {'B', 'Z', 'X'} <= BASIC_RESIDUES
+    assert round(AA_masses['X'] - AA_masses['K'], 6) == 114.042928 == round(fragment_residue_mass('X') - AA_masses['K'], 6) and peptide_to_glycowork('NVSX') == 'NVSK[Dicarbamidomethyl]'
+    assert build_glycopeptide_input('LHNVSK', 'N3(HexNAc(2)Hex(5));K6(Dicarbamidomethyl)')['peptide'] == 'LHNVSX'
     assert build_glycopeptide_input('LHNVSK', 'H2(Carbamidomethyl);N3(HexNAc(2)Hex(5))')['peptide'] == 'LZNVSK' and peptide_to_glycowork('LZNVSB') == 'LH[Carbamidomethyl]NVSK[Carbamidomethyl]'
     from candycrunch.analysis import infer_glycosites
     assert all(infer_glycosites(p, 'N') == [0] for p in ('NAdK', 'NAvK', 'NAcK', 'NACK', 'NAJK', 'NAsK', 'NAtK')) and infer_glycosites('AsAtK', 'O') == []
