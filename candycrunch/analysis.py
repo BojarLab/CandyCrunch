@@ -100,6 +100,7 @@ W_SIDE_CHAIN_LOSSES['v'] = W_SIDE_CHAIN_LOSSES['C'] + 71.037114
 W_SIDE_CHAIN_LOSSES['J'] = W_SIDE_CHAIN_LOSSES['C'] + 58.005479
 W_SIDE_CHAIN_LOSSES['m'] = W_SIDE_CHAIN_LOSSES['M'] + 15.994915  # Met sulfoxide, the lost radical keeps the oxygen
 W_SIDE_CHAIN_LOSSES['O'] = W_SIDE_CHAIN_LOSSES['M'] + 43.005814  # Met whose S-methyl carbamidomethyl replaced (Met + CHNO), the lost radical keeps the group
+W_SIDE_CHAIN_LOSSES['i'] = 31.018390  # homoserine loses CH2OH; its lactone (l) is a ring and has no w ion
 # the radical lost by a labeled Lys keeps the label on its Nepsilon (j: guanidinyl CH2N2, k: TMT, g: TMTpro, b, o, u, z: dimethyl light, 2H(4), 2H(4)13C(2), 2H(6)13C(2),
 # e, h: diethyl light, 13C(4))
 W_SIDE_CHAIN_LOSSES['j'] = W_SIDE_CHAIN_LOSSES['K'] + 42.02180
@@ -135,6 +136,9 @@ AA_masses = {aa: calculate_adduct_mass(f) for aa, f in AMINO_ACID_FORMULAS.items
 PEPTIDE_MODIFICATIONS.setdefault('Carboxymethyl', '+C2H2O2')
 # two carbamidomethyl groups on one amine (Unimod 1290), not in glycowork yet
 PEPTIDE_MODIFICATIONS.setdefault('Dicarbamidomethyl', '+C4H6N2O2')
+# a Met left as homoserine lactone (Unimod 11, less CH4S) or as homoserine (Unimod 10, less C H2 S plus O) at the end of a chain cleaved behind it, not in glycowork yet
+PEPTIDE_MODIFICATIONS.setdefault('Met->Hsl', '-CH4S')
+PEPTIDE_MODIFICATIONS.setdefault('Met->Hse', '+O-CH2S')
 # the tokens of the modified residues, by residue and the modification's Unimod name in glycowork's PEPTIDE_MODIFICATIONS (TMT- and TMTpro-labeled Lys, Carbamidomethyl Cys,
 # Cys alkylated by methyl methanethiosulfonate (Methylthio) or acrylamide (Propionamide) in place of iodoacetamide, carboxymethyl Cys, which iodoacetic acid makes and
 # iodoacetamide digests carry beside carbamidomethyl Cys (J, as no lowercase letter is left and I = L keys never need J), phospho-Ser and phospho-Thr (s, t),
@@ -143,7 +147,8 @@ PEPTIDE_MODIFICATIONS.setdefault('Dicarbamidomethyl', '+C4H6N2O2')
 # the thioether that sulfonium leaves on losing its S-methyl (S-carbamidomethylhomocysteine: Met + CHNO, which Unimod lists as Carbamyl on Met; O, as no lowercase letter is
 # left and pyrrolysine, whose letter it is, occurs in methanogens alone, where proteomes hold B, U, X, and Z),
 # the Lys and His iodoacetamide alkylates as it does N-termini (B and Z, a database's Asx and Glx, whose masses are undefined, so no peptide with either could be read) and the Lys it
-# alkylates twice (X, a database's unknown residue; U, the last letter left, is selenocysteine, which human proteins hold), the Lys of stable-isotope dimethyl labeling, light,
+# alkylates twice (X, a database's unknown residue), the homoserine lactone and homoserine a Met becomes where the chain is cleaved behind it (l, i: C-terminal residues; U, the
+# last letter left, is selenocysteine, which human proteins hold), the Lys of stable-isotope dimethyl labeling, light,
 # 2H(4), 2H(4)13C(2), and 2H(6)13C(2), and of diethyl labeling, light (Unimod 518) and 13C(4) (no Unimod entry; named after its pattern), whose letters are no amino
 # acid's, and the N-terminal cyclizations of a Gln to pyro-Glu and of a carbamidomethyl Cys to pyro-carbamidomethyl Cys, each less NH3, which leave the b and c ions with
 # the loss and the y, z, and Y ions as the plain peptide's), so that peptide_to_glycowork can write them as glycowork does
@@ -153,7 +158,7 @@ TOKEN_MODIFICATIONS = {'k': ('K', 'TMT6plex'), 'c': ('C', 'Carbamidomethyl'), 'j
                        'a': ('C', 'Pyro-carbamidomethyl'), 'w': ('W', 'Oxidation'), 'f': ('W', 'Dioxidation'), 'y': ('Y', 'AEBS'), 'r': ('K', 'Carbamyl'),
                        'g': ('K', 'TMTpro'), 'd': ('C', 'Methylthio'), 'v': ('C', 'Propionamide'), 'J': ('C', 'Carboxymethyl'), 'O': ('M', 'Carbamyl'),
                        'B': ('K', 'Carbamidomethyl'), 'Z': ('H', 'Carbamidomethyl'), 'X': ('K', 'Dicarbamidomethyl'), 's': ('S', 'Phospho'),
-                       't': ('T', 'Phospho')}
+                       't': ('T', 'Phospho'), 'l': ('M', 'Met->Hsl'), 'i': ('M', 'Met->Hse')}
 def peptide_modification_mass(modification):
     """Mass of a peptide modification: a number, or its Unimod name in glycowork's PEPTIDE_MODIFICATIONS (e.g., 'Carbamidomethyl')"""
     if isinstance(modification, (int, float)):
@@ -188,6 +193,8 @@ MODIFICATION_TOKENS = {
     'Carbamyl': {'K': 'r', 'M': 'O'},
     'Dioxidation': {'W': 'f'},
     'Phospho': {'S': 's', 'T': 't'},
+    'Met->Hsl': {'M': 'l'},
+    'Met->Hse': {'M': 'i'},
 }
 # Relative abundance of the backbone ion types within a fragmentation method; the method already gates
 # which types can occur, so these only rank the allowed types against each other
@@ -2728,7 +2735,7 @@ def infer_glycosites(peptide_seq, glycan_class = None):
 
 
 def peptide_to_glycowork(peptide):
-    """Writes a peptide in CandyCrunch's one-letter code (a, b, B, c, d, e, f, g, h, j, J, k, m, n, o, O, p, q, r, s, t, u, v, w, x, X, y, z, Z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
+    """Writes a peptide in CandyCrunch's one-letter code (a, b, B, c, d, e, f, g, h, i, j, J, k, l, m, n, o, O, p, q, r, s, t, u, v, w, x, X, y, z, Z for modified residues, TOKEN_MODIFICATIONS) in glycowork's notation, for glycowork's glycopeptide masses
     and formulas\n
     | Arguments:
     | :-

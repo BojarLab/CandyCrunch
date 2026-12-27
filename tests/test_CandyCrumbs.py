@@ -965,6 +965,12 @@ def test_dimethyl_labels():
     assert MODIFICATION_TOKENS['Carbamidomethyl'] == {'C': 'c', 'M': 'x', 'K': 'B', 'H': 'Z'} and {'B', 'Z', 'X'} <= BASIC_RESIDUES
     assert round(AA_masses['X'] - AA_masses['K'], 6) == 114.042928 == round(fragment_residue_mass('X') - AA_masses['K'], 6) and peptide_to_glycowork('NVSX') == 'NVSK[Dicarbamidomethyl]'
     assert build_glycopeptide_input('LHNVSK', 'N3(HexNAc(2)Hex(5));K6(Dicarbamidomethyl)')['peptide'] == 'LHNVSX'
+    # a Met cleaved behind: its homoserine lactone weighs what a carbamidomethylated Met keeps in fragments, homoserine a water more
+    assert abs(AA_masses['l'] - fragment_residue_mass('x')) < 1e-5 and abs(AA_masses['i'] - AA_masses['l'] - WATER_MASS) < 1e-5 and abs(AA_masses['i'] - AA_masses['T']) < 1e-5
+    assert build_glycopeptide_input('GNASM', 'N2(HexNAc(2)Hex(5));M5(Met->Hsl)')['peptide'] == 'GNASl' and peptide_to_glycowork('GNASi') == 'GNASM[Met->Hse]'
+    assert all(abs(composition_to_mass({'HexNAc': 1}, peptide = peptide_to_glycowork('GNAS' + t)) - composition_to_mass({'HexNAc': 1}, peptide = 'GNASM') - AA_masses[t] + AA_masses['M']) < 1e-5 for t in 'li')
+    y2 = AA_masses['S'] + AA_masses['l'] + WATER_MASS + PROTON_MASS
+    assert CandyCrumbs('G*N1*ASl', [y2], None, charge = 2, mass_threshold_ppm = 10, fragmentation_method = 'HCD')[y2]['Domon-Costello nomenclatures'][0][0] == ['y_2']
     assert build_glycopeptide_input('LHNVSK', 'H2(Carbamidomethyl);N3(HexNAc(2)Hex(5))')['peptide'] == 'LZNVSK' and peptide_to_glycowork('LZNVSB') == 'LH[Carbamidomethyl]NVSK[Carbamidomethyl]'
     from candycrunch.analysis import infer_glycosites
     assert all(infer_glycosites(p, 'N') == [0] for p in ('NAdK', 'NAvK', 'NAcK', 'NACK', 'NAJK', 'NAsK', 'NAtK')) and infer_glycosites('AsAtK', 'O') == []

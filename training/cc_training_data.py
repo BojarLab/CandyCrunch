@@ -463,8 +463,11 @@ def merge(out, exclude, pretrain_peaks = False, exclude_runs = None, sources = N
                 with np.load(d['info']['path']) as f:
                     meta = json.loads(f['meta'].tobytes())
                     columns = [f"col{meta['columns'].index(c)}" for c in ('m/z', 'RT')]
-                    spectra = np.round(np.column_stack([np.ascontiguousarray(f[c].T).view(meta['dtypes'][c]).ravel() for c in columns]), 2)
-                keys[r] = 'cc' + hashlib.sha1(spectra[np.lexsort((spectra[:, 0], spectra[:, 1]))].tobytes()).hexdigest() if len(spectra) else r.stem
+                    # (a .cc without MS2, as of a MALDI MS spectrum, has no such columns)
+                    spectra = np.round(np.column_stack([np.ascontiguousarray(f[c].T).view(meta['dtypes'][c]).ravel() for c in columns]), 2) if set(columns) <= set(f.files) else np.zeros((0, 2))
+                    # (MALDI spectra have no RT, and files of one spectrum each share the m/z of a glycan measured in several samples, so theirs count with their peaks)
+                    peaks = f['peak_mz'].tobytes() + f['peak_int'].tobytes() if meta['attrs'].get('maldi') and len(spectra) else b''
+                keys[r] = 'cc' + hashlib.sha1(spectra[np.lexsort((spectra[:, 0], spectra[:, 1]))].tobytes() + peaks).hexdigest() if len(spectra) else r.stem
             else:
                 inputs = pd.concat([d['labelled'].reset_index()[['m/z', 'RT', 'num_spectra']], d['unlabelled'].reset_index()[['m/z', 'RT', 'num_spectra']]])
                 keys[r] = hashlib.sha1(np.round(inputs.sort_values(['RT', 'm/z']).to_numpy(float), 3).tobytes()).hexdigest() if len(inputs) else r.stem
