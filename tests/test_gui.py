@@ -261,10 +261,10 @@ def test_gui_sorts_by_mass_and_compare_names(app):
 def test_gui_fits_laptop_screens(app, tmp_path, monkeypatch):
     import time
     from candycrunch import gui
-    # The spectrum tabs are no wider than the fragment controls on their own (on the native platform the window's minimum went from 1381 to 1081 px, which
-    # fits 1920 px at 150%); the spectrum controls take a second row where one has no room, and give it up again
+    # The spectrum tabs may be narrower than all spectrum controls in one row (on the native platform the window's minimum went from 1381 to 897 px, which
+    # fits half of a 1920 px wide screen); the spectrum controls take a second row where one has no room, and give it up again
     view = gui.ResultsView(gui.GlycanImages())
-    assert view.tabs.minimumSizeHint().width() <= view.spectrum.more.sizeHint().width() + 30, view.tabs.minimumSizeHint().width()
+    assert view.tabs.minimumSizeHint().width() < view.spectrum.controls.sizeHint().width(), view.tabs.minimumSizeHint().width()
     panel = gui.SpectrumPanel()
     panel.resize(panel.minimumSizeHint().width(), 400)
     panel.show()
@@ -273,6 +273,12 @@ def test_gui_fits_laptop_screens(app, tmp_path, monkeypatch):
     panel.resize(1400, 400)
     app.processEvents()
     assert panel.controls.indexOf(panel.more) >= 0
+    # also where a widget shown later, such as a feature's run, takes the row's room, which squeezed the settings until the next resize
+    late = QtWidgets.QPushButton('x' * 200)
+    panel.controls.insertWidget(1, late)
+    app.processEvents()
+    assert panel.more_row.indexOf(panel.more) >= 0
+    late.deleteLater()
     # The fragment table as CSV, one row per fragment
     panel.annotate('Fuc(a1-2)Gal(b1-4)GlcNAc(b1-6)[Gal(b1-3)]GalNAc', [510.19, 715.27, 990.0], [30.0, 100.0, 20.0], -1, 2.0156, 'underivatized')
     end = time.time() + 120
@@ -505,6 +511,15 @@ def test_gui_runs_tab(app):
     # d has fewer peaks and spectra, a mass error and a signal far from the others; equal confidences are never far
     assert {(r, c) for r in range(runs.rowCount()) for c in range(runs.columnCount()) if runs.item(r, c).font().bold()} == {(3, 1), (3, 3), (3, 5), (3, 6)}
     assert 'robust standard deviations' in runs.item(3, 1).toolTip()
+    # The run names keep room to tell the runs apart in a pane too narrow for every column, and take what is left in a wide one
+    view.tabs.setCurrentWidget(runs)
+    view.show()
+    for width in (view.minimumSizeHint().width(), 2400):
+        view.resize(width, 700)
+        for _ in range(10):
+            app.processEvents()
+        assert runs.columnWidth(0) >= 130 and (width < 2400 or runs.horizontalScrollBar().maximum() == 0 and runs.columnWidth(0) > 300)
+    view.hide()
     # A click on a run shows its table, and a peak excluded there leaves its count
     runs.cellClicked.emit(3, 0)
     assert view.dataset.currentData() == 'd'
@@ -689,9 +704,14 @@ def test_gui_quantification(app):
     assert view.quant.ion.count() == 2 and view.quant.ion.isVisibleTo(view.quant) and '75%' in view.quant.summary.text()
     # A short chart (108 pt, as a short pane gives) keeps its axis names and titles on the page, on screen and in its files (fixed fractions ran the names off its
     # foot and the titles off its head)
+    view.quant.window().resize(view.minimumSizeHint())
+    for _ in range(10):
+        app.processEvents()
+    assert view.quant.chart.canvas.height() >= 150 and view.quant.stack.geometry().bottom() < view.quant.stack.parentWidget().height()
+    view.resize(1200, 800)
     figure = view.quant.draw(gui.vc.Figure(6.4, 1.5, gui.PALETTE))
     texts = [o for o in figure.display_list() if o.get('kind') == 'text']
-    names = [o for o in texts if o['text'] in ('Retention time (min)', 'm/z (shaded: isotope windows summed)')]
+    names = [o for o in texts if o['text'] in ('Retention time (min)', 'm/z (shaded: summed)')]
     titles = [o for o in texts if o['text'].startswith(('Extracted ion chromatogram', 'Survey scan'))]
     assert len(names) == 2 and all(o['ctm'][5] + o['y'] > 0 for o in names), [(o['ctm'][5], o['y']) for o in names]
     assert titles and all(o['ctm'][5] + o['y'] + 0.72 * o['size'] < figure.height for o in titles), [(o['ctm'][5] + o['y'], figure.height) for o in titles]
@@ -867,25 +887,106 @@ def test_gui_supporting_ions(app):
 def test_gui_spectrum_in_a_short_pane(app):
     import time
     from candycrunch import gui
-    # At the pane's height of a 1359 x 702 window, a title too wide for one line at 12 points takes 9 and stays on the page (two lines at 12 points ran off
-    # its top); a pane far shorter than the spectrum was laid out for scrolls rather than squeezing its axis name off the foot
+    # A title too wide for one line at 12 points takes 9 and stays on the page (two lines at 12 points ran off its top), and a pane under 300 px high, as in a
+    # laptop's window, shows none, as a long one ran over the fragment cartoons; a pane far shorter than the spectrum was laid out for scrolls rather than
+    # squeezing its axis name off the foot
     g = 'GlcNAc(b1-2)Man(a1-3/6)[Man(a1-3/6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
     panel = gui.SpectrumPanel()
-    panel.resize(637, 300)
-    panel.show()
-    panel.annotate(g, [204.09, 366.14, 528.19, 690.24, 731.27, 893.32, 1055.37], [40.0, 100.0, 60.0, 30.0, 50.0, 20.0, 10.0], 1, None, 'underivatized')
-    end = time.time() + 120
-    while panel.drawn is None and time.time() < end:
-        app.processEvents()
-        time.sleep(0.05)
-    figure = panel.canvas.figure
-    titles = [o for o in figure.display_list() if o.get('kind') == 'text' and o['size'] >= 9 and o['ctm'][5] + o['y'] > figure.axes[0].rect[1] + figure.axes[0].rect[3]]
-    assert titles and all(o['size'] == 9 and o['ctm'][5] + o['y'] + 0.72 * o['size'] < figure.height for o in titles), [(o['text'], o['size'], o['ctm'][5] + o['y'], figure.height) for o in titles]
+
+    def titles(height):
+        panel.resize(637, height)
+        panel.show()
+        panel.annotate(g, [204.09, 366.14, 528.19, 690.24, 731.27, 893.32, 1055.37], [40.0, 100.0, 60.0, 30.0, 50.0, 20.0, 10.0], 1, None, 'underivatized')
+        end = time.time() + 120
+        while (panel.drawn is None or panel.drawn[0]['key'] != panel.request['key']) and time.time() < end:
+            app.processEvents()
+            time.sleep(0.05)
+        figure = panel.canvas.figure
+        return figure.height, [o for o in figure.display_list() if o.get('kind') == 'text' and o['size'] >= 9 and o['ctm'][5] + o['y'] > figure.axes[0].rect[1] + figure.axes[0].rect[3]]
+
+    height, found = titles(420)
+    assert found and all(o['size'] == 9 and o['ctm'][5] + o['y'] + 0.72 * o['size'] < height for o in found), [(o['text'], o['size'], o['ctm'][5] + o['y'], height) for o in found]
+    assert titles(300)[1] == [] and panel.canvas.figure.axes[0].cartoon_boxes
     panel.resize(637, 200)
     for _ in range(10):
         app.processEvents()
-    assert panel.canvas.height() >= 210 and panel.scroll.verticalScrollBar().maximum() > 0
+    assert panel.canvas.height() >= 190 and panel.scroll.verticalScrollBar().maximum() > 0
     panel.close()
+
+
+def test_gui_details_fit_their_pane(app):
+    from PySide6.QtCore import Qt
+    from candycrunch import gui
+    # In a pane as narrow as its buttons, every detail of a peak is in view or scrolls into it: none is cut off at the right or, by the candidate list's
+    # share of the height, at the foot
+    terms = [('Diagnostic peaks', '2/3 residues supported: Gal(b1-4) on GlcNAc(b1-2)Man(a1-6)Man (1038.4 C4a, 1565.5 C5a)', 0.5), ('Structure from', 'the model', -0.01)]
+    runs = {f'20260620_glycans_of_a_cell_line_transfected_with_a_long_name_Replicate{n}': (pd.DataFrame({
+        'top1_pred': ['Fuc(a1-2)Gal(b1-3)GalNAc'], 'predictions': [[('Fuc(a1-2)Gal(b1-3)GalNAc', 0.8), ('Gal(b1-3)[Fuc(a1-6)]GalNAc', 0.1)]],
+        'composition': [{'Hex': 1, 'HexNAc': 1, 'dHex': 1}], 'num_spectra': [5], 'charge': [-1], 'RT': [26.8], 'rel_abundance': [100.0], 'confidence': [0.6],
+        'confidence_terms': [terms], 'ppm_error': [20.0], 'notes': ['']}, index = pd.Index([530.2], name = 'm/z')), [{384.15: 100.0}]) for n in (1, 2)}
+    features = pd.DataFrame({'m/z': [530.2], 'RT': [26.8], 'charge': [-1], 'composition': [{'Hex': 1, 'HexNAc': 1, 'dHex': 1}], 'top1_pred': ['Fuc(a1-2)Gal(b1-3)GalNAc'],
+                             'n_files_ms2': [2], **{run: [50.0] for run in runs}})
+    view = gui.ResultsView(gui.GlycanImages())
+    view.resize(view.minimumSizeHint().width(), 700)
+    view.show()
+    view.set_results({'files': [f'{run}.mzML' for run in runs], 'settings': dict(gui.DEFAULTS), 'tables': runs, 'features': features})
+    titles = [view.model.headerData(k, Qt.Horizontal) for k in range(view.model.columnCount())]
+    assert 'Replicate1' in titles and 'Replicate2' in titles and not any(run in titles for run in runs)
+    view.dataset.setCurrentIndex(1)
+    view.select_row(0)
+    narrow = view.splitter.widget(1)
+    for sizes in ([1, 1000], [500, 300], [1, 1000]):
+        narrow.setSizes(sizes)
+        for _ in range(10):
+            app.processEvents()
+        assert view.info_scroll.widget().width() <= view.info_scroll.viewport().width()
+        assert view.facts.height() >= view.facts.heightForWidth(view.facts.width()) and view.alternatives.height() >= view.alternatives.sizeHintForRow(0)
+        assert view.structure.height() >= view.structure.document().size().height() * view.structure.fontMetrics().lineSpacing()
+    view.close()
+
+
+def test_gui_window_fits_small_screens(app, tmp_path, monkeypatch):
+    """The first window fits its screen, and nothing shown later widens the window or takes a tab's main button out of view: a long run name in the progress and
+    status lines, the log, and the forms' further rows; View > Runs and settings gives the results the whole width, and added runs bring their list back"""
+    import sys
+    import threading
+    from PySide6.QtCore import QSettings
+    from candycrunch import gui
+    QSettings.setDefaultFormat(QSettings.IniFormat)
+    QSettings.setPath(QSettings.IniFormat, QSettings.UserScope, str(tmp_path / 'settings'))
+    monkeypatch.setattr(gui, 'REPORT_DSN', '')
+    monkeypatch.setattr(sys, 'excepthook', sys.excepthook)
+    monkeypatch.setattr(threading, 'excepthook', threading.excepthook)
+    monkeypatch.setattr(gui.InferenceRunner, 'start', lambda self: setattr(self, 'process', None))
+    monkeypatch.setattr(gui.InferenceRunner, 'shutdown', lambda self: None)
+    window = gui.MainWindow([])
+    try:
+        window.show()
+        app.processEvents()
+        room = window.screen().availableGeometry()
+        assert window.width() <= room.width() and window.height() <= room.height() and (window.isMaximized() or room.width() >= 1600 and room.height() >= 950)
+        width, name = window.minimumSizeHint().width(), 'Predicting structures (' + 'a_long_run_name_' * 20 + '.raw)'
+        window.stage_label.setText(name)
+        window.status_text.setText(name)
+        assert window.stage_label.text() == window.status_text.toolTip() == name
+        window.crumbs.modification.setCurrentIndex(window.crumbs.modification.findData('custom'))
+        for k in range(window.tabs.count()):
+            window.tabs.setCurrentIndex(k)
+            app.processEvents()
+            assert window.minimumSizeHint().width() == width, window.tabs.tabText(k)
+        for tab in (window.crumbs, window.compare, window.split):
+            form = tab.findChild(gui.FormArea)
+            assert not form.isAncestorOf(getattr(tab, 'go', window.run_button)) and tab.minimumSizeHint().height() < form.widget().minimumSizeHint().height()
+        window.tabs.setCurrentIndex(0)
+        assert window.settings.isVisible() and window.settings.file_hint.isVisible()
+        window.settings_action.trigger()
+        app.processEvents()
+        assert not window.settings.isVisible() and window.minimumSizeHint().width() < width
+        window.add_runs([gui.EXAMPLE_RUN])
+        assert window.settings.isVisible() and not window.settings.file_hint.isVisible()
+    finally:
+        window.results.dirty = False
+        window.close()
 
 
 def test_gui_support_hover(app):

@@ -39,7 +39,7 @@ try:
                                    QToolButton, QComboBox, QSpinBox, QDoubleSpinBox, QCheckBox, QLineEdit, QPlainTextEdit, QTextBrowser, QListWidget,
                                    QListWidgetItem, QTreeWidget, QTreeWidgetItem, QTableView, QAbstractItemView, QSplitter, QStackedWidget, QTabWidget, QScrollArea,
                                    QFrame, QFileDialog, QMessageBox, QInputDialog, QDockWidget, QProgressBar, QStyledItemDelegate, QStyleOptionViewItem,
-                                   QStyle, QMenu, QCompleter, QSizePolicy, QToolTip, QTableWidget, QTableWidgetItem, QHeaderView)
+                                   QStyle, QStyleOptionComboBox, QMenu, QCompleter, QSizePolicy, QToolTip, QTableWidget, QTableWidgetItem, QHeaderView)
 except ImportError as error:
     message = 'The CandyCrunch app needs PySide6, which comes with: pip install "candycrunch[gui]"'
     if sys.stderr is None and sys.platform == 'win32':
@@ -971,12 +971,13 @@ def _support_markers(ax, structure, support, ion_trap):
     return markers
 
 
-def _spectrum_axes(figure, cartoons, peptide = False, mirror = False):
+def _spectrum_axes(figure, cartoons, peptide = False, mirror = False, title = True):
     """Axes for plot_annotated_spectrum, with margins in inches; with cartoons, the title sits at 1.4 axes heights above the bottom, so the axes top leaves room for it.
     A glycopeptide's peptide ladder gets a band of its own above them, as plot_annotated_spectrum lays out a figure of its own (inset, it covered the tallest peaks).
-    With a mirror the axes hold two spectra, so the cartoons get a band of the 0.8 inch they take rather than 0.4 axes heights. Gives (axes, ladder axes or None)"""
+    With a mirror the axes hold two spectra, so the cartoons get a band of the 0.8 inch they take rather than 0.4 axes heights. title: whether the spectrum gets one.
+    Gives (axes, ladder axes or None)"""
     width, height = figure.width / 72, figure.height / 72
-    room = 1 - 0.95 / height
+    room = 1 - (0.95 if title else 0.67) / height
     ladder = 0.22 * room if peptide else 0
     left = room - ladder - (0.04 if peptide else 0)
     ax = figure.add_axes([0.65 / width, 0.55 / height, 1 - 0.85 / width, (left - 0.8 / height if mirror else left / 1.4) if cartoons else left])
@@ -994,11 +995,13 @@ def _annotation_step(kind, request):
     glycopeptide = bool(resolve_spectrum_input(request['structure'])[0])
     if kind == 'draw':
         figure = vc.Figure(*request['figsize'], request['palette'])
-        ax, ladder = _spectrum_axes(figure, request['cartoons'], glycopeptide, request['mirror'] is not None)
+        # A pane under 300 px high shows no title: it names the structure, as what is beside the spectrum does, and a long one ran over the fragment cartoons
+        titled = request['figsize'][1] >= 3
+        ax, ladder = _spectrum_axes(figure, request['cartoons'], glycopeptide, request['mirror'] is not None, titled)
         _, ax = plot_annotated_spectrum(request['structure'], request['mzs'], request['intensities'], mass_threshold = request['tolerance'], charge = request['charge'],
                                         mass_tag = request['mass_tag'], sample_prep = request['sample_prep'], ax = ax, ladder_ax = ladder, draw_glycans = request['cartoons'],
                                         hit_dict = request['hit_dict'], diagnostic = request['diagnostic'], cartoons = request['toggles'], label_fontsize = 7,
-                                        mirror = request['mirror'], **request['kwargs'])
+                                        mirror = request['mirror'], title = None if titled else '', **request['kwargs'])
         # Save image… draws the spectrum again with the same diagnostic peaks and mirror
         figure.diagnostic, figure.mirror = request['diagnostic'], request['mirror']
         return figure, figure.axes.index(ax), None
@@ -1236,7 +1239,7 @@ class Annotator(QObject):
 
 
 def _combo(items):
-    box = QComboBox()
+    box = ElidedComboBox()
     for label, value in items:
         box.addItem(label, value)
     return box
@@ -1257,7 +1260,91 @@ def _label(text, role = 'heading'):
     label = QLabel(text)
     label.setProperty('role', role)
     label.setWordWrap(role == 'hint')
+    # Else the style sheet's padding indents a heading from the form below it
+    label.setIndent(0)
     return label
+
+
+class ElidedLabel(QLabel):
+    """Text shortened with an ellipsis where it has too little room, with the whole text as its tooltip: one line in its middle, more lines at their end; as a plain
+    label, a line with a long run name made the window as wide as itself"""
+
+    def __init__(self, text = '', lines = 1):
+        super().__init__(text)
+        self.lines = lines
+        self.setWordWrap(lines > 1)
+
+    def setText(self, text):
+        super().setText(text)
+        self.setToolTip(text)
+
+    def minimumSizeHint(self):
+        return QSize(1, self.fontMetrics().lineSpacing())
+
+    def heightForWidth(self, width):
+        return min(super().heightForWidth(width), self.lines * self.fontMetrics().lineSpacing())
+
+    def paintEvent(self, event):
+        painter, place = QPainter(self), self.contentsRect()
+        # (a line that breaks before a long word is not full)
+        room = self.lines * place.width() - 60 * (self.lines - 1)
+        text = self.fontMetrics().elidedText(self.text(), Qt.ElideMiddle if self.lines == 1 else Qt.ElideRight, room)
+        flags = self.alignment().value | (Qt.TextWordWrap.value if self.lines > 1 else 0)
+        self.style().drawItemText(painter, place, flags, self.palette(), self.isEnabled(), text, self.foregroundRole())
+        painter.end()
+
+
+class ElidedComboBox(QComboBox):
+    """A combo box whose text is shortened with an ellipsis where the box is too narrow for it, which Qt just cuts off; middle: in its middle, for run names, which
+    share their start and differ at their end"""
+
+    def __init__(self, middle = False):
+        super().__init__()
+        self.elide = Qt.ElideMiddle if middle else Qt.ElideRight
+
+    def paintEvent(self, event):
+        painter, option = QPainter(self), QStyleOptionComboBox()
+        self.initStyleOption(option)
+        painter.setPen(self.palette().color(QPalette.Text))
+        self.style().drawComplexControl(QStyle.CC_ComboBox, option, painter, self)
+        room = self.style().subControlRect(QStyle.CC_ComboBox, option, QStyle.SC_ComboBoxEditField, self).width() - 4
+        option.currentText = self.fontMetrics().elidedText(option.currentText, self.elide, room)
+        self.style().drawControl(QStyle.CE_ComboBoxLabel, option, painter, self)
+        painter.end()
+
+
+class FormArea(QScrollArea):
+    """A form that scrolls up and down where the window is too short for it, and is never narrower than its contents, which grow with the system's text size"""
+
+    def __init__(self, body = None):
+        super().__init__()
+        self.setWidgetResizable(True)
+        self.setFrameShape(QFrame.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setMinimumWidth(330)
+        if body is not None:
+            self.setWidget(body)
+
+    def eventFilter(self, watched, event):
+        if event.type() == QEvent.LayoutRequest and watched is self.widget():
+            self.setMinimumWidth(max(330, watched.minimumSizeHint().width() + self.verticalScrollBar().sizeHint().width()))
+        return super().eventFilter(watched, event)
+
+
+def _form_pane(form, *buttons):
+    """A FormArea above its buttons, the first the widest, which stay in view wherever the form is scrolled to"""
+    pane, foot = QWidget(), QWidget()
+    foot.setObjectName('settings')
+    row = QHBoxLayout(foot)
+    row.setContentsMargins(14, 8, 14, 12)
+    for n, button in enumerate(buttons):
+        row.addWidget(button, int(n == 0))
+    layout = QVBoxLayout(pane)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(0)
+    layout.addWidget(form, 1)
+    layout.addWidget(foot)
+    return pane
 
 
 def _set_combo(box, value):
@@ -1275,11 +1362,13 @@ def _number_column(title, values, decimals, tip = None):
     return {'title': title, 'kind': 'number', 'raw': raw, 'text': [_fmt(v, decimals) for v in raw], 'tip': tip}
 
 
-def _confidence_html(confidence, terms):
-    """How a row's confidence is built (its confidence_terms), as HTML: a typical reported peak, then how far each term moves the log-odds"""
+def _confidence_html(confidence, terms, wide = True):
+    """How a row's confidence is built (its confidence_terms), as HTML: a typical reported peak, then how far each term moves the log-odds; wide: whether the
+    terms' names have a column of their own"""
     if not isinstance(terms, (list, tuple)) or not terms or confidence is None or pd.isna(confidence):
         return None
-    rows = ''.join(f'<tr><td style="color:{MUTED}; padding-right:8px; white-space:nowrap">{html.escape(label)}</td><td style="padding-right:8px">{html.escape(value)}</td>'
+    rows = ''.join((f'<tr><td style="color:{MUTED}; padding-right:8px; white-space:nowrap">{html.escape(label)}</td><td style="padding-right:8px">{html.escape(value)}</td>' if wide else
+                    f'<tr><td style="padding-right:8px"><span style="color:{MUTED}">{html.escape(label)}:</span> {html.escape(value)}</td>') +
                    f'<td align="right" style="color:{LILAC if c > 0.05 else CANDY if c < -0.05 else MUTED}; white-space:nowrap">{c:+.2f}</td></tr>' for label, value, c in terms)
     return (f'<p>Confidence {confidence:.2f}: the probability that the structure is the glycan of this peak, as written. From a typical reported peak, '
             f'each term moves its log-odds up (+) or down (-):</p><table cellspacing="0" cellpadding="1">{rows}</table>')
@@ -1292,6 +1381,14 @@ def _references_html(exact, related):
         f'<tr><td style="padding-right:16px; white-space:nowrap"><a href="{html.escape(r["url"])}">{html.escape(r["label"])}</a></td>' + ''.join(
             f'<td style="padding-right:16px">{html.escape(r[kind])}</td>' for kind in ('species', 'tissues', 'diseases')) + '</tr>' for r in refs) + '</table>'
                    for title, refs in (('References in glycowork', exact), ('Same structure, linkages specified differently, in glycowork', related)) if refs)
+
+
+def _short_runs(runs):
+    """Each run by what tells it from the others: 10 Replicate2 for 10_NGlycan_StandardTransfection_Lysis treated_Replicate2 and its replicates"""
+    parts = [re.split(r'[_\s]+', str(run)) for run in runs]
+    shared = set.intersection(*map(set, parts)) if parts else set()
+    short = {run: ' '.join(p for p in words if p not in shared) or run for run, words in zip(runs, parts)}
+    return short if len(set(short.values())) == len(short) else {run: run for run in runs}
 
 
 def _row_settings(settings, table, r):
@@ -1433,7 +1530,7 @@ class TableModel(QAbstractTableModel):
 
     def headerData(self, section, orientation, role = Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
-            return self.columns[section]['title']
+            return self.columns[section].get('head', self.columns[section]['title'])
         if orientation == Qt.Horizontal and role == Qt.ToolTipRole:
             return self.columns[section].get('tip')
         return None
@@ -1599,9 +1696,9 @@ class SpectrumPanel(QWidget):
         self.fragment_sections, self.support_html, self.fragment_sort = [], '', (0, False)
         self.controls = QHBoxLayout()
         self.controls.setContentsMargins(6, 4, 6, 0)
-        self.summary = _label('', 'hint')
-        # Wrapped onto further lines where the panel is narrower than the summary, which on one line ran off its right edge
-        self.summary.setWordWrap(True)
+        # Wrapped onto a second line where the panel is narrower than the summary, which on one line ran off its right edge; what is left is in its tooltip
+        self.summary = ElidedLabel(lines = 2)
+        self.summary.setProperty('role', 'hint')
         # Ignored: the summary's length changes with every annotation, and as a minimum width it resized the panel, which re-annotated it, endlessly
         self.summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Minimum)
         self.tolerance = _spin(0.001, 2.0, 0.05, 3)
@@ -1610,7 +1707,7 @@ class SpectrumPanel(QWidget):
         # A flat window for ion-trap MS2, ppm of each theoretical fragment m/z for accurate MS2 (orbitrap), whose errors scale with m/z
         self.unit = _combo([('Da', 'Da'), ('ppm', 'ppm')])
         self.unit.setToolTip('Unit of the tolerance: a flat window in Da, or ppm of each theoretical fragment m/z (accurate MS2, e.g., orbitrap). Switching converts the value at m/z 1000')
-        self.cartoons = QCheckBox('Fragment cartoons')
+        self.cartoons = QCheckBox('Cartoons')
         self.cartoons.setChecked(True)
         self.cartoons.setToolTip('Draws the SNFG cartoons of fragments above their peaks. Click a fragment\'s name to draw or hide its cartoon, or a cartoon to hide it; right-click the spectrum to reset them')
         self.fragment_types = _combo(FRAGMENT_TYPES)
@@ -1630,30 +1727,29 @@ class SpectrumPanel(QWidget):
             self.controls.addWidget(QLabel('Tolerance'))
             self.controls.addWidget(self.tolerance)
             self.controls.addWidget(self.unit)
-        # The fragment settings and Save image… follow the tolerance where the row has room for them and take a row of their own where it has not
-        # (resizeEvent): in one row they kept the window at least 1381 px wide, wider than a laptop screen at 125% or 150% scaling
+        # The fragment settings follow the tolerance where the row has room for them and take a row of their own where it has not (resizeEvent): in one row
+        # they kept the window at least 1381 px wide, wider than a laptop screen at 125% or 150% scaling
         self.more = QWidget()
         more = QHBoxLayout(self.more)
         more.setContentsMargins(0, 0, 0, 0)
         if settings:
             more.addWidget(QLabel('Fragments'))
             more.addWidget(self.fragment_types)
-        more.addWidget(self.cartoons)
-        more.addWidget(self.save)
-        # Never a minimum width of the row it is in; the panel is as wide as these controls on their own
+            more.addWidget(self.cartoons)
+        # Never a minimum width of the row it is in; the panel is at least as wide as these controls on their own (the strut of its layout)
         self.more.setMinimumWidth(1)
-        self.setMinimumWidth(self.more.sizeHint().width() + 12)
         self.more_row = QHBoxLayout()
         self.more_row.setContentsMargins(6, 0, 6, 0)
         self.more_row.addStretch(1)
         self.controls.addWidget(self.more)
         self.message = _label('', 'hint')
         self.message.setAlignment(Qt.AlignCenter)
+        self.message.setMargin(12)
         self.holder = QWidget()
         self.holder_layout = QVBoxLayout(self.holder)
         self.holder_layout.setContentsMargins(0, 0, 0, 0)
-        # The spectrum is laid out at least 300 px tall and shown at the pane's height; a pane far shorter (the window at its minimum width) squeezed its
-        # axis name off the foot and its title into the cartoons, so below 70% of that it scrolls
+        # The spectrum is laid out at least 270 px tall and shown at the pane's height; a pane far shorter (the window at its minimum height) squeezed its
+        # axis name off the foot, so below 70% of that it scrolls
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.NoFrame)
@@ -1665,6 +1761,7 @@ class SpectrumPanel(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
+        layout.addStrut(self.more.sizeHint().width() + 12)
         layout.addLayout(self.controls)
         layout.addLayout(self.more_row)
         self.summary.setContentsMargins(10, 0, 6, 0)
@@ -1672,9 +1769,14 @@ class SpectrumPanel(QWidget):
         self.summary_row = QHBoxLayout()
         self.summary_row.setContentsMargins(6, 0, 6, 0)
         self.summary_row.addWidget(self.summary, 1)
+        # The CandyCrumbs tab has its settings in its form, so the cartoons need no row of their own there
+        if not settings:
+            self.summary_row.addWidget(self.cartoons)
+        self.summary_row.addWidget(self.save)
         layout.addLayout(self.summary_row)
         layout.addWidget(self.stack, 1)
         self.fragments = QTextBrowser()
+        self.fragments.setMinimumHeight(48)
         self.fragments.setOpenLinks(False)
         # A column's title is a link that sorts the table by it
         self.fragments.anchorClicked.connect(self.sort_fragments)
@@ -1747,7 +1849,7 @@ class SpectrumPanel(QWidget):
                    'mass_tag': mass_tag, 'sample_prep': sample_prep, 'ms3': [float(p) for p, _ in ms3], 'ms3_spectra': [int(n) for _, n in ms3],
                    'candidates': list(candidates), 'kwargs': kwargs, 'tolerance': self.tolerance.value() if ppm is None else ppm * 1e-3, 'ppm': ppm,
                    'cartoons': self.cartoons.isChecked(), 'toggles': dict(toggles or {}), 'ion_trap': bool(ion_trap),
-                   'figsize': (max(size.width(), 500) / 100, max(size.height(), 300) / 100), 'mirror': None, 'palette': _themed(self.palette)}
+                   'figsize': (max(size.width(), 360) / 100, max(size.height(), 270) / 100), 'mirror': None, 'palette': _themed(self.palette)}
         if mirror is not None:
             # its tolerance as the spectrum's: a Da window, or ppm with its Da value at m/z 1000 for deisotoping
             unit, value = mirror.get('unit', self.unit.currentData()), mirror.get('tolerance', self.tolerance.value())
@@ -1773,19 +1875,24 @@ class SpectrumPanel(QWidget):
             if self.drawn is None or any(self.drawn[0][k] != v for k, v in self.request.items() if k not in ('toggles', 'key')):
                 self.summary.setText(f'Annotating with CandyCrumbs: {self.request["structure"]}')
 
-    def resizeEvent(self, event):
-        # The fragment settings and Save image… stay next to the tolerance only where all controls fit at their natural widths
+    def place_controls(self):
+        """The fragment settings stay next to the tolerance only where all controls fit at their natural widths"""
         spacing = self.controls.spacing()
         needed = sum(item.sizeHint().width() + spacing for item in (self.controls.itemAt(i) for i in range(self.controls.count())) if item.widget() is not self.more and not item.isEmpty())
-        row = self.controls if event.size().width() >= needed + self.more.sizeHint().width() + 12 else self.more_row
+        row = self.controls if self.width() >= needed + self.more.sizeHint().width() + 12 else self.more_row
         if row.indexOf(self.more) < 0:
             (self.more_row if row is self.controls else self.controls).removeWidget(self.more)
             row.addWidget(self.more)
+
+    def resizeEvent(self, event):
+        self.place_controls()
         super().resizeEvent(event)
         if self.request is not None and abs(event.size().height() - event.oldSize().height()) + abs(event.size().width() - event.oldSize().width()) > 40:
             self.relayout.start()
 
     def event(self, event):
+        if event.type() == QEvent.LayoutRequest:
+            self.place_controls()
         # Moved to a screen of another pixel ratio, the spectrum is drawn again, as its cartoons were rendered for the old one
         if event.type() == QEvent.DevicePixelRatioChange and self.request is not None:
             self.relayout.start()
@@ -1869,7 +1976,7 @@ class SpectrumPanel(QWidget):
         self.save.setEnabled(True)
         self.summary_row.insertWidget(0, self.toolbar)
         self.holder_layout.addWidget(self.canvas)
-        self.canvas.setMinimumHeight(210)
+        self.canvas.setMinimumHeight(190)
         self.toolbar.show()
         self.canvas.show()
         self.stack.setCurrentWidget(self.scroll)
@@ -1886,9 +1993,6 @@ class SpectrumPanel(QWidget):
             mirror_hits = {mz: hit for mz, hit in mirror['hit_dict'].items() if hit}
             self.summary.setText(self.summary.text() + f'; mirrored {mirror.get("title") or "spectrum"}: {len(mirror_hits)} of {len(mirror_peaks)} peaks annotated, '
                                  f'{sum(mirror_peaks.get(mz, 0) for mz in mirror_hits) / (sum(mirror_peaks.values()) or 1):.0%} of the ion current')
-        self.summary.setToolTip(self.summary.text())
-        # The row may be too narrow for all of it next to the toolbar
-        self.summary.setToolTip(self.summary.text())
         from candycrunch.analysis import domon_costello_to_html, PROTON_MASS
         if getattr(figure, 'ms3_artists', None):
             # Hovering a peak isolated for MS3 (its marker or the peak itself) names its fragment and says what clicking does
@@ -2172,7 +2276,9 @@ class QuantPanel(QWidget):
         self.records = []
         controls = QHBoxLayout()
         controls.setContentsMargins(6, 4, 6, 0)
-        self.run, self.ion = QComboBox(), QComboBox()
+        self.run, self.ion = ElidedComboBox(middle = True), QComboBox()
+        self.run.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.run.setMinimumContentsLength(24)
         self.run.setToolTip('Run whose integration of this feature is shown')
         self.run.setMinimumWidth(80)
         # (as wide as its entries: sized at its first show, before it had any, it cut them to 'm/z 12')
@@ -2188,6 +2294,7 @@ class QuantPanel(QWidget):
         controls.addWidget(self.automatic)
         self.summary = QLabel()
         self.summary.setWordWrap(True)
+        self.summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.summary.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.LinksAccessibleByMouse)
         self.summary.setContentsMargins(10, 0, 6, 0)
         self.summary.setToolTip('Area: the isotope envelope (M to M+3) above its baseline (dashed) over the range, by the trapezoid rule, plus the other charge states '
@@ -2199,6 +2306,7 @@ class QuantPanel(QWidget):
                                 'without its label or reduction, which counts for it; it elutes at another time, often as two peaks (its alpha and beta anomers)')
         self.message = _label('', 'hint')
         self.message.setAlignment(Qt.AlignCenter)
+        self.message.setMargin(12)
         self.chart = ChartView(palette = PALETTE)
         # a right click saves or edits the chart, in any format viscose writes, drawn again on a light page (in a dark window, its grays were the dark page's)
         self.chart.file = lambda: os.path.join(QSettings().value('folder', os.path.expanduser('~')), 'integration.png')
@@ -2210,8 +2318,22 @@ class QuantPanel(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(2)
         layout.addLayout(controls)
-        layout.addWidget(self.summary)
-        layout.addWidget(self.stack, 1)
+        page = QWidget()
+        body = QVBoxLayout(page)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(2)
+        body.addWidget(self.summary)
+        # (Ignored and a strut: at the chart's own preferred height, the page scrolled where the chart fits)
+        self.stack.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
+        chart = QHBoxLayout()
+        chart.addStrut(150)
+        chart.addWidget(self.stack)
+        body.addLayout(chart, 1)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(page)
+        layout.addWidget(scroll, 1)
         self.ion.currentIndexChanged.connect(lambda: self.draw())
         self.summary.linkActivated.connect(lambda link: self.ion.setCurrentIndex(int(link)))
         self.automatic.clicked.connect(lambda: self.edited.emit(self.ion.currentIndex(), None))
@@ -2257,7 +2379,7 @@ class QuantPanel(QWidget):
             span = f'{times[d["left"]]:.2f}-{times[d["right"]]:.2f} min' if d['left'] >= 0 else 'not integrated (too few survey scans)'
             added = ', '.join(f'{o.get("ion") or "z = " + str(o["charge"] * sign)}: {o["area"]:.3g}' for o in d['others'] if o['added']) or 'none'
             # (non-breaking inside the ion only, so that a named reducing end wraps instead of widening the panel)
-            ion = f'm/z {d["mz"]:.4f}, z = {d["charge"] * sign}'.replace(' ', '&nbsp;')
+            ion = f'm/z {d["mz"]:.4f}, z = {d["charge"] * sign}'.replace(' ', '&nbsp;').replace('/', '/&#8288;')
             rows.append(f'<tr><td style="padding-right:12px">{f"""<a href="{k}">{ion}</a>""" if len(records) > 1 else ion}{end}</td><td {cell}>{span}{" (edited)" if "auto" in d else ""}</td><td {cell}>{d["area"]:.3g}</td>'
                         f'<td style="padding-right:12px">{added}</td><td {cell}>{d["scale"]:.3f}</td><td {cell}>{part / (sum(parts) or 1):.0%}</td></tr>')
         # (a small peak's abundance with two significant digits, as 0.00% read as nothing found)
@@ -2319,8 +2441,8 @@ class QuantPanel(QWidget):
             spacing = 1.00335 / d['charge']
             scan_ax.set_xlim(d['windows'][0][0] - 1.5 * spacing, d['windows'][-1][1] + 1.5 * spacing)
             scan_ax.set_ylim(0, max(ints.max(initial = 0), 1) * 1.2)
-            scan_ax.set_title(f'Survey scan at {times[d["apex"]]:.2f} min', size = 8)
-        scan_ax.set_xlabel('m/z (shaded: isotope windows summed)')
+            scan_ax.set_title(f'{"Survey scan" if figure.width >= 380 else "Scan"} at {times[d["apex"]]:.2f} min', size = 8)
+        scan_ax.set_xlabel('m/z (shaded: summed)')
         self.chart.canvas.span = lambda lo, hi: self.select(k, lo, hi)
         self.chart.canvas.draw_idle()
         return figure
@@ -2367,7 +2489,7 @@ class _WheelGuard(QObject):
         return False
 
 
-class SettingsPanel(QScrollArea):
+class SettingsPanel(FormArea):
     """Input files and every wrap_inference / wrap_inference_batch setting"""
     files_changed = Signal()
     # Every settings check of a run just added (_detect_run) has answered or was given up
@@ -2377,10 +2499,6 @@ class SettingsPanel(QScrollArea):
 
     def __init__(self):
         super().__init__()
-        self.setWidgetResizable(True)
-        self.setFrameShape(QFrame.NoFrame)
-        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.setMinimumWidth(330)
         body = QWidget()
         body.setObjectName('settings')
         layout = QVBoxLayout(body)
@@ -2390,6 +2508,7 @@ class SettingsPanel(QScrollArea):
         self.files, self.shown = QTreeWidget(), None
         self.files.setHeaderHidden(True)
         self.files.setRootIsDecorated(False)
+        self.files.setTextElideMode(Qt.ElideMiddle)
         self.files.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.files.setContextMenuPolicy(Qt.CustomContextMenu)
         # As high as its runs, from 110 to 240 px: at its default height the empty list pushed Advanced settings out of view in a 720 px high window
@@ -2403,10 +2522,14 @@ class SettingsPanel(QScrollArea):
         for n, button in enumerate((self.add_files, self.add_folder, self.experiment_button, self.remove)):
             buttons.addWidget(button, n // 2, n % 2)
         layout.addLayout(buttons)
-        # Short enough to keep Advanced settings in view in a 702 px high window at the panel's usual width; the formats in full are its tooltip
+        # In the empty run list: below it, it kept the last settings out of view in a laptop's window; the formats in full are its tooltip
         self.file_hint = _label('Thermo, Waters, SCIEX, Bruker, or Agilent raw data, mzML, mzXML, mzData, mgf, MALDI-TOF .t2d or text, or CandyCrunch .cc or .xlsx. Drop files or folders anywhere here.', 'hint')
-        self.file_hint.setToolTip('Thermo .raw, Waters .raw folders, SCIEX .wiff (with its .wiff.scan), Bruker (timsTOF, Q-TOF, ion trap) or Agilent MassHunter .d, mzML, mzXML, mzData, mgf, or a CandyCrunch .cc or .xlsx')
-        layout.addWidget(self.file_hint)
+        self.file_hint.setToolTip('Thermo .raw, Waters .raw folders, SCIEX .wiff (with its .wiff.scan), Bruker (timsTOF, Q-TOF, ion trap) or Agilent MassHunter .d, mzML, mzXML, mzData, mgf, '
+                                  'MALDI-TOF spectra (Bruker flex folders, .t2d, or text), or a CandyCrunch .cc or .xlsx')
+        self.file_hint.setAlignment(Qt.AlignLeft | Qt.AlignTop)
+        empty = QVBoxLayout(self.files.viewport())
+        empty.setContentsMargins(6, 4, 6, 4)
+        empty.addWidget(self.file_hint)
         self.inputs = {}
         self.sample_heading = _label('Sample')
         layout.addWidget(self.sample_heading)
@@ -2616,11 +2739,12 @@ class SettingsPanel(QScrollArea):
         self.files.itemChanged.connect(self.rename_experiment)
         self.files.customContextMenuRequested.connect(self.files_menu)
         self.files_changed.connect(lambda: self.show_experiment(self.current_experiment()))
+        self.files_changed.connect(lambda: self.file_hint.setVisible(self.files.topLevelItemCount() == 0))
         self.files_changed.connect(lambda: self.files.setFixedHeight(min(240, max(110, 6 + max(self.files.sizeHintForRow(0), self.files.fontMetrics().height() + 4) * sum(
             self.files.topLevelItem(i).childCount() + 1 for i in range(self.files.topLevelItemCount()))))))
         for widget in list(self.inputs.values()) + list(self.filter_boxes.values()) + [self.mode, self.charge, self.sialic, self.adducts, self.model, self.database,
                                                                                     self.fragment_unit, self.fragment_value]:
-            getattr(widget, {QComboBox: 'currentIndexChanged', QCheckBox: 'toggled', QLineEdit: 'textChanged'}.get(type(widget), 'valueChanged')).connect(
+            getattr(widget, {QComboBox: 'currentIndexChanged', ElidedComboBox: 'currentIndexChanged', QCheckBox: 'toggled', QLineEdit: 'textChanged'}.get(type(widget), 'valueChanged')).connect(
                 lambda *_: self.reset.setEnabled(any(v != DEFAULTS.get(k, v) for k, v in self.values().items())))
         self.set_values(DEFAULTS)
         self.batch.setVisible(False)
@@ -3003,14 +3127,17 @@ class ResultsView(QWidget):
         top.setContentsMargins(8, 6, 8, 4)
         # About 16 and 24 characters wide, not as wide as their longest name: run names of 50 characters squeezed the filter box next to them to a few pixels
         # in a 1280 px window; their lists still show every name in full, and the run shown is the tooltip
-        self.experiment, self.dataset = QComboBox(), QComboBox()
+        self.experiment, self.dataset = ElidedComboBox(middle = True), ElidedComboBox(middle = True)
         for box, length in ((self.experiment, 16), (self.dataset, 24)):
             box.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
             box.setMinimumContentsLength(length)
+            box.setMinimumWidth(90)
         self.experiment.setToolTip('Experiments are predicted and harmonized separately')
         self.dataset.currentTextChanged.connect(self.dataset.setToolTip)
         self.search = QLineEdit()
         self.search.setPlaceholderText('Filter by structure, composition, m/z, GlyTouCan ID, or notes')
+        self.search.setToolTip(self.search.placeholderText())
+        self.search.setMinimumWidth(110)
         self.search.setClearButtonEnabled(True)
         self.counter = _label('', 'hint')
         # Glycans the user knows are in the samples but the results lack (in some runs of a batch, or all), quantified from the runs' survey scans
@@ -3073,6 +3200,8 @@ class ResultsView(QWidget):
         self.structure.setWordWrapMode(QTextOption.WrapAnywhere)
         self.structure.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.structure.viewport().setAutoFillBackground(False)
+        self.structure.document().documentLayout().documentSizeChanged.connect(
+            lambda size: self.structure.setFixedHeight(int(size.height() * self.structure.fontMetrics().lineSpacing()) + 10))
         self.composition = QLabel()
         self.composition.setStyleSheet('font-weight: 600')
         self.facts = QLabel()
@@ -3081,7 +3210,8 @@ class ResultsView(QWidget):
         self.facts.setWordWrap(True)
         self.alternatives = QListWidget()
         self.alternatives.setIconSize(QSize(170, 40))
-        self.alternatives.setMinimumHeight(100)
+        # As high as its candidates, more where the pane has room: with a vertical policy of Ignored, the details above it lost its height at their foot
+        self.alternatives.setSizeAdjustPolicy(QListWidget.AdjustToContents)
         self.alternatives.setToolTip('Click a candidate to annotate the spectrum with it; double-click to assign it to this peak')
         actions = QGridLayout()
         self.assign, self.custom, self.exclude, self.crumbs = QPushButton('Assign candidate'), QPushButton('Enter structure…'), QPushButton('Exclude'), QPushButton('Open in CandyCrumbs')
@@ -3111,27 +3241,26 @@ class ResultsView(QWidget):
         self.info_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.info_scroll.setWidget(info)
         self.info_scroll.installEventFilter(self)
-        # The curation buttons stay in view below the details, which scroll if they must (inside them, the buttons were out of view at 1440 x 900), and
-        # the candidate list takes the room left instead of its default 192 px height
-        self.alternatives.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        # The curation buttons stay in view below the details, which scroll if they must (inside them, the buttons were out of view at 1440 x 900)
         actions.setContentsMargins(10, 0, 10, 8)
         details = QWidget()
-        details.setMinimumWidth(300)
         details_layout = QVBoxLayout(details)
         details_layout.setContentsMargins(0, 0, 0, 0)
         details_layout.addWidget(self.info_scroll, 1)
         details_layout.addLayout(actions)
         self.spectrum = SpectrumPanel()
-        self.spectrum_file = QComboBox()
+        self.spectrum_file = ElidedComboBox(middle = True)
         self.spectrum_file.setToolTip('Run whose MS2 spectrum is shown for this feature')
         # About 16 characters wide, not its longest run name (the list shows them in full): 50-character names made the window at least 1430 px wide
         self.spectrum_file.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.spectrum_file.setMinimumContentsLength(16)
+        self.spectrum_file.setMinimumWidth(90)
         self.spectrum.controls.insertWidget(1, self.spectrum_file)
         QWidget.setTabOrder(self.spectrum_file, self.spectrum.tolerance)
         # MS3 spectra of the selected peak, pooled per isolated MS2 fragment, annotated as fragments of that fragment
-        self.ms3_panel, self.ms3_fragment, self.ms3_tab = SpectrumPanel(), QComboBox(), QSplitter(Qt.Vertical)
+        self.ms3_panel, self.ms3_fragment, self.ms3_tab = SpectrumPanel(), ElidedComboBox(), QSplitter(Qt.Vertical)
         self.ms3_fragment.setToolTip('MS2 fragment whose MS3 spectra are shown (pooled)')
+        self.ms3_fragment.setMinimumWidth(90)
         self.ms3_panel.controls.insertWidget(1, self.ms3_fragment)
         QWidget.setTabOrder(self.ms3_fragment, self.ms3_panel.tolerance)
         self.ms3_tab.addWidget(self.ms3_panel)
@@ -3159,9 +3288,9 @@ class ResultsView(QWidget):
             self.run_table.horizontalHeaderItem(k).setToolTip(tip)
         self.run_table.verticalHeader().setVisible(False)
         self.run_table.horizontalHeader().setHighlightSections(False)
-        # (the numbers as wide as they need, and the run names the rest, shortened in their middle where the pane is narrow)
+        # (the numbers as wide as they need, and the run names the rest, shortened in their middle where the pane is narrow: fit_runs)
         self.run_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self.run_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.run_table.installEventFilter(self)
         self.run_table.setTextElideMode(Qt.ElideMiddle)
         self.run_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.run_table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -3181,7 +3310,7 @@ class ResultsView(QWidget):
         self.splitter = QSplitter(Qt.Vertical)
         self.splitter.addWidget(self.table)
         self.splitter.addWidget(bottom)
-        self.splitter.setSizes([380, 420])
+        self.splitter.setSizes([360, 460])
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addLayout(top)
@@ -3346,6 +3475,16 @@ class ResultsView(QWidget):
                     item.setFont(font)
                     item.setToolTip('Far from the other runs: more than 3.5 robust standard deviations from their median')
                 self.run_table.setItem(r, c, item)
+        self.fit_runs()
+
+    def fit_runs(self):
+        """Gives the run names the room the numbers leave, but at least enough to tell the runs apart; the table then scrolls sideways"""
+        header = self.run_table.horizontalHeader()
+        rest = sum(max(self.run_table.sizeHintForColumn(k), header.sectionSizeHint(k)) for k in range(1, header.count()))
+        narrow = self.run_table.maximumViewportSize().width() - rest < 130
+        header.setSectionResizeMode(0, QHeaderView.Fixed if narrow else QHeaderView.Stretch)
+        if narrow:
+            header.resizeSection(0, 130)
 
     def current_frame(self):
         label = self.dataset.currentData()
@@ -3392,6 +3531,7 @@ class ResultsView(QWidget):
                    _number_column('z', df['charge'], 0, 'Precursor charge')] + ([_number_column('RT', df['RT'], 2, 'Retention time (min)')] if self.timed(df) else [])
         if label == FEATURES:
             columns.append(_number_column('MS2 runs', df['n_files_ms2'], 0, 'Runs in which this feature has MS2 evidence'))
+            short = _short_runs(list(self.payload['tables']))
             for run in self.payload['tables']:
                 if run in df.columns:
                     column = _number_column(run, df[run], 2, f'Relative abundance in {run}: % of the summed abundance of the glycans this run reports (MS1 peak '
@@ -3399,6 +3539,7 @@ class ResultsView(QWidget):
                                                              'spectrum of it, so it was found by its m/z and retention time')
                     evidence = list(df.get(f'evidence_{run}', [None] * len(df)))
                     top = max([v for v in column['raw'] if v is not None] or [1]) or 1
+                    column['head'] = self.fontMetrics().elidedText(short[run], Qt.ElideMiddle, 120)
                     column.update(kind = 'bar', bar = [None if v is None else (v / top, e == 'ms1_only') for v, e in zip(column['raw'], evidence)],
                                   tips = [f'{t}% of the glycan signal in {run}' + ('; MS1 signal only, found by m/z and retention time (no MS2 spectrum in this run)'
                                                                                     if e == 'ms1_only' else '; with MS2 spectra in this run' if e == 'ms2' else '') if t else ''
@@ -3417,8 +3558,9 @@ class ResultsView(QWidget):
             if 'q_value' in df.columns:
                 columns.append(_number_column('q', df['q_value'], 3, 'q-value of the glycan in the MALDI-TOF MS spectra: the share of false ones among those found at least as well, '
                                                                      'judged by masses no glycan has'))
-            columns += [_number_column(c.removeprefix('rel_abundance_'), df[c], 2, f'Relative abundance (%) in the MS spectrum {c.removeprefix("rel_abundance_")} alone')
-                        for c in df.columns if c.startswith('rel_abundance_')]
+            short = _short_runs([c.removeprefix('rel_abundance_') for c in df.columns if c.startswith('rel_abundance_')])
+            columns += [_number_column(spectrum, df[f'rel_abundance_{spectrum}'], 2, f'Relative abundance (%) in the MS spectrum {spectrum} alone') |
+                        {'head': self.fontMetrics().elidedText(name, Qt.ElideMiddle, 120)} for spectrum, name in short.items()]
             confidence = list(df.get('confidence', [None] * len(df)))
             column = _number_column('Confidence', confidence, 2, 'Probability that the structure shown is the glycan of the peak, as written (calibrated on '
                                                                  'curated test sets: of peaks at 0.8, about 8 in 10 have exactly this structure, and from 0.5 a '
@@ -3574,7 +3716,6 @@ class ResultsView(QWidget):
         df, row = self.frame, self.row
         structure = df['top1_pred'].iat[row]
         self.structure.setPlainText(structure if isinstance(structure, str) else 'No structure assigned')
-        self.structure.setFixedHeight(int(self.structure.document().size().height() * self.structure.fontMetrics().lineSpacing()) + 10)
         self.composition.setText(_shown_composition(df['composition'].iat[row]))
         self.update_drawing()
         facts = [('m/z', _fmt(df['m/z'].iat[row], 4)), ('Charge', _fmt(df['charge'].iat[row], 0)), ('RT', f'{_fmt(df["RT"].iat[row], 2)} min' if self.timed(df) else '')]
@@ -3608,23 +3749,31 @@ class ResultsView(QWidget):
         self.references.setHtml(_references_html(exact, related) or (f'<p style="color:{MUTED}">No references in glycowork for this structure</p>' if known else ''))
         if df['curation'].iat[row]:
             facts.append(('Curation', df['curation'].iat[row]))
-        facts = [(k, v) for k, v in facts if v]
-        cells = [f'<td style="color:{MUTED}; padding-right:8px; white-space:nowrap">{k}</td><td style="padding-right:12px; white-space:nowrap">{v}</td>' for k, v in facts]
-        # Short facts pair up in two columns; notes and the like get a row of their own
-        rows, pending = [], []
-        for (k, v), cell in zip(facts, cells):
-            if len(str(v)) > 20 and not str(v).startswith('<a'):
-                rows.append(f'<tr><td style="color:{MUTED}; padding-right:8px">{k}</td><td colspan="3">{v}</td></tr>')
-            else:
-                pending.append(cell)
-                if len(pending) == 2:
-                    rows.append(f'<tr>{"".join(pending)}</tr>')
-                    pending = []
-        rows += [f'<tr>{pending[0]}</tr>'] if pending else []
-        # ... and below them how the confidence of a run's row is built
-        breakdown = _confidence_html(df['confidence'].iat[row], df['confidence_terms'].iat[row]) if 'confidence_terms' in df.columns else None
-        self.facts.setText('<table cellspacing="0" cellpadding="1">' + ''.join(rows) + '</table>' + (breakdown or ''))
+        self.shown_facts = [(k, v) for k, v in facts if v], (df['confidence'].iat[row], df['confidence_terms'].iat[row]) if 'confidence_terms' in df.columns else (None, None)
+        self.lay_out_facts()
         self.exclude.setText('Include again' if df['excluded'].iat[row] else 'Exclude')
+
+    def lay_out_facts(self):
+        """Shows the details in as many columns as the pane has room for, and below them how the confidence of a run's row is built"""
+        facts, confidence = self.shown_facts
+        room = self.info_scroll.width() - self.info_scroll.verticalScrollBar().sizeHint().width() - 20
+        for paired, wide in ((True, True), (True, False), (False, False)):
+            rows, pending = [], []
+            for k, v in facts:
+                # Short facts pair up in two columns; notes and the like get a row of their own
+                if not paired or len(str(v)) > 20 and not str(v).startswith('<a'):
+                    rows.append(f'<tr><td style="color:{MUTED}; padding-right:8px">{k}</td><td colspan="3">{v}</td></tr>')
+                else:
+                    pending.append(f'<td style="color:{MUTED}; padding-right:8px; white-space:nowrap">{k}</td><td style="padding-right:12px; white-space:nowrap">{v}</td>')
+                    if len(pending) == 2:
+                        rows.append(f'<tr>{"".join(pending)}</tr>')
+                        pending = []
+            rows += [f'<tr>{pending[0]}</tr>'] if pending else []
+            text = '<table cellspacing="0" cellpadding="1">' + ''.join(rows) + '</table>' + (_confidence_html(*confidence, wide) or '')
+            # (a structure has no place where a line may break, so in the narrowest layout one is allowed after each linkage)
+            self.facts.setText(text if paired else re.sub(r'(?<=[)\]])(?=[\w\[])', '&#8203;', text))
+            if self.facts.minimumSizeHint().width() <= room:
+                break
 
     def open_fact_link(self, link):
         if link == 'references':
@@ -3637,9 +3786,12 @@ class ResultsView(QWidget):
             QDesktopServices.openUrl(QUrl(link))
 
     def eventFilter(self, watched, event):
-        # The detail drawing is fitted to its pane's width, so it is fitted again whenever that changes (a moved splitter or a resized window)
+        # The drawing and the details are fitted to their pane's width, so they are fitted again whenever that changes (a moved splitter or a resized window)
         if watched is self.info_scroll and event.type() == QEvent.Resize and event.size().width() != event.oldSize().width() and self.row is not None:
             self.update_drawing()
+            self.lay_out_facts()
+        if isinstance(watched, QTableWidget) and event.type() in (QEvent.Resize, QEvent.Show):
+            self.fit_runs()
         return super().eventFilter(watched, event)
 
     def update_drawing(self):
@@ -3884,7 +4036,7 @@ class ResultsView(QWidget):
         self.ms3_fragment.blockSignals(True)
         self.ms3_fragment.clear()
         for p, _, n in self.ms3_groups:
-            self.ms3_fragment.addItem(f'Fragment m/z {p:.2f}, {n} spectr{"um" if n == 1 else "a"}')
+            self.ms3_fragment.addItem(f'm/z {p:.2f}, {n} spectr{"um" if n == 1 else "a"}')
         self.ms3_fragment.blockSignals(False)
         if not self.ms3_groups and self.tabs.currentWidget() is self.ms3_tab:
             self.tabs.setCurrentIndex(0)
@@ -4002,13 +4154,10 @@ class ResultsView(QWidget):
             # Above the map on its time axis. A feature table's runs at their own retention times (before alignment), where their drift shows, each scaled to
             # its highest point, as runs differ in loading and spray (one run 10x another's left it flat); up to four told apart by shade and named. The title
             # names the run whose clock the features' RTs are on (the batch aligned the others to it), a long name elided in the middle
+            named, short = len(traces) <= 4, _short_runs(list(self.payload['tables']))
             reference = self.payload['features'].attrs.get('rt_reference') if features else None
+            reference = short.get(reference, reference)
             reference = f'{reference[:29]}…{reference[-30:]}' if reference and len(reference) > 60 else reference
-            named = len(traces) <= 4
-            # A run by what tells it from the others ('10 Replicate2' for 10_NGlycan_StandardTransfection_Lysis treated_Replicate2 and its replicates)
-            parts = [re.split(r'[_\s]+', str(run)) for run, _, _ in traces]
-            shared = set.intersection(*map(set, parts)) if len(parts) > 1 else set()
-            short = {run: ' '.join(p for p in words if p not in shared) or run for (run, _, _), words in zip(traces, parts)}
             for (run, grid, total), shade in zip(traces, ['a1', 'b1', 'a3', 'b3'] if named else ['a2'] * len(traces)):
                 if features:
                     top.plot(grid, total / (total.max() or 1) * 100, color = shade, lw = 0.8, alpha = 1.0 if named else 0.5, label = short[run] if named else None)
@@ -4057,7 +4206,8 @@ class ResultsView(QWidget):
         ax.barh(range(len(runs)), values, height = 0.6, color = ['a1' if e != 'ms1_only' else 'a3' for e in evidence])
         for k, (e, value) in enumerate(zip(evidence, values)):
             ax.annotate(f'{value:.2f}' if isinstance(e, str) else 'not found', (value, k), offset = (4, 0), size = 7, color = 'ink' if isinstance(e, str) else 'muted', halo = 0.0)
-        ax.set_yticks(range(len(runs)), runs)
+        # (7.5 pt letters are about 4 pt wide)
+        ax.set_yticks(range(len(runs)), runs if 4 * max(map(len, runs), default = 0) < 0.35 * figure.width else list(_short_runs(runs).values()))
         ax.invert_yaxis()
         ax.set_xlabel('Relative abundance (%); pale: MS1 signal only')
         self.across.canvas.draw_idle()
@@ -4584,8 +4734,6 @@ class CrumbsTab(QWidget):
         self.images = images
         form_widget = QWidget()
         form_widget.setObjectName('settings')
-        form_widget.setMinimumWidth(330)
-        form_widget.setMaximumWidth(420)
         layout = QVBoxLayout(form_widget)
         layout.setContentsMargins(14, 8, 14, 14)
         layout.addWidget(_label('Structure'))
@@ -4598,6 +4746,7 @@ class CrumbsTab(QWidget):
         layout.addWidget(self.preview)
         layout.addWidget(_label('Peaks'))
         self.peaks = PeakTable()
+        self.peaks.setMinimumHeight(150)
         layout.addWidget(self.peaks, 1)
         form = QFormLayout()
         # Up to 8 as in the Predict tab; glycopeptides often carry 5+ and more
@@ -4649,13 +4798,14 @@ class CrumbsTab(QWidget):
         layout.addLayout(form)
         self.go = QPushButton('Annotate spectrum')
         self.go.setObjectName('run')
-        layout.addWidget(self.go)
         tabs = QTabWidget()
         tabs.setDocumentMode(True)
         tabs.addTab(self.spectrum, 'Annotated spectrum')
         tabs.addTab(self.spectrum.fragment_page, 'Fragments')
         splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(form_widget)
+        pane = _form_pane(FormArea(form_widget), self.go)
+        pane.setMaximumWidth(420)
+        splitter.addWidget(pane)
         splitter.addWidget(tabs)
         splitter.setStretchFactor(1, 1)
         outer = QVBoxLayout(self)
@@ -4844,7 +4994,6 @@ class CompareTab(QWidget):
         self.absent, self.volcano_rows = np.zeros(0, bool), {}
         form_widget = QWidget()
         form_widget.setObjectName('settings')
-        form_widget.setMinimumWidth(330)
         layout = QVBoxLayout(form_widget)
         layout.setContentsMargins(14, 8, 14, 14)
         layout.addWidget(_label('Experiment'))
@@ -4866,6 +5015,7 @@ class CompareTab(QWidget):
         self.runs.setWordWrap(False)
         # Run names of one experiment share their start and differ at their end (replicate, plate position), so a name too long is shortened in its middle
         self.runs.setTextElideMode(Qt.ElideMiddle)
+        self.runs.setMinimumHeight(150)
         layout.addWidget(self.runs, 1)
         buttons = QHBoxLayout()
         self.set_group, self.set_covariate, self.guess = QPushButton('Set group…'), QPushButton('Set covariate…'), QPushButton('Guess from run names')
@@ -4907,7 +5057,6 @@ class CompareTab(QWidget):
         layout.addWidget(self.plan)
         self.go = QPushButton('Compare groups')
         self.go.setObjectName('run')
-        layout.addWidget(self.go)
         top = QHBoxLayout()
         top.setContentsMargins(8, 6, 8, 4)
         self.summary = _label('', 'hint')
@@ -4987,7 +5136,7 @@ class CompareTab(QWidget):
         right_layout.addWidget(self.splitter, 1)
         # The groups pane starts 460 px wide and can be dragged wider, to read long run names in full
         splitter = QSplitter(Qt.Horizontal)
-        splitter.addWidget(form_widget)
+        splitter.addWidget(_form_pane(FormArea(form_widget), self.go))
         splitter.addWidget(right)
         splitter.setStretchFactor(1, 1)
         splitter.setSizes([460, 1000])
@@ -5594,18 +5743,7 @@ class MainWindow(QMainWindow):
         self.run_button, self.cancel_button = QPushButton('Run CandyCrunch'), QPushButton('Cancel')
         self.run_button.setObjectName('run')
         self.cancel_button.setEnabled(False)
-        buttons = QWidget()
-        buttons.setObjectName('settings')
-        row = QHBoxLayout(buttons)
-        row.setContentsMargins(14, 8, 14, 12)
-        row.addWidget(self.run_button, 1)
-        row.addWidget(self.cancel_button)
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(0)
-        left_layout.addWidget(self.settings, 1)
-        left_layout.addWidget(buttons)
+        left = _form_pane(self.settings, self.run_button, self.cancel_button)
         welcome = QWidget()
         welcome_layout = QVBoxLayout(welcome)
         welcome_layout.addStretch(2)
@@ -5622,7 +5760,7 @@ class MainWindow(QMainWindow):
         self.welcome_text.setAlignment(Qt.AlignCenter)
         self.welcome_text.setFixedWidth(460)
         self.welcome_text.setMinimumHeight(self.welcome_text.heightForWidth(460))
-        self.stage_label = QLabel()
+        self.stage_label = ElidedLabel()
         self.stage_label.setObjectName('stage')
         self.stage_label.setAlignment(Qt.AlignCenter)
         self.big_progress = QProgressBar()
@@ -5640,6 +5778,7 @@ class MainWindow(QMainWindow):
         self.split.addWidget(left)
         self.split.addWidget(self.pages)
         self.split.setStretchFactor(1, 1)
+        self.split.setCollapsible(0, False)
         self.split.setSizes([360, 1100])
         self.crumbs, self.compare = CrumbsTab(self.images), CompareTab(self.images)
         self.tabs = QTabWidget()
@@ -5656,8 +5795,9 @@ class MainWindow(QMainWindow):
         self.log_dock.setObjectName('log')
         self.log_dock.setWidget(self.log)
         self.addDockWidget(Qt.BottomDockWidgetArea, self.log_dock)
+        self.resizeDocks([self.log_dock], [130], Qt.Vertical)
         self.log_dock.hide()
-        self.status_text, self.elapsed = QLabel('Loading the CandyCrunch model…'), QLabel()
+        self.status_text, self.elapsed = ElidedLabel('Loading the CandyCrunch model…'), QLabel()
         self.progress = QProgressBar()
         self.progress.setMaximumWidth(220)
         self.progress.setMaximumHeight(14)
@@ -5709,6 +5849,11 @@ class MainWindow(QMainWindow):
         file_menu.addSeparator()
         file_menu.addAction('Quit', self.close, QKeySequence('Ctrl+Q'))
         view_menu = self.menuBar().addMenu('&View')
+        # Hidden, the results have the window's whole width, e.g., on a laptop
+        self.settings_action = view_menu.addAction('Runs and settings', QKeySequence('Ctrl+B'))
+        self.settings_action.setCheckable(True)
+        self.settings_action.setChecked(True)
+        self.settings_action.toggled.connect(left.setVisible)
         view_menu.addAction(self.log_dock.toggleViewAction())
         self.dark_action = view_menu.addAction('Dark mode')
         self.dark_action.setCheckable(True)
@@ -5834,7 +5979,15 @@ class MainWindow(QMainWindow):
             for splitter, state in zip(self.splitters, self.store.value('splitters') or []):
                 splitter.restoreState(state)
         else:
-            self.resize(1440, 900)
+            # The first window fills a laptop's screen, and takes 85% of a larger one
+            room = self.screen().availableGeometry()
+            self.resize(min(2200, room.width() * 85 // 100), min(1300, room.height() * 85 // 100))
+            self.move(room.center() - self.rect().center())
+            if room.width() < 1600 or room.height() < 950:
+                self.setWindowState(Qt.WindowMaximized)
+            if room.width() < 1500:
+                self.split.setSizes([330, 1000])
+                self.results.splitter.widget(1).setSizes([300, 900])
         sessions = [p for p in paths if p.lower().endswith('.candycrunch')]
         self.settings.add_paths([p for p in paths if p not in sessions and os.path.exists(p)])
         if sessions:
@@ -6138,9 +6291,9 @@ class MainWindow(QMainWindow):
         without a word by Add files and Add folder"""
         count = len(self.settings.paths())
         self.settings.add_paths(paths)
+        self.settings_action.setChecked(self.settings_action.isChecked() or bool(paths))
         if paths and len(self.settings.paths()) == count:
-            self.statusBar().showMessage('No new runs added. CandyCrunch reads Thermo and Waters .raw, SCIEX .wiff, Bruker and Agilent .d, mzML, mzXML, mzData, mgf, MALDI-TOF spectra (Bruker flex folders, .t2d, and text), and CandyCrunch .cc or .xlsx; '
-                                         'a folder adds its runs but not its .xlsx files, which are added one by one', 10000)
+            self.statusBar().showMessage('No new runs added: they are in the list already, or CandyCrunch cannot read them (.xlsx files are added one by one, not by folder)', 10000)
 
     def choose_files(self):
         paths, opened = choose_runs(self, 'Add LC-MS/MS runs', self.store.value('folder', os.path.expanduser('~')),
