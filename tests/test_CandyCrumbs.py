@@ -661,6 +661,10 @@ def test_candycrumbs_ms3_precursor():
     assert out[204.07]['Domon-Costello nomenclatures'] == [['Z_1_Alpha'], ['M_H2O', 'Y_1_Alpha']]
     # A precursor that is no fragment of the glycan leaves its MS3 spectrum unexplained
     assert all(v is None for v in CandyCrumbs(g, [222.12, 272.1], charge = -1, ms3_precursor = 500.0).values())
+    # MS3 of the sodiated B ion Man5 (833.25): MS2 already made one cleavage, so the loss of one Man in MS3 (671.20) is a second one that keeps the metal
+    out = CandyCrumbs('Man(a1-3)[Man(a1-3)[Man(a1-6)]Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc', [671.20], charge = 1, simplify = False, ms3_precursor = 833.25,
+                      disable_X_cross_rings = True)
+    assert ['B_3_Alpha', 'M_+Na', 'Y_3_Gamma'] in out[671.20]['Domon-Costello nomenclatures']
 
 
 def test_supporting_ions():

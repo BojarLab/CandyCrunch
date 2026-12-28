@@ -3769,7 +3769,9 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
                                        subgraphs = subgraphs, threshold = mass_threshold, mass_tag = mass_tag,
                                        charge = charge, sample_prep = sample_prep,
                                        disable_A_cross_rings = disable_A_cross_rings, threshold_ppm = mass_threshold_ppm, peptide_ion_types = allowed_ion_types,
-                                       max_cross_rings = None if input_dict['peptide'] or parents is not None else 1, metal_carrier = hydrogen_shifts and charge > 0)
+                                       max_cross_rings = None if input_dict['peptide'] or parents is not None else 1,
+                                       # (an MS3 fragment keeps the cleavage MS2 made, so with a metal it may have one more, as in ExD)
+                                       metal_carrier = (hydrogen_shifts or parents is not None) and charge > 0)
     sorted_frag_keys = sorted(subg_frags.keys())
     if input_dict['peptide']:
         # each glycan's chains are ranked once, on the integer nodes of the free glycan: rank_chains orders equal-mass chains (the two arms

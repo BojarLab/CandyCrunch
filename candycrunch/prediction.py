@@ -3522,6 +3522,129 @@ def create_struct_map(df_glycan, glycan_class, filter_out = None, phylo_level = 
     return common_struct_map, processed_df_use, topology_map
 
 
+def class_struct_maps(classes, filter_out, taxonomy_level, taxonomy_filter):
+    # create_struct_map of glycowork's database for each class, made once for the same settings (_STRUCT_MAPS)
+    keys = [(id(glycan_loader.df_glycan), c, frozenset(filter_out), taxonomy_level, taxonomy_filter) for c in classes]
+    return [_STRUCT_MAPS[k] if k in _STRUCT_MAPS else _STRUCT_MAPS.setdefault(k, create_struct_map(
+        glycan_loader.df_glycan, c, filter_out = filter_out, phylo_level = taxonomy_level, phylo_filter = taxonomy_filter)) for c, k in zip(classes, keys)]
+
+
+def other_class_maps(classes, filter_out, taxonomy_level, taxonomy_filter):
+    # the database, composition map, and topology map of the N, O, and free glycans that are not the run's own classes (assign_candidate_structures'
+    # cross_class), None if it has them all
+    others = [c for c in ['N', 'O', 'free'] if c not in classes]
+    if not others:
+        return None
+    maps = class_struct_maps(others, filter_out, taxonomy_level, taxonomy_filter)
+    return (pd.concat([m[1] for m in maps]), {k: v for m in maps[::-1] for k, v in m[0].items()}, {k: v for m in maps[::-1] for k, v in m[2].items()})
+
+
+def vocabulary_maps(classes, glycans, filter_out):
+    # the model's structures of the classes as a database, composition map, and topology map (assign_candidate_structures' vocabulary), None if it has none;
+    # kept per vocabulary and class
+    maps = []
+    for c in classes:
+        if (k := ('vocabulary', id(glycans), c, frozenset(filter_out))) not in _STRUCT_MAPS:
+            vocab = [g for g in glycans if enforce_class(g, c) and get_comp(g)]
+            _STRUCT_MAPS[k] = create_struct_map(pd.DataFrame({'glycan': vocab, 'glycan_type': c, 'Composition': [get_comp(g) for g in vocab], 'Kingdom': [['vocabulary']] * len(vocab),
+                                                              'ref': [[]] * len(vocab), 'tissue_ref': [[]] * len(vocab), 'disease_ref': [[]] * len(vocab)}),
+                                                c, filter_out = filter_out, phylo_level = 'Kingdom', phylo_filter = 'vocabulary') if vocab else None
+        if _STRUCT_MAPS[k] is not None:
+            maps.append(_STRUCT_MAPS[k])
+    comp_map, database, topo_map = create_struct_maps(None, classes, maps = maps) if maps else (None, None, None)
+    return (database, comp_map, topo_map) if maps else None
+
+
+def structure_classes(classes, databases):
+    # the class of each database structure (the first of classes that has it), for the model input of a run of several classes
+    struct_class = {}
+    for structs in databases:
+        for c in classes:
+            for g in structs.loc[structs['glycan_type'] == c, 'glycan']:
+                struct_class.setdefault(g, c)
+    return struct_class
+
+
+def analyzer_tolerance(trap, other = 0.05):
+    # the fragment tolerance (Da) and ppm of an MS2 analyzer, (None, None) for ion traps, whose fragments are matched in the precursor window
+    return {'orbitrap': (0.02, 15), 'other': (other, None)}.get(trap, (None, None))
+
+
+def modification_code(modification, mass_tag, sample_prep):
+    # The model knows permethylated spectra by their own modification code (as build_training_pickles encodes them), whatever the reducing end. A free
+    # reducing end (custom without mass_tag) is fed as reduced: build_training_pickles codes every reducing end but reduced and permethylated as 2, with
+    # the labels, while free and reduced glycans fragment alike (reducing-end ions 2 Da apart); GPST000578 0.887 -> 0.932, GPST000570_N 0.651 -> 0.667
+    if sample_prep in ('permethylated', 'deuteropermethylated'):
+        return 'permethylated'
+    return 'reduced' if modification is None and not mass_tag else modification
+
+
+def pool_augmented(preds, pred_conf, tta):
+    # the model's structures and probabilities per input, as the max over the 3 augmented copies of each test-time augmented input (tta; they come first in
+    # the loader), a plain input has one copy
+    order = np.concatenate([np.flatnonzero(tta), np.flatnonzero(~tta)])
+    sizes = np.where(tta[order], 3, 1)
+    preds_in, conf_in = [None] * len(tta), [None] * len(tta)
+    for i, start, n in zip(order, np.cumsum(sizes) - sizes, sizes):
+        combs = [dict(zip(cp, cc)) for cp, cc in zip(preds[start:start + n], pred_conf[start:start + n])]
+        combs = dict(sorted(average_dicts(combs, mode = 'max').items(), key = lambda x: x[1], reverse = True))
+        preds_in[i], conf_in[i] = list(combs.keys()), list(combs.values())
+    return preds_in, conf_in
+
+
+def composition_structures(df, classes, pred_thresh, extra_thresh, sialic_derivatization = None):
+    """the model's structures (column predictions: (structure, probability) lists) that have their row's composition, and those of them the glycan classes
+    allow, each most likely first, and the rows (index) whose hexose ladder is a database structure at pred_thresh"""
+    isomers = [[g for g in preds if g[1] > pred_thresh / 10 and get_comp(g[0]) == comp] for preds, comp in zip(df['predictions'], df['composition'])]
+    if sialic_derivatization is not None:
+        # The composition gives each sialic acid's linkage, which replaces the linkages the model learned from underivatized spectra (it gives the topology)
+        isomers = []
+        for preds, comp in zip(df['predictions'], df['composition']):
+            resolved = [(fit_sialic_linkages(g, comp), c) for g, c in preds if c > pred_thresh / 10 and get_comp(g) == plain_composition(comp)]
+            isomers.append([(g, c) for k, (g, c) in enumerate(resolved) if g is not None and g not in [r[0] for r in resolved[:k]]])
+    # A cross-class structure needs extra_thresh, unless it is more likely than every in-class isomer of that composition:
+    # the class prior may veto a composition's cross-class structures, but should not make the row pick a less likely isomer.
+    # A composition of another class only reached the model because no composition of glycan_class explains the spectrum, so it needs no veto
+    best_in_class = [max([g[1] for g in preds if g[1] > pred_thresh and in_classes(g[0], classes)], default = 0) for preds in isomers]
+    allowed = [[g for g in preds if g[1] > pred_thresh and (in_classes(g[0], classes, g[1], extra_thresh = extra_thresh) or 0 < best_in <= g[1] or xc)]
+               for preds, best_in, xc in zip(isomers, best_in_class, df['cross_class'])]
+    # A hexose ladder spectrum (assign_candidate_structures) is the 1-4 linked glucose chain its 2,4A ions show: with the model's probability for it if
+    # that exceeds pred_thresh, else as a database structure at pred_thresh (the model prefers milk galacto-oligosaccharides of Hex4 and rarely has the
+    # longer chains, and the rescue of wrap_inference gave its top prediction of the precursor's mass, the sulfated O-glycan)
+    ladder_rows = set()
+    for i in np.flatnonzero(df['hexose_ladder'].values.astype(bool)):
+        g = df['candidate_structure'].iloc[i]
+        if not isinstance(g, str):
+            continue
+        p = next((c for s, c in df['predictions'].iloc[i] if s == g), 0)
+        isomers[i], allowed[i] = [(g, round(max(p, pred_thresh), 4))], [(g, round(max(p, pred_thresh), 4))]
+        if p <= pred_thresh:
+            ladder_rows.add(df.index[i])
+    return isomers, allowed, ladder_rows
+
+
+def precursor_adducts(comp_mass, mzs, charges, adduct_list, mass_tolerance):
+    # the charge carriers other than protons (adduct_list) that precursors of a composition's mass read as, e.g., [M+Na]+, [M+2Na]2+, [M+Cl]-
+    spec_masses = mzs * charges
+    return [adduct for adduct in adduct_list if
+            np.any(np.abs(comp_mass + mass_dict.get(adduct, 999) - spec_masses) < mass_tolerance) or
+            np.any(np.abs(comp_mass + mass_dict.get(adduct, 999) * charges - spec_masses) < mass_tolerance)]
+
+
+def candidate_crumbs_settings(comp, charge, adducts, modification, mass_tag, sample_prep, sialic_derivatization, fragment_ppm, offset = 0):
+    """CandyCrumbs' settings for a candidate structure of a composition at a precursor's (signed) charge with its adducts (precursor_adducts), and whether a
+    sulfate or phosphate holds the charge (offset: the mass by which its reducing end differs from the run's)"""
+    # A sulfate or phosphate, far more acidic than anything else in a glycan, holds the charge of a negative ion, which then fragments charge-remotely:
+    # fragments without it hardly show (a monosulfated disaccharide gives B1 and C1, or Y1 and Z1, never the four annotations crumbs_thresh asks for),
+    # and the intact precursor loses small neutrals instead (ketene and C2H4O2 of a reduced HexNAc, water, CO2 of a sialic acid). It loses SO3 (HPO3)
+    # only if another acidic group can take the charge (a sialic acid, a further sulfate), so a monosulfated [M-H]- does not (a hexose oligomer read as
+    # sulfated core 2, 667, explained its 1% peak at M - 80 so)
+    fixed_charge = charge < 0 and any(comp.get(k, 0) for k in ('S', 'P'))
+    return dict(simplify = False, charge = charge, disable_global_mods = (not adducts or charge < 0) and not fixed_charge, disable_X_cross_rings = True,
+                disable_A_cross_rings = charge > 0, max_cleavages = 2, mass_tag = crumbs_mass_dict.get((modification, sample_prep), 0) + (mass_tag or 0) + offset,
+                sample_prep = sample_prep, sialic_derivatization = sialic_derivatization, mass_threshold_ppm = fragment_ppm, metal_cations = precursor_metals(adducts)), fixed_charge
+
+
 # What listed_glycans made of each glycan database of the user's (by its entries)
 _LISTED = {}
 
@@ -3923,18 +4046,9 @@ def assign_annotation_scores_pooled(df_in, multiplier, mass_tag, mass_tolerance,
         row_charge = np.nanmax(grp_charges) if not np.all(np.isnan(grp_charges)) else 1.0
         comp_mass = composition_to_mass(comp_map[glycan], sample_prep = sample_prep, modification = modification,
                                         sialic_derivatization = sialic_derivatization) + (mass_tag if mass_tag else 0) + offset
-        charges_arr = np.abs(charge_vals[rows])
-        spec_masses = mz_vals[rows] * charges_arr
-        adducts = [adduct for adduct in adduct_list if
-                   np.any(np.abs(comp_mass + mass_dict.get(adduct, 999) - spec_masses) < mass_tolerance) or
-                   np.any(np.abs(comp_mass + mass_dict.get(adduct, 999) * charges_arr - spec_masses) < mass_tolerance)]
-        is_adduct = bool(adducts)
-        # A sulfate or phosphate, far more acidic than anything else in a glycan, holds the charge of a negative ion, which then fragments charge-remotely:
-        # fragments without it hardly show (a monosulfated disaccharide gives B1 and C1, or Y1 and Z1, never the four annotations crumbs_thresh asks for),
-        # and the intact precursor loses small neutrals instead (ketene and C2H4O2 of a reduced HexNAc, water, CO2 of a sialic acid). It loses SO3 (HPO3)
-        # only if another acidic group can take the charge (a sialic acid, a further sulfate), so a monosulfated [M-H]- does not (a hexose oligomer read as
-        # sulfated core 2, 667, explained its 1% peak at M - 80 so)
-        fixed_charge = mode == 'negative' and any(comp_map[glycan].get(k, 0) for k in ('S', 'P'))
+        adducts = precursor_adducts(comp_mass, mz_vals[rows], np.abs(charge_vals[rows]), adduct_list, mass_tolerance)
+        crumbs_kwargs, fixed_charge = candidate_crumbs_settings(comp_map[glycan], int(multiplier * abs(row_charge)), adducts, modification, mass_tag, sample_prep,
+                                                                sialic_derivatization, fragment_ppm, offset)
         spare_acid = acidic_count(comp_map[glycan]) > abs(row_charge)
         # Clusters of at least 20 MS2 spectra name a deisotoped pattern by its most intense peak (relabel), as their pooled noise puts a weak peak 1-3 Da
         # below most fragments, which deisotope_ms2 otherwise takes as their monoisotopic peak (10 or 40 spectra were worse)
@@ -3968,9 +4082,6 @@ def assign_annotation_scores_pooled(df_in, multiplier, mass_tag, mass_tolerance,
         for key, p, masses in [x for y in ms3_rows for x in y]:
             pools.setdefault(key, (p, set()))[1].update(masses)
         structs.append((rows, rounded_mass_rows, ms3_rows, list(pools), strong_counts, weights, fixed_charge, spare_acid))
-        crumbs_kwargs = dict(simplify = False, charge = int(multiplier * abs(row_charge)), disable_global_mods = (not is_adduct or mode == "negative") and not fixed_charge,
-                             disable_X_cross_rings = True, disable_A_cross_rings = multiplier > 0, max_cleavages = 2, mass_tag = crumbs_mass_dict.get((modification, sample_prep), 0) + (mass_tag or 0) + offset,
-                             sample_prep = sample_prep, sialic_derivatization = sialic_derivatization, mass_threshold_ppm = fragment_ppm, metal_cations = precursor_metals(adducts))
         # each MS3 pool also reads its isolated fragment as an MS2 fragment: an MS3 annotation names that fragment's cleavages too (DC names stay relative to
         # the whole glycan), which are not the MS3 spectrum's own
         for ms3_precursor, unq_rounded_masses in pools.values():
@@ -8451,8 +8562,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     loaded_file[idx_col] += np.random.RandomState(0).uniform(10 ** (-20), 0.00001, size = len(loaded_file))
     maps = None
     if database_rows is not None:
-        maps = [_STRUCT_MAPS[k] if (k := (id(glycan_loader.df_glycan), c, frozenset(filter_out), taxonomy_level, taxonomy_filter)) in _STRUCT_MAPS else _STRUCT_MAPS.setdefault(k, create_struct_map(
-            glycan_loader.df_glycan, c, filter_out = filter_out, phylo_level = taxonomy_level, phylo_filter = taxonomy_filter)) for c in classes]
+        maps = class_struct_maps(classes, filter_out, taxonomy_level, taxonomy_filter)
         # indexed by their rows in df_use, as made from it
         maps = [(m[0], m[1].set_axis(database_rows.get_indexer(m[1].index)), m[2]) for m in maps]
     common_structure_map, df_use, topo_struct_map = create_struct_maps(df_use, classes, filter_out = filter_out,
@@ -8589,7 +8699,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # orbitrap and TOF MS2 only. The fragments of a MALDI-TOF/TOF spectrum, whose calibration is made for its precursor, sit up to 0.5 Da off, all by about the same
     # shift, so they are matched in the precursor window
     if fragment_tolerance is None and fragment_ppm is None:
-        fragment_tolerance, fragment_ppm = {'orbitrap': (0.02, 15), 'other': (mass_tolerance if loaded_file.attrs.get('maldi') else 0.05, None)}.get(trap, (None, None))
+        fragment_tolerance, fragment_ppm = analyzer_tolerance(trap, mass_tolerance if loaded_file.attrs.get('maldi') else 0.05)
     elif fragment_tolerance is None:
         fragment_tolerance = fragment_ppm * 5000 / 1e6
     annotation_tolerance = (fragment_tolerance, fragment_ppm)
@@ -8661,25 +8771,10 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # Compositions of the other glycan classes, for spectra that no composition of glycan_class explains. Only accurate survey scans tell them
     # apart from an in-class composition at the same nominal mass: with ion-trap MS1 they added as many glycans outside the ground truth as
     # inside it. The 20 ppm allow for the few ppm of orbitrap calibration offset seen in practice (up to -9 ppm)
-    cross_class = None
-    if accurate_ms1 and any(c not in classes for c in ['N', 'O', 'free']) and not only:
-        cross_maps = [_STRUCT_MAPS[k] if (k := (id(glycan_loader.df_glycan), c, frozenset(filter_out), taxonomy_level, taxonomy_filter)) in _STRUCT_MAPS else _STRUCT_MAPS.setdefault(k, create_struct_map(
-            glycan_loader.df_glycan, c, filter_out = filter_out, phylo_level = taxonomy_level, phylo_filter = taxonomy_filter)) for c in ['N', 'O', 'free'] if c not in classes]
-        cross_class = (pd.concat([m[1] for m in cross_maps]), {k: v for m in cross_maps[::-1] for k, v in m[0].items()},
-                       {k: v for m in cross_maps[::-1] for k, v in m[2].items()})
+    cross_class = other_class_maps(classes, filter_out, taxonomy_level, taxonomy_filter) if accurate_ms1 and not only else None
     # The model's structures of compositions that no database of the taxon holds, for spectra whose fragments prove a charge state at which the database
-    # has no composition (assign_candidate_structures); kept per vocabulary and class
-    vocabulary = []
-    for c in classes:
-        if (k := ('vocabulary', id(glycans), c, frozenset(filter_out))) not in _STRUCT_MAPS:
-            vocab = [g for g in glycans if enforce_class(g, c) and get_comp(g)]
-            _STRUCT_MAPS[k] = create_struct_map(pd.DataFrame({'glycan': vocab, 'glycan_type': c, 'Composition': [get_comp(g) for g in vocab], 'Kingdom': [['vocabulary']] * len(vocab),
-                                                              'ref': [[]] * len(vocab), 'tissue_ref': [[]] * len(vocab), 'disease_ref': [[]] * len(vocab)}),
-                                                c, filter_out = filter_out, phylo_level = 'Kingdom', phylo_filter = 'vocabulary') if vocab else None
-        if _STRUCT_MAPS[k] is not None:
-            vocabulary.append(_STRUCT_MAPS[k])
-    vocabulary = create_struct_maps(None, classes, maps = vocabulary) if vocabulary and sialic_derivatization is None and _pair is None and not only else None
-    vocabulary = (vocabulary[1], vocabulary[0], vocabulary[2]) if vocabulary else None
+    # has no composition (assign_candidate_structures)
+    vocabulary = vocabulary_maps(classes, glycans, filter_out) if sialic_derivatization is None and _pair is None and not only else None
     df_out = assign_candidate_structures(df_out, df_use, common_structure_map, topo_struct_map, mass_tolerance, mode,
                                          mass_tag, modification = modification, max_charge = max_charge,
                                          sample_prep = sample_prep, cross_class = cross_class, ms1_ppm = 20 if accurate_ms1 else None,
@@ -8698,22 +8793,14 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         sialic_derivatization = sialic_derivatization) for c in cs if isinstance(c, dict)]) if re_names else None
     df_out = df_out[df_out['compositional_vector'].notnull()].reset_index(drop = True)
     # Spectra without an annotation above crumbs_thresh are dropped unless rescued, so their inputs get one plain pass instead of 3 augmented ones
-    # The model knows permethylated spectra by their own modification code (as build_training_pickles encodes them), whatever the reducing end. A free
-    # reducing end (custom without mass_tag) is fed as reduced: build_training_pickles codes every reducing end but reduced and permethylated as 2, with
-    # the labels, while free and reduced glycans fragment alike (reducing-end ions 2 Da apart); GPST000578 0.887 -> 0.932, GPST000570_N 0.651 -> 0.667
     # In a run of several classes, each candidate goes to the model as a glycan of the class whose database structure it is
     if len(classes) == 1:
         coded_class = CLASS_CODES[glycan_class]
     else:
         # (a structure of the model's vocabulary, as candidate of a composition no database holds, by the class whose vocabulary it is in)
-        struct_class = {}
-        for structs in [df_use] + ([vocabulary[0]] if vocabulary else []):
-            for c in classes:
-                for g in structs.loc[structs['glycan_type'] == c, 'glycan']:
-                    struct_class.setdefault(g, c)
+        struct_class = structure_classes(classes, [df_use] + ([vocabulary[0]] if vocabulary else []))
         coded_class = [CLASS_CODES[struct_class.get(g, classes[0])] for g in df_out['candidate_structure']]
-    loader, df_out = process_for_inference(df_out, coded_class, mode = mode, modification = 'permethylated' if sample_prep in ('permethylated', 'deuteropermethylated') else (
-        'reduced' if modification is None and not mass_tag else modification), lc = lc, trap = trap,
+    loader, df_out = process_for_inference(df_out, coded_class, mode = mode, modification = modification_code(modification, mass_tag, sample_prep), lc = lc, trap = trap,
                                            rt_max_default = rt_max_default, tta_thresh = crumbs_thresh, keep_inputs = return_inputs and not _return_intermediate, rt_cap = rt_cap)
     if return_inputs and not _return_intermediate:
         # One row per input (pooled spectrum and candidate composition; index its m/z), as a callable model gets them, with the settings it was encoded with
@@ -8727,16 +8814,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # (the reducing end, glycan class and other-class passes below test the run's spectra again, and the spectra keep their features)
         preds, pred_conf = get_topk(loader, model, glycans, temp = True, temperature = temperature, encoded = condensed.setdefault('encoded', {}))
         del loader
-        # Max over the 3 augmented copies of each test-time augmented input (they come first in the loader), a plain input has one copy
-        tta = df_out.drop_duplicates('input_id')['tta'].values
-        order = np.concatenate([np.flatnonzero(tta), np.flatnonzero(~tta)])
-        sizes = np.where(tta[order], 3, 1)
-        preds_in, conf_in = [None] * len(tta), [None] * len(tta)
-        for i, start, n in zip(order, np.cumsum(sizes) - sizes, sizes):
-            combs = [dict(zip(cp, cc)) for cp, cc in zip(preds[start:start + n], pred_conf[start:start + n])]
-            combs = dict(sorted(average_dicts(combs, mode = 'max').items(), key = lambda x: x[1], reverse = True))
-            preds_in[i], conf_in[i] = list(combs.keys()), list(combs.values())
-        preds, pred_conf = preds_in, conf_in
+        preds, pred_conf = pool_augmented(preds, pred_conf, df_out.drop_duplicates('input_id')['tta'].values)
     else:
         # Any other model is a callable from the distinct inputs (one row per input_id, in order; run settings in attrs) to (structure, probability)
         # lists. Its structures are written like the vocabulary in glycans (same glycan, same string; no -ol, the reducing end is `modification`),
@@ -8779,37 +8857,8 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     df_out['predictions'] = [list(zip(preds[i], pred_conf[i])) for i in df_out['input_id']]
     _raw_predictions = df_out['predictions'].tolist()
     # Check correctness of glycan class & mass
-    df_out['isomers'] = [[g for g in preds if g[1] > pred_thresh / 10 and get_comp(g[0]) == comp] for preds, comp in
-                         zip(df_out.predictions, df_out.composition)]
-    if sialic_derivatization is not None:
-        # The composition gives each sialic acid's linkage, which replaces the linkages the model learned from underivatized spectra (it gives the topology)
-        isomers = []
-        for preds, comp in zip(df_out.predictions, df_out.composition):
-            resolved = [(fit_sialic_linkages(g, comp), c) for g, c in preds if c > pred_thresh / 10 and get_comp(g) == plain_composition(comp)]
-            isomers.append([(g, c) for k, (g, c) in enumerate(resolved) if g is not None and g not in [r[0] for r in resolved[:k]]])
-        df_out['isomers'] = isomers
-    # A cross-class structure needs extra_thresh, unless it is more likely than every in-class isomer of that composition:
-    # the class prior may veto a composition's cross-class structures, but should not make the row pick a less likely isomer.
-    # A composition of another class only reached the model because no composition of glycan_class explains the spectrum, so it needs no veto
-    best_in_class = [max([g[1] for g in preds if g[1] > pred_thresh and in_classes(g[0], classes)], default = 0) for preds in df_out.isomers]
-    df_out['predictions'] = [
-        [(g[0], round(g[1], 4)) for g in preds if
-         g[1] > pred_thresh and (in_classes(g[0], classes, g[1], extra_thresh = extra_thresh) or 0 < best_in <= g[1] or xc)][:5]
-        for preds, best_in, xc in zip(df_out.isomers, best_in_class, df_out['cross_class'])
-    ]
-    # A hexose ladder spectrum (assign_candidate_structures) is the 1-4 linked glucose chain its 2,4A ions show: with the model's probability for it if
-    # that exceeds pred_thresh, else as a database structure at pred_thresh (the model prefers milk galacto-oligosaccharides of Hex4 and rarely has the
-    # longer chains, and the rescue below gave its top prediction of the precursor's mass, the sulfated O-glycan)
-    ladder_rows = set()
-    for i in np.flatnonzero(df_out['hexose_ladder'].values.astype(bool)):
-        g = df_out['candidate_structure'].iloc[i]
-        if not isinstance(g, str):
-            continue
-        p = next((c for s, c in _raw_predictions[i] if s == g), 0)
-        df_out.iat[i, df_out.columns.get_loc('predictions')] = [(g, round(max(p, pred_thresh), 4))]
-        df_out.iat[i, df_out.columns.get_loc('isomers')] = [(g, round(max(p, pred_thresh), 4))]
-        if p <= pred_thresh:
-            ladder_rows.add(df_out.index[i])
+    df_out['isomers'], allowed_structures, ladder_rows = composition_structures(df_out, classes, pred_thresh, extra_thresh, sialic_derivatization)
+    df_out['predictions'] = [[(g, round(p, 4)) for g, p in structures[:5]] for structures in allowed_structures]
     # Cross-validate: for spectra where exact composition equality eliminated all model
     # predictions, run CandyCrumbs on the model's top mass-compatible prediction.
     # Accepted only when fragment annotation independently passes crumbs_thresh.
