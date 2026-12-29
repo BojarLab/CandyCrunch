@@ -551,7 +551,7 @@ def write_report(report, filepath, drawings = True, spectra = True):
 
 
 # Groups on the free glycan's reducing end of the side products wrap_inference reports at their own m/z, named in reducing_end (its default reducing_end_variants)
-REDUCING_END_GROUPS = {'free': '', 'glycosylaminitol': 'NH3-O', 'glycosylamine': 'C5H4N2-O', 'ethyl glycoside': 'C2H4'}
+REDUCING_END_GROUPS = {'free': '', 'glycosylaminitol': 'NH3-O', 'glycosylamine': 'C5H4N2-O', 'free glycosylamine': 'NH-O', 'ethyl glycoside': 'C2H4'}
 # CandyCrunch's settings in the terms of GlycoPOST's MIRAGE 2025 submission form (project type Glycomics MS 2025), its dropdown entries where it has them
 MIRAGE_SAMPLES = {'N': 'N-linked oligosaccharides', 'O': 'O-linked oligosaccharides', 'free': 'Oligosaccharides', 'lipid': 'Glycolipids'}
 MIRAGE_ENDS = {'reduced': 'Reduction to alditols', 'reduced_D': 'Reduction to alditols with borodeuteride', '2AA': '2-AA label', '2AB': '2-AB label',
@@ -620,7 +620,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
                                   if da or ppm})
     formats = sorted({os.path.basename(f.rstrip('/\\')).split('.', 1)[-1].lower() for f in map(os.fspath, files or []) if '.' in os.path.basename(f.rstrip('/\\'))})
     taxon = str(s['taxonomy_filter']).replace('_', ' ')
-    adducts = {'Negative': '[M-nH]n-, and formate, acetate, and HCO3- adducts', 'Positive': '[M+nH]n+, and Na+, K+, and NH4+ adducts'}
+    adducts = {'Negative': '[M-nH]n-, and formate, acetate, and HCO3- adducts', 'Positive': '[M+nH]n+, and Na+, K+, and NH4+ adducts (with orbitrap survey scans also Ca2+ and Mg2+)'}
     user_adducts = [s['adducts']] if isinstance(s['adducts'], str) else list(s['adducts'] or [])
     multiple = len(runs) > 1
     # (a batch's feature table names the run its RTs are on, and holds no drift where no run was aligned to it, as runs that share too few glycans)

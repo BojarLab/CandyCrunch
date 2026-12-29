@@ -851,6 +851,13 @@ def test_xic_quantification():
     flat = 1e6 * (1 + 0.05 * np.cos(rts * 2 * np.pi / 0.32)) * np.minimum(np.exp(-0.5 * ((rts - 10) / 0.25) ** 2) * 4, 1) + 5e5 * np.exp(-0.5 * ((rts - 12) / 0.1) ** 2)
     ms1 = (rts, np.full(len(rts), 700.2, dtype = np.float32), flat.astype(np.float32), np.arange(len(rts) + 1, dtype = np.int64))
     assert np.allclose(extract_xic_areas(ms1, [700.2, 700.2], [10.0, 12.0], isotopes = 0), [flat[rts < 11].sum() * 0.08, flat[rts > 11].sum() * 0.08], rtol = 0.05)
+    # A structure without an elemental formula of its own (floating parts) is weighed by its composition's, as its isomer with one is, not by the isotope share of a
+    # side product that sums its monoisotopic peak alone
+    known, floating = [f'{p}Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc' for p in ('Neu5Ac(a2-3)', '{Neu5Ac(a2-3/6)}')]
+    details = []
+    extract_xic_areas(ms1, [966.35, 965.858, 966.35], [10.0] * 3, charges = [2] * 3, isotopes = [3, 0, 3], glycans = [None, known, floating], mz_calibration = (0.0, 0.003), details = details)
+    whole = isotope_distribution(get_formula(get_comp(known)), 4).sum()
+    assert np.allclose([d['scale'] for d in details], [1 / whole, 1 / isotope_distribution(get_formula(get_comp(known)), 1).sum(), 1 / whole], rtol = 1e-3)
 
 
 def test_transfer_features():
@@ -1698,6 +1705,32 @@ def test_charge_carrier_candidates():
     assert 'Hex5HexNAc3P1' in {stringify_dict(c) for s, c in zip(out['spec_id'], out['composition']) if s == 2}
 
 
+def test_divalent_cations():
+    # Orbitrap survey scans tell a glycan's [M+Ca]2+ from its [M+K+H]2+, 4.5 mDa above, at the run's calibration (here +2 ppm): it is named by its own cation and
+    # counts for its glycan, whose rows the run's narrow calibration keeps, while a K+ ion stays one. Without them both read as K+
+    glycans = ['Man(a1-3)[Man(a1-6)]Man(a1-6)[Man(a1-3)]Man(b1-4)GlcNAc(b1-4)GlcNAc', 'Man(a1-3)[Man(a1-6)]Man(a1-6)[Man(a1-2)Man(a1-3)]Man(b1-4)GlcNAc(b1-4)GlcNAc']
+    ion = lambda g, carrier: (composition_to_mass(get_comp(g)) + {'H': 2 * PROTON_MASS, 'Ca': mass_dict['Ca2+'], 'K': mass_dict['K+'] + PROTON_MASS}[carrier]) / 2 * (1 + 2e-6)
+    kwargs = dict(mode = 'positive', modification = None, permitted_charges = [2])
+
+    def reads(center):
+        RUN_CENTER.set(center)
+        return [mass_check(ion(glycans[0], c), glycans[0], **kwargs)[0] / ion(glycans[0], c) * 1e6 - 1e6 for c in ('H', 'Ca', 'K')]
+
+    assert np.allclose(contextvars.copy_context().run(reads, 2.0), -2, atol = 0.1)
+    assert np.allclose(contextvars.copy_context().run(reads, None), [-2, 5, -2], atol = 0.1)
+    row = lambda g, c, rt, n: {'m/z': ion(g, c), 'predictions': [(g, 0.9)], 'composition': get_comp(g), 'num_spectra': n, 'charge': 2, 'RT': rt, 'rel_abundance': 1e6, 'top_fragments': [366.14, 528.19],
+                               'peak_d': {366.14: 100.0, 528.19: 50.0}, 'annotation_score': 12.0, 'evidence': 'strong', 'top1_pred': g, 'adduct': {'H': None, 'Ca': 'Ca2+', 'K': 'K+'}[c]}
+    rows = pd.DataFrame([row(glycans[0], 'H', 20.0, 5), row(glycans[0], 'Ca', 20.0, 8), row(glycans[1], 'H', 25.0, 5), row(glycans[1], 'K', 25.0, 3)]).set_index('m/z')
+    rows.attrs['precursor_calibration'] = (2.0, 2.0)
+
+    def finalised(center):
+        RUN_CENTER.set(center)
+        return finalise_predictions(rows.copy(), False, 'positive', None, None, 300, 1.0, glycan_class = 'N', accurate_ms1 = True, ms1_ppm_floor = 3.0)[0]
+
+    out = contextvars.copy_context().run(finalised, 2.0)
+    assert dict(zip(out['top1_pred'], out['num_spectra'])) == dict(zip(glycans, (13, 8)))
+
+
 def test_hexose_ladder_candidates():
     # Reduced glucose oligomers sit 0.05 Da from sulfated core 2 O-glycans (Hex4 667.23 / Hex1HexNAc2S1 667.18, Hex5 829.28 / Hex2HexNAc2S1 829.24): a spectrum
     # whose base peak is the 2,4A ion next to the reducing end (383 for Hex4, 545 for Hex5) with the next one (221, 383) among its top fragments is the 1-4 linked
@@ -1774,27 +1807,35 @@ def test_isotope_support_and_fragment_ratio():
     assert list(out['top1_pred'][in_source]) == [asialo] and out['notes'][in_source].iloc[0].startswith('Possible in-source fragment of ' + monosialyl)
 
 
-def test_glycosylaminitol_without_its_glycan():
+@pytest.mark.parametrize('modification, group, name', [('reduced', 'NH3-O', 'glycosylaminitol'), (None, 'NH-O', 'free glycosylamine')])
+def test_glycosylaminitol_without_its_glycan(modification, group, name):
     sialylated = 'Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
     fucosylated = 'Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc'
     weak = 'Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
-    offset = calculate_adduct_mass('NH3-O')
-    mz = lambda g: (composition_to_mass(get_comp(g), modification = 'reduced') - 2 * PROTON_MASS) / 2
+    offset = composition_to_mass(get_comp(weak), adduct = group) - composition_to_mass(get_comp(weak), modification = modification)
+    assert abs(offset + 0.984016) < 1e-4
+    mz = lambda g: (composition_to_mass(get_comp(g), modification = modification) - 2 * PROTON_MASS) / 2
     row = lambda g, rt, n, ab, side: {'m/z': mz(g), 'predictions': [(g, 0.9)], 'composition': get_comp(g), 'num_spectra': n, 'charge': -2, 'RT': rt, 'rel_abundance': ab, 'top_fragments': [731.0, 1113.0],
                                       'peak_d': {731.0: 100.0, 1113.0: 50.0}, 'annotation_score': 12.0, 'evidence': 'side product' if side else 'strong', 'adduct': None, 'top1_pred': g,
-                                      're_offset': offset if side else 0.0, 'reducing_end': 'glycosylaminitol' if side else None}
+                                      're_offset': offset if side else 0.0, 'reducing_end': name if side else None}
     rows = pd.DataFrame([row(sialylated, 20.0, 10, 4e6, False), row(sialylated, 21.0, 4, 1e6, True), row(fucosylated, 22.0, 8, 2e6, True), row(fucosylated, 23.0, 4, 1e6, True), row(weak, 24.0, 5, 3e6, True)]).set_index('m/z')
-    out, _ = finalise_predictions(rows, False, 'negative', 'reduced', None, 300, 1.0, glycan_class = 'N')
+    out, _ = finalise_predictions(rows, False, 'negative', modification, None, 300, 1.0, glycan_class = 'N')
     assert sorted(out['top1_pred']) == sorted([sialylated, fucosylated])
     own, side = out[out['top1_pred'] == sialylated].iloc[0], out[out['top1_pred'] == fucosylated].iloc[0]
-    assert own['num_spectra'] == 14 and side['num_spectra'] == 12 and side['RT'] == 22.0 and side['reducing_end'] == 'glycosylaminitol'
+    assert own['num_spectra'] == 14 and side['num_spectra'] == 12 and side['RT'] == 22.0 and side['reducing_end'] == name
     assert abs(out.index[out['top1_pred'] == fucosylated][0] - (mz(fucosylated) + offset / 2)) < 1e-3
+    # A glycan with two peaks of 10+ spectra 4 min apart, a third with fewer between them: a free glycosylamine is a row at both (isomers that have not hydrolyzed), a
+    # glycosylaminitol at the stronger
+    rows = pd.DataFrame([row(sialylated, 20.0, 10, 4e6, False), row(fucosylated, 22.0, 12, 2e6, True), row(fucosylated, 24.0, 4, 5e5, True), row(fucosylated, 26.0, 11, 1e6, True)]).set_index('m/z')
+    out, _ = finalise_predictions(rows, False, 'negative', modification, None, 300, 1.0, glycan_class = 'N')
+    peaks = out[out['top1_pred'] == fucosylated]
+    assert sorted(peaks['RT']) == ([22.0, 26.0] if modification is None else [22.0]) and peaks['num_spectra'].sum() == 27
     # A side product named as a weak isomer 3.5 min away counts for the strong isomer 1 min away where it outweighs the weak one (accurate survey scans),
     # else for its namesake
     isomer = sialylated.replace('Neu5Ac(a2-3)', 'Neu5Ac(a2-6)')
     for amount, accurate, counts in ((1e6, True, {sialylated: 14, isomer: 6}), (5e4, True, {sialylated: 10, isomer: 10}), (1e6, False, {sialylated: 10, isomer: 10})):
         rows = pd.DataFrame([row(sialylated, 20.0, 10, 4e6, False), row(isomer, 24.5, 6, 1e5, False), row(isomer, 21.0, 4, amount, True)]).set_index('m/z')
-        out, _ = finalise_predictions(rows, False, 'negative', 'reduced', None, 300, 1.0, glycan_class = 'N', accurate_ms1 = accurate)
+        out, _ = finalise_predictions(rows, False, 'negative', modification, None, 300, 1.0, glycan_class = 'N', accurate_ms1 = accurate)
         assert dict(zip(out['top1_pred'], out['num_spectra'])) == counts
 
 

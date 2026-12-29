@@ -6087,7 +6087,7 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
         sorted_peaks, ints, arr = [sorted_peaks[k] for k in keep.tolist()], [ints[k] for k in keep.tolist()], arr[keep]
         masses = arr.tolist() if plain else [m for m, _ in sorted_peaks]
     consumed = [False] * len(sorted_peaks)
-    deisotoped, charges = {}, {}
+    swept, charges = {}, {}
     spacings = [1.0034 / z for z in range(1, precursor_charge + 1)]
     # Whether any peak lies one isotope spacing of a tested charge above a peak, for all peaks at once (with the bounds the search below computes): a peak
     # without one starts no pattern, which spares most peaks of a pooled orbitrap or TOF spectrum the search
@@ -6095,17 +6095,18 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
     for spacing in spacings:
         start = np.maximum(np.searchsorted(arr, arr + spacing - mass_tolerance), np.arange(1, len(arr) + 1))
         partner |= (start < len(arr)) & (arr[np.minimum(start, len(arr) - 1)] <= arr + spacing + mass_tolerance)
-    partner = partner.tolist()
-    # A peak takes up every peak within mass_tolerance of it, which for the peaks after it are those before the furthest such bound so far (reach), found
-    # for all float masses at once as bisect finds them
-    upper = np.searchsorted(arr, arr + mass_tolerance, side = 'right').tolist() if plain else None
-    reach = 0
-    for i, current_mass in enumerate(masses):
+    # A peak takes up every peak within mass_tolerance of it, those after it found for all float masses at once as bisect finds them. One that takes up none
+    # and starts no pattern stays as it is unless an earlier pattern takes it up, so the sweep leaves it out
+    upper = np.searchsorted(arr, arr + mass_tolerance, side = 'right') if plain else None
+    sweep = np.flatnonzero(partner | (upper > np.arange(1, len(arr) + 1))).tolist() if plain and min_isotope_count > 1 else range(len(masses))
+    partner, upper = partner.tolist(), upper.tolist() if plain else None
+    for i in sweep:
+        current_mass = masses[i]
         # Skip if already processed
-        if consumed[i] or i < reach:
+        if consumed[i]:
             continue
         if plain:
-            reach = max(reach, upper[i])
+            consumed[i + 1:upper[i]] = [True] * (upper[i] - i - 1)
         else:
             lo, hi = bisect.bisect_left(masses, current_mass - mass_tolerance), bisect.bisect_right(masses, current_mass + mass_tolerance)
             consumed[lo:hi] = [True] * (hi - lo)
@@ -6123,7 +6124,7 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
                 candidate_mass = masses[j]
                 if candidate_mass > next_mass + spacing + mass_tolerance:
                     break
-                if consumed[j] or j < reach:
+                if consumed[j]:
                     continue
                 if abs(candidate_mass - next_mass - spacing) <= mass_tolerance:
                     if validate_pattern and not (ints[charge_pattern[-1]] * 0.05 <= ints[j] <= ints[charge_pattern[-1]] * 1.20):
@@ -6140,13 +6141,13 @@ def deisotope_ms2(peaks, precursor_charge, mass_tolerance = 0.2, sum_intensities
             # MS2, a noise peak 1-3 Da below a fragment starts its 'pattern'
             mono_mass = sorted_peaks[apex if relabel and ints[apex] > 2 * ints[i] else i][0]
             for j in best_pattern[1:]:
-                lo, hi = bisect.bisect_left(masses, masses[j] - mass_tolerance), bisect.bisect_right(masses, masses[j] + mass_tolerance)
+                lo, hi = max(bisect.bisect_left(masses, masses[j] - mass_tolerance), i), bisect.bisect_right(masses, masses[j] + mass_tolerance)
                 consumed[lo:hi] = [True] * (hi - lo)
-            deisotoped[mono_mass] = sum(sorted_peaks[j][1] for j in best_pattern) if sum_intensities else sorted_peaks[i][1]
+            swept[i] = (mono_mass, sum(sorted_peaks[j][1] for j in best_pattern) if sum_intensities else sorted_peaks[i][1])
             charges[mono_mass] = best_charge
         else:
-            deisotoped[sorted_peaks[i][0]] = sorted_peaks[i][1]
-    deisotoped = dict(ranked_peaks(deisotoped))
+            swept[i] = sorted_peaks[i]
+    deisotoped = dict(ranked_peaks(dict(swept.get(i) or peak for i, (peak, taken) in enumerate(zip(sorted_peaks, consumed)) if i in swept or not taken)))
     return (deisotoped, charges) if return_charges else deisotoped
 
 

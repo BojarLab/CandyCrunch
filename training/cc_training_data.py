@@ -66,6 +66,7 @@ LOG_COLUMNS = ['project', 'run', 'path', 'excluded', 'maps', 'glycan_class', 'rt
                'error', 'settings', 'inputs', 'labelled', 'unique', 'structures', 'map_rows', 'map_rows_with_rt', 'map_row_status', 'unlabelled', 'inputs_cached',
                'seconds']
 REDUCING_ENDS = {'reduced', 'reduced_D', '2AA', '2AB', 'procainamide', 'PA', 'APTS', 'aminoxyTMT', 'GirardP', 'benzyl', 'glycolate', 'lactate'}
+UNRESOLVED_SPECIES = set()  # a checklist species glycowork does not know, named once per process, as its runs keep wrap_inference's Mammalia default
 
 
 def sample_columns(df):
@@ -164,6 +165,9 @@ def taxonomy(species, classes):
         hit = taxa.loc[s] if s in taxa.index else taxa[taxa['Genus'] == s.split('_')[0]].head(1).squeeze(axis = 0) if (taxa['Genus'] == s.split('_')[0]).any() else None
         if hit is not None and len(hit):
             found.append((hit['Class'], hit['Kingdom']))
+        elif s and s not in UNRESOLVED_SPECIES:
+            UNRESOLVED_SPECIES.add(s)
+            print(f"{s} is in neither df_species nor its genus, so its runs keep wrap_inference's Mammalia default; curate the species into glycowork to give them their kingdom's compositions", flush = True)
     if not found or all(c == 'Mammalia' for c, _ in found) or len({k for _, k in found}) > 1 or not df_glycan.loc[
             df_glycan['glycan_type'].isin(classes), 'Kingdom'].map(lambda kingdoms: found[0][1] in kingdoms).any():
         return {}

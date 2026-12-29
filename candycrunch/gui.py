@@ -125,7 +125,7 @@ SIALIC_TIP = 'Linkage-specific sialic acid derivatization: precursor masses then
 # The main adduct of a run, by ion mode: a cation carries the charge of its precursors in place of protons (wrap_inference's adducts), an anion is its mobile phase's (run_anion)
 MAIN_ADDUCTS = {'positive': [('Automatic', None), ('Na+', 'Na+'), ('K+', 'K+'), ('NH4+', 'NH4+'), ('Li+', 'Li+')],
                 'negative': [('Automatic', None), ('HCO3-', 'HCO3-'), ('Formate', 'Formate'), ('Acetate', 'Acetate')]}
-MAIN_ADDUCT_TIPS = {'positive': 'Automatic suits most runs: protons first, then Na+, K+, and NH4+. Choose an ion only if it carries the charge in place of protons, e.g., Li+ with lithium acetate or Na+ in a '
+MAIN_ADDUCT_TIPS = {'positive': 'Automatic suits most runs: protons first, then Na+, K+, and NH4+, and with orbitrap survey scans Ca2+ and Mg2+. Choose an ion only if it carries the charge in place of protons, e.g., Li+ with lithium acetate or Na+ in a '
                                 'sodiated run: precursors are then read as [M+Li]+, [M+2Li]2+, ... first, and their fragments carry it. Back to Automatic when CandyCrunch restarts',
                     'negative': 'Automatic suits most runs: acetate, formate, and HCO3- are all considered, and with survey scans the anion that neutral glycans show counts for abundances. '
                                 'Choose the anion of your mobile phase (e.g., HCO3- with ammonium bicarbonate) to read it before the other anions and to count its adduct ions for abundances. '
