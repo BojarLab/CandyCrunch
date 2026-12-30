@@ -79,7 +79,7 @@ mono_attributes = {
             'atoms': {'01A': [2, 3, 4, 5], '02A': [3, 4, 5], '03A': [4, 5], '15X': [1], '15A': [2, 3, 4, 5],
                       '12X': [1, 3, 4, 5], '03X': [1, 2, 3], '02X': [1, 2], 'Pen': [1, 2, 3, 4, 5]}},
     'Global': {'mass': {'H2O': -calculate_adduct_mass('H2O'), 'NH3': -17.026549, 'CH2O': -30.0106, 'CH4O': -32.026215, 'C2H2O': -42.0106, 'CO2': -43.9898,
-                        'SO4': -79.9568, 'PO4': -79.9663, 'C3H8O4': -108.0423, 'C2H4O2': -60.0211, 'CD3OH': -35.045046, 'CH3SOH': -63.998285,
+                        'NMe3': -59.073499, 'SO4': -79.9568, 'PO4': -79.9663, 'C3H8O4': -108.0423, 'C2H4O2': -60.0211, 'CD3OH': -35.045046, 'CH3SOH': -63.998285,
                         '+Acetate': 59.013851,
                         '+Na': +22.989218, '+K': 38.963158, '+Li': 7.015454, '+H': HYDROGEN_MASS, '-H': -HYDROGEN_MASS}}
 }
@@ -319,7 +319,7 @@ fragmentation_priors = {
         },
     },
     'global_mod': {
-        'H2O': 0.9, 'NH3': 0.7, 'CH2O': 0.5, 'C2H2O': 0.4, 'CO2': 0.7,
+        'H2O': 0.9, 'NH3': 0.7, 'CH2O': 0.5, 'C2H2O': 0.4, 'CO2': 0.7, 'NMe3': 0.8,
         'C2H4O2': 0.3, 'SO4': 0.6, 'PO4': 0.6, 'C3H8O4': 0.2,
         '+Acetate': 0.4, '+Na': 0.5, '+K': 0.3, '+Li': 0.5,
     },
@@ -1274,7 +1274,7 @@ def preliminary_calculate_mass(mono_mods_mass, atom_mods_mass, global_mods_mass,
     return expanded.ravel().tolist()
 
 
-GLYCAN_ONLY_GLOBAL_MODS = {'CH2O', 'C2H2O', 'C2H4O2', 'C3H8O4', 'CO2', 'SO4', 'PO4'}
+GLYCAN_ONLY_GLOBAL_MODS = {'CH2O', 'C2H2O', 'C2H4O2', 'C3H8O4', 'CO2', 'NMe3', 'SO4', 'PO4'}
 PEPTIDE_ONLY_GLOBAL_MODS = {'NH3'}
 # labels whose primary amide loses ammonia, so a glycan fragment that keeps the labeled reducing end loses NH3 like a peptide does: 2-AB Y ions of
 # positive-mode ion-trap CID show [Y - NH3]+ as strong as Y itself (Gal-GalNAc-2AB: Y1 342.17 and 325.14 at the top of the spectrum)
@@ -1408,7 +1408,7 @@ def update_global_mods(subg, global_mods, special_residues, amide_label = False)
     | :-
     | subg (MonoGraph): a subgraph
     | global_mods (list): global modifications of the whole glycan, from get_initial_global_mods
-    | special_residues (list): residues of the glycan with losses of their own (CO2 of acids, SO4 of S, PO4 of P), from get_initial_global_mods
+    | special_residues (list): residues of the glycan with losses of their own (CO2 of acids, NMe3 of PCho, SO4 of S, PO4 of P), from get_initial_global_mods
     | amide_label (bool): whether the reducing end carries a label of AMIDE_LABELS, whose NH3 loss fragments holding the reducing end may show; default:False\n
     | Returns:
     | :-
@@ -1429,7 +1429,7 @@ def update_global_mods(subg, global_mods, special_residues, amide_label = False)
     if not present_specials:
         return subg_global_mods
     own = [mod for mod, present in (('CO2', any(k in present_specials for k in ['Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn'])),
-                                    ('SO4', 'S' in present_specials), ('PO4', 'P' in present_specials)) if present]
+                                    ('NMe3', 'PCho' in present_specials), ('SO4', 'S' in present_specials), ('PO4', 'P' in present_specials)) if present]
     # with hydrogen shifts (radical activation), a residue's own loss can come with one too
     return subg_global_mods + own + [combine_global_mods([mod] + parse_global_mod(s)) for mod in own for s in HYDROGEN_SHIFTS if s in global_mods]
 
@@ -2690,12 +2690,12 @@ def get_initial_global_mods(nx_mono, charge, disable_global_mods = False, max_gl
     precursor), and with hydrogen_shifts (radical activation) every modification, and none, also comes with each of HYDROGEN_SHIFTS"""
     if disable_global_mods:
         return [None] + (list(HYDROGEN_SHIFTS) if hydrogen_shifts else []), []
-    global_mods = [x for x in mono_attributes['Global']['mass'] if x not in ['CO2', 'SO4', 'PO4', 'CH3SOH', *HYDROGEN_ATOMS] and (x not in METHANOL_LOSSES.values() or x == METHANOL_LOSSES.get(sample_prep))]
+    global_mods = [x for x in mono_attributes['Global']['mass'] if x not in ['CO2', 'NMe3', 'SO4', 'PO4', 'CH3SOH', *HYDROGEN_ATOMS] and (x not in METHANOL_LOSSES.values() or x == METHANOL_LOSSES.get(sample_prep))]
     charge_mods = {-1: ['+Na', '+K', '+Li'], 1: ['+Acetate']}
     metals = DEFAULT_METAL_CATIONS if metal_cations is True else set(metal_cations or ())
     global_mods = [mod for mod in global_mods if mod not in charge_mods[np.sign(charge)] and (mod in metals or mod not in METAL_GLOBAL_MODS)]
     labels = [v for v in node_attributes(nx_mono, 'string_labels').values() if len(v) > 1]
-    special_mod_residues = ['Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn', 'S', 'P']
+    special_mod_residues = ['Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn', 'PCho', 'S', 'P']
     # residue by residue (the joined labels of Glc(a1-4)Ara contain GlcA), with every uronic acid (IdoA, GalA) as HexA and only phosphate
     # substituents (Man6P, GlcNAcOP) as P, not the P of Pen, Pse, Pyr or Prop; a derivatized carboxyl (derivatize_carboxyls) loses no CO2
     present_special_residues = [x for x in special_mod_residues if any(re.search(r'(\d|O)P(?![a-z])', v) if x == 'P' else x in v or (
@@ -3067,10 +3067,10 @@ class _GlycanPieces:
     """Fragments of one glycan of a glycopeptide: their masses as an array, and their labels made one by one when asked for, as a composition of 50 residues has some
     100,000 sub-compositions and a spectrum needs the labels of a few. Each sub-composition (code: its place in the product of the parts' counts) comes as two ion types,
     one after the other, and the cross-rings follow them all; each fragment is one cleavage"""
-    __slots__ = ('sums', 'codes', 'ions', 'parts', 'counts', 'cross')
+    __slots__ = ('sums', 'codes', 'ions', 'parts', 'counts', 'cross', 'labels')
 
     def __init__(self, sums, codes, ions, parts, counts, cross):
-        self.sums, self.codes, self.ions, self.parts, self.counts, self.cross = sums, codes, ions, parts, counts, cross
+        self.sums, self.codes, self.ions, self.parts, self.counts, self.cross, self.labels = sums, codes, ions, parts, counts, cross, {}
 
     def masses(self):
         """The mass of every fragment"""
@@ -3082,15 +3082,23 @@ class _GlycanPieces:
         return [2 * k for k in np.flatnonzero(self.codes == code).tolist()]
 
     def label(self, k):
-        """The label of fragment k, as _build_composition_fragments writes it ('Y Hex(2)/HexNAc(2)', '02X HexNAc')"""
+        """The label of fragment k, as _build_composition_fragments writes it ('Y Hex(2)/HexNAc(2)', '02X HexNAc'), made once"""
         if k >= 2 * len(self.codes):
             return self.cross[k - 2 * len(self.codes)][1]
-        code, pieces = int(self.codes[k // 2]), []
-        for part, n in zip(reversed(self.parts), reversed(self.counts)):
-            code, count = divmod(code, n + 1)
-            if count:
-                pieces.append(f'{part}({count})')
-        return self.ions[k % 2][0] + '/'.join(sorted(pieces, key = lambda x: x.split('(')[0]))
+        if k not in self.labels:
+            code, pieces = int(self.codes[k // 2]), []
+            for part, n in zip(reversed(self.parts), reversed(self.counts)):
+                code, count = divmod(code, n + 1)
+                if count:
+                    pieces.append(f'{part}({count})')
+            self.labels[k] = self.ions[k % 2][0] + '/'.join(sorted(pieces, key = lambda x: x.split('(')[0]))
+        return self.labels[k]
+
+
+@lru_cache(maxsize = 65536)
+def _n_residues(piece):
+    """How many residues a glycan fragment ('Y Hex(2)/HexNAc(2)', '02X HexNAc') holds, substituents aside"""
+    return sum(int(r.split('(')[1][:-1]) if '(' in r else 1 for r in piece.split(' ')[1].split('/') if r.split('(')[0] not in SUBSTITUENTS)
 
 
 @lru_cache(maxsize = 1024)
@@ -3408,16 +3416,15 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
         # snapshot the label lists, else a variant landing on an existing mass is modified again by later global mods
         base_entries = [(base_mass, list(entries), False) for base_mass, entries in frag_dict.items()] + [(base_mass, entries, True) for base_mass, entries in metal_only.items()]
         base_masses = np.array([base_mass for base_mass, *_ in base_entries])
-        for gmod in global_mods_dict:
-            # every metal cation of a combination (2+Na) takes a charge carrier's place
-            adj_mass = global_mod_mass(gmod, mode_mass)
-            # only variants that can match an observed mass are materialized; the margin covers the 5-decimal rounding
-            in_window = check_masses(window_masses, base_masses + adj_mass, mass_threshold + 1e-4) if len(window_masses) else []
-            for j in np.flatnonzero(in_window):
+        # every metal cation of a combination (2+Na) takes a charge carrier's place
+        adj_masses = [global_mod_mass(gmod, mode_mass) for gmod in global_mods_dict]
+        # only variants that can match an observed mass are materialized; the margin covers the 5-decimal rounding
+        in_window = check_masses(window_masses, np.add.outer(adj_masses, base_masses), mass_threshold + 1e-4) if len(window_masses) else np.zeros((len(adj_masses), 0), dtype = bool)
+        for gmod, adj_mass, near_observed in zip(global_mods_dict, adj_masses, in_window):
+            for j in np.flatnonzero(near_observed).tolist():
                 base_mass, entries, needs_metal = base_entries[j]
                 if needs_metal and METAL_GLOBAL_MODS.isdisjoint(parse_global_mod(gmod)):
                     continue
-                new_mass = round(base_mass + adj_mass, 5)
                 for label, nc in entries:
                     if is_glycopeptide and gmod not in GLYCOPEPTIDE_GLOBAL_MODS.get(label[0][0], GLYCOPEPTIDE_GLOBAL_MODS['backbone']):
                         continue
@@ -3441,7 +3448,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
                             new_label[0] = new_label[0] + [f'M_{gmod}']
                         else:
                             new_label = label + [f'M_{gmod}']
-                        frag_dict.setdefault(new_mass, []).append((new_label, nc + 1))
+                        frag_dict.setdefault(round(base_mass + adj_mass, 5), []).append((new_label, nc + 1))
     if hydrogen_shifts and not is_glycopeptide:
         # every fragment, also one with a global modification, can be one or two hydrogen atoms off, which costs no cleavage
         base_entries = [(base_mass, list(entries)) for base_mass, entries in frag_dict.items()]
@@ -3456,16 +3463,18 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
                     frag_dict.setdefault(round(base_mass + global_mod_mass(shift), 5), []).append((new_label, nc))
     # an ion without a residue (HSO4-, a label's reporter ion) matches as itself, singly charged, ahead of any fragment
     small = small_ions(composition, charge, mass_tag) if not is_glycopeptide and not disable_global_mods else {}
-    # Matching (shared)
+    # Matching (shared), the fragments within mass_threshold of each observed mass at each charge found for all at once
     sorted_frag_keys = sorted(frag_dict.keys())
+    zs = np.arange(1, abs(charge) + 1)
+    charged_masses = np.asarray(fragment_masses, dtype = float)[:, None] * zs - (zs - 1) * PROTON_MASS * modifier
+    windows = np.searchsorted(sorted_frag_keys, charged_masses - mass_threshold), np.searchsorted(sorted_frag_keys, charged_masses + mass_threshold, side = 'right')
     hit_dict = {}
-    for observed_mass in fragment_masses:
+    for observed_mass, *at_charges in zip(fragment_masses, charged_masses.tolist(), *(w.tolist() for w in windows)):
         matches = []
         seen = (fragment_charges or {}).get(observed_mass)
-        for z in [z for z in range(1, abs(charge) + 1) if seen in (None, z)]:
-            charged_mass = (observed_mass * z) - (z - 1) * PROTON_MASS * modifier
-            lo = bisect.bisect_left(sorted_frag_keys, charged_mass - mass_threshold)
-            hi = bisect.bisect_right(sorted_frag_keys, charged_mass + mass_threshold)
+        for z, charged_mass, lo, hi in zip(range(1, abs(charge) + 1), *at_charges):
+            if seen not in (None, z):
+                continue
             for frag_mass in sorted_frag_keys[lo:hi]:
                 if mass_threshold_ppm is not None and abs(charged_mass - frag_mass) > frag_mass * mass_threshold_ppm / 1e6:
                     continue
@@ -3479,8 +3488,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
                     if z > 1:
                         # capped as max_fragment_charge caps a structure fragment: one charge per glycan residue of a glycan-only ion; on a peptide one at the
                         # N-terminus and each basic residue, plus one for glycan on a backbone fragment, or one per four glycan residues on the intact peptide
-                        n_glycan = sum(sum(v for k, v in all_comps[i].items() if k not in SUBSTITUENTS) if piece == 'M' else
-                                       sum(int(r.split('(')[1][:-1]) if '(' in r else 1 for r in piece.split(' ')[1].split('/') if r.split('(')[0] not in SUBSTITUENTS)
+                        n_glycan = sum(sum(v for k, v in all_comps[i].items() if k not in SUBSTITUENTS) if piece == 'M' else _n_residues(piece)
                                        for i, (piece, *_) in enumerate(label[1:] if is_glycopeptide else [label]) if not piece.startswith('loss of'))
                         backbone = label[0][0] if is_glycopeptide else 'No Peptide'
                         if backbone == 'No Peptide':
@@ -4666,7 +4674,7 @@ def rank_glycopeptide_compositions(peptide, compositions, fragment_masses, inten
     rows = []
     for comp, isotope_error in zip(compositions, isotope_errors):
         comp = canonicalize_composition(comp) if isinstance(comp, str) else dict(comp)
-        hits = CandyCrumbs({'peptide': peptide, 'glycans': [comp], 'glycosites': [] if glycosite is None else [glycosite]}, list(observed), mass_threshold,
+        hits = CandyCrumbs({'peptide': peptide, 'glycans': [comp], 'glycosites': [] if glycosite is None else [glycosite]}, observed.tolist(), mass_threshold,
                            charge = abs(charge), intensities = [i for _, i in peaks], fragmentation_method = fragmentation_method,
                            mass_threshold_ppm = mass_threshold_ppm, **kwargs)
         explained = float(weights[[hits.get(m) is not None for m in observed]].sum() / weights.sum())
@@ -4685,9 +4693,8 @@ def rank_glycopeptide_compositions(peptide, compositions, fragment_masses, inten
     # best first, ties in the order given; a composition ranks behind those with a higher score at ten decimals
     rows.sort(key = lambda r: (-r[2], -r[3]))
     scores = np.round(np.array([r[2] for r in rows], dtype = float), 10)
-    df_out = pd.DataFrame(rows, columns = ['composition', 'isotope_error', 'score', 'explained', 'sialic_evidence'])
-    df_out.insert(3, 'rank', (1 + (scores[None, :] > scores[:, None]).sum(axis = 1)).astype(int))
-    return df_out
+    return pd.DataFrame({'composition': [r[0] for r in rows], 'isotope_error': [r[1] for r in rows], 'score': [r[2] for r in rows],
+                         'rank': (1 + (scores[None, :] > scores[:, None]).sum(axis = 1)).astype(int), 'explained': [r[3] for r in rows], 'sialic_evidence': [r[4] for r in rows]})
 
 
 # O-glycoproteases that cut N-terminal to a glycosylated Ser/Thr, so that their peptides carry a glycan on the first residue
@@ -5724,7 +5731,7 @@ def has_ion(peaks, ions, tolerance_ppm = 20.0, top_n_peaks = 100):
         return False
     mz = np.fromiter(peaks.keys(), dtype = np.float64, count = len(peaks))
     ions = np.asarray(ions, dtype = np.float64).ravel()
-    near = np.flatnonzero((np.abs(mz[:, None] - ions[None, :]) <= ions[None, :] * tolerance_ppm * 1e-6).any(axis = 1))
+    near = np.flatnonzero((np.abs(mz - ions[:, None]) <= ions[:, None] * tolerance_ppm * 1e-6).any(axis = 0))
     if not len(near) or len(mz) <= top_n_peaks:
         return bool(len(near))
     # the place of the most intense of those peaks (the first of them at equal intensity) among all, as a stable sort by intensity gives it: the more intense

@@ -22,7 +22,7 @@ vc.register_palette(vc.Palette(PALETTE, ['#5c3a7d', '#8c5bb5', '#b99bd4', '#e6d9
 RAW_FIELD_TYPES = {0: 'V0', 1: 'i1', 2: 'u1', 3: 'u1', 4: 'u1', 5: 'u1', 6: '<i2', 7: '<u2', 8: '<i4', 9: '<u4', 10: '<f4', 11: '<f8'}
 # The trailer extra fields read per scan (Thermo writes 0 for a monoisotopic m/z or charge state it did not determine)
 RAW_TRAILER_FIELDS = ('Monoisotopic M/Z:', 'Charge State:', 'MS2 Isolation Width:', 'MSn Isolation Width:', 'Master Scan Number:', 'HCD Energy:')
-# Activation of a scan event reaction, bits 1 and up of the u32 after its energy (Thermo's ActivationType)
+# Activation of a scan event reaction, bits 1 to 11 of the u32 after its energy (Thermo's ActivationType); newer orbitraps flag a supplemental one in bit 12
 RAW_ACTIVATIONS = {0: 'cid', 1: 'mpd', 2: 'ecd', 3: 'pqd', 4: 'etd', 5: 'hcd', 8: 'ptr', 9: 'netd', 10: 'nptr', 11: 'uvpd'}
 # A timsTOF survey frame summed over its ion mobility scans holds ~40k centroids, mostly single-ion noise; the 5000 most intense reach down to ~0.04%
 # of the base peak and keep the MS1 data of an hour-long run near 150 MB
@@ -908,9 +908,9 @@ def read_raw_scan_table(filepath):
         stages = []
         for mz, _, energy, code in reactions:
             if stages and (mz <= 0 or mz == stages[-1][0]):
-                stages[-1][1] += f"@{RAW_ACTIVATIONS.get(code >> 1, 'cid')}{energy:.2f}"
+                stages[-1][1] += f"@{RAW_ACTIVATIONS.get((code >> 1) & 0x7FF, 'cid')}{energy:.2f}"
             elif mz > 0:
-                stages.append([mz, f"@{RAW_ACTIVATIONS.get(code >> 1, 'cid')}{energy:.2f}"])
+                stages.append([mz, f"@{RAW_ACTIVATIONS.get((code >> 1) & 0x7FF, 'cid')}{energy:.2f}"])
         table['filter_string'].append(' '.join(f'{mz:.4f}{activations}' for mz, activations in stages))
         # The instrument's monoisotopic m/z where it determined one (else 0), otherwise the isolation m/z of the last stage
         table['precursor_mz'].append(mono if mono and mono > 0 else reactions[-1][0] if reactions else None)

@@ -2138,6 +2138,11 @@ def test_maldi_readers(tmp_path):
     assert np.allclose(survey[0], [[1257.42, 1485.53], [730.2, 987.0]])
     (tmp_path / 'd.txt').write_text('1257. 730.\n1485.53 987\n1663.58 .5\n')
     assert np.allclose(read(tmp_path / 'd.txt')[1][0], [[1257.0, 1485.53, 1663.58], [730.0, 987.0, 0.5]])
+    # the text export of a LIFT spectrum, named for its precursor as flexAnalysis and Bruker's own folders name it
+    for psd_name in ('HMO-2-LIFT1700.txt', '1700.0_LIFT.txt'):
+        (tmp_path / psd_name).write_bytes((tmp_path / 'a.xy').read_bytes())
+        psd = read(tmp_path / psd_name)[0]
+        assert psd['m/z'].tolist() == [1700.0] and np.allclose(np.sort(list(psd['peak_d'][0])[:4]), list(peaks), atol = 0.02), psd_name
     # a last column without a value, intensities in percent beside the intensities, and numbered peaks
     for name, text in (('e.txt', 'm/z\ttime\tIntens.\tSN\tComment\n1257.42\t30940\t730\t24\n1485.53\t33960\t987\t40\n'), ('f.csv', 'm/z,Intensity,Intensity (%)\n1257.42,730,74\n1485.53,987,100\n'),
                        ('g.txt', '#\tm/z\tIntens.\tSN\n1\t1257.42\t730\t24\n2\t1485.53\t987\t40\n'), ('h.txt', '# m/z intensity\n1257.42 730\n1485.53 987\n')):

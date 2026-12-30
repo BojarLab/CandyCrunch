@@ -932,7 +932,8 @@ def process_maldi_stack(filepath, num_peaks = 1000, intensity = False, extract_m
    | Arguments:
    | :-
    | filepath (string): absolute path to a Bruker flex folder (one spectrum's, or any folder above several), a SCIEX .t2d file, a text file of m/z and
-   |                    intensities (.txt, .xy, .csv, .tsv), or an .mzML or .mzXML export of either instrument
+   |                    intensities (.txt, .xy, .csv, .tsv; one named for a LIFT precursor, as flexAnalysis exports a PSD spectrum, holds that
+   |                    precursor's fragment spectrum), or an .mzML or .mzXML export of either instrument
    | num_peaks (int): max number of peaks to extract from an MS/MS spectrum; default:1000
    | tof_peaks (int or None): the most intense centroids an MS/MS spectrum keeps, most intense first (None: up to num_peaks); default:TIMS_MS2_PEAKS
    | intensity (bool): whether to give the MS/MS spectra a precursor ion intensity, which no such file states (nan); default:False
@@ -959,7 +960,11 @@ def process_maldi_stack(filepath, num_peaks = 1000, intensity = False, extract_m
                     'intensity array': s['peaks'][:, 1], 'centroided': 'MS:1000127' in terms, 'precursor': (s['precursor'] or {}).get('mz'), 'charge': (s['precursor'] or {}).get('charge')}
                    for s in read_mzml(filepath) for terms in [{cv.get('accession') for cv in s['element'].iter()}])
     else:
-        spectra = read_spectrum_text(filepath)
+        # flexAnalysis writes a LIFT spectrum to a text file named for the precursor the operator set (HMO-2-LIFT2162.txt, 1135.4500.LIFT.txt), the only
+        # precursor such an export holds; without it its fragments would read as a survey scan. Such a name carries fewer decimals than Bruker's own
+        # LIFT folders, so the precursor is as nominal as the name is
+        lift = re.search(r'(?i)(?:^|[^A-Za-z])LIFT[_.-]?(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)[_.-]?LIFT(?![A-Za-z\d])', name)
+        spectra = (dict(s, ms_level = 2, precursor = float(lift.group(1) or lift.group(2))) for s in read_spectrum_text(filepath)) if lift else read_spectrum_text(filepath)
     rows, names, polarities, ms1_mzs, ms1_ints, detected_mode = [], [], [], [], [], None
     for n, s in enumerate(spectra, start = 1):
         detected_mode = detected_mode or {'+': 'positive', '-': 'negative'}.get(s['polarity'])
@@ -3657,8 +3662,8 @@ def candidate_crumbs_settings(comp, charge, adducts, modification, mass_tag, sam
     # fragments without it hardly show (a monosulfated disaccharide gives B1 and C1, or Y1 and Z1, never the four annotations crumbs_thresh asks for),
     # and the intact precursor loses small neutrals instead (ketene and C2H4O2 of a reduced HexNAc, water, CO2 of a sialic acid). It loses SO3 (HPO3)
     # only if another acidic group can take the charge (a sialic acid, a further sulfate), so a monosulfated [M-H]- does not (a hexose oligomer read as
-    # sulfated core 2, 667, explained its 1% peak at M - 80 so)
-    fixed_charge = charge < 0 and any(comp.get(k, 0) for k in ('S', 'P'))
+    # sulfated core 2, 667, explained its 1% peak at M - 80 so). A phosphorylcholine's phosphodiester does the same, and its own loss is trimethylamine
+    fixed_charge = charge < 0 and any(comp.get(k, 0) for k in ('S', 'P', 'PCho'))
     return dict(simplify = False, charge = charge, disable_global_mods = (not adducts or charge < 0) and not fixed_charge, disable_X_cross_rings = True,
                 disable_A_cross_rings = charge > 0, max_cleavages = 2, mass_tag = crumbs_mass_dict.get((modification, sample_prep), 0) + (mass_tag or 0) + offset,
                 sample_prep = sample_prep, sialic_derivatization = sialic_derivatization, mass_threshold_ppm = fragment_ppm, metal_cations = precursor_metals(adducts)), fixed_charge
@@ -4151,8 +4156,8 @@ def assign_annotation_scores_pooled(df_in, multiplier, mass_tag, mass_tolerance,
                             continue
                         # A fixed-charge candidate's intact-precursor losses and inorganic ions (HSO4-, SO3-) name no composition (any glycan of that mass
                         # loses water or ketene), so they are kept apart from the score that ranks a spectrum's compositions; stacked on a cleavage, they
-                        # do not count
-                        if fixed_charge and any(a.startswith(('M_', 'I_')) for a in ant):
+                        # do not count. A trimethylamine loss is no such loss: only a glycan carrying a phosphorylcholine gives one
+                        if fixed_charge and any(a.startswith(('M_', 'I_')) and 'NMe3' not in a for a in ant):
                             if key is None and all(a.startswith(('M_', 'I_')) for a in ant) and (spare_acid or not {'M_SO4', 'M_PO4'} & set(ant)):
                                 losses.add(_k)
                             continue
@@ -4834,13 +4839,10 @@ def pair_spectra(df, max_scans = 30, ppm = 10.0):
     e_scan, e_mz, e_z = electron['scan'].values, electron['m/z'].values, electron['precursor_charge'].values
     def partners(later):
         # The nearest electron-activated scan of the same precursor within max_scans after the HCD scan (later) or before it
-        found = {}
-        for i, scan, mz, z in zip(hcd.index, hcd['scan'].values, hcd['m/z'].values, hcd['precursor_charge'].values):
-            if later:
-                window = range(np.searchsorted(e_scan, scan), np.searchsorted(e_scan, scan + max_scans))
-            else:
-                window = reversed(range(np.searchsorted(e_scan, scan - max_scans), np.searchsorted(e_scan, scan)))
-            for j in window:
+        found, scans = {}, hcd['scan'].values
+        starts, ends = (np.searchsorted(e_scan, scans + reach).tolist() for reach in ((0, max_scans) if later else (-max_scans, 0)))
+        for i, start, end, mz, z in zip(hcd.index, starts, ends, hcd['m/z'].values, hcd['precursor_charge'].values):
+            for j in range(start, end) if later else reversed(range(start, end)):
                 if abs(e_mz[j] - mz) <= mz * ppm * 1e-6 and e_z[j] == z:
                     found[i] = electron.index[j]
                     break
@@ -4892,35 +4894,48 @@ def consensus_spectra(df, ppm = 10.0, gap = 1.0, tolerance = 20.0):
 
     def averaged(spectra):
         parts, scale = [], []
-        for k, s in enumerate(spectra):
-            a = np.array([(m, i) for m, i in s.items() if i > 0], dtype = float).reshape(-1, 2)
-            if len(a):
-                scale.append(a[:, 1].max())
-                parts.append(np.column_stack([a[:, 0], a[:, 1] / scale[-1], np.full(len(a), k)]))
+        for k, (m, w) in enumerate(spectra):
+            m, w = m[w > 0].astype(float), w[w > 0].astype(float)
+            if len(m):
+                scale.append(w.max())
+                parts.append((m, w / scale[-1], np.full(len(m), k)))
         if not parts:
-            return {}
-        arr = np.concatenate(parts)
-        arr = arr[np.argsort(arr[:, 0], kind = 'stable')]
-        # (the peaks as lists, read one by one; numpy sums fewer than 8 values in order, so a group that small is summed here as numpy sums it)
-        mz, w, spectrum = arr[:, 0].tolist(), arr[:, 1].tolist(), arr[:, 2].tolist()
-        mean_scale, n = np.mean(scale), len(spectra)
-        out, i, size = {}, 0, len(mz)
-        while i < size:
-            j, seen, limit = i + 1, {spectrum[i]}, mz[i] * tolerance * 1e-6
-            while j < size and mz[j] - mz[i] <= limit and spectrum[j] not in seen:
+            return np.zeros(0), np.zeros(0)
+        mz, w, spectrum = (np.concatenate(column) for column in zip(*parts))
+        order = np.argsort(mz, kind = 'stable')
+        mz, w, spectrum = mz[order], w[order], spectrum[order]
+        limit = mz * tolerance * 1e-6
+        # A peak further than the tolerance from the one before it starts a new group; between two such peaks all are one group where they are of different spectra
+        # and within the tolerance of the first, else they are read one by one
+        new = np.append(True, np.diff(mz) > limit[:-1])
+        starts, stretch = np.flatnonzero(new), np.cumsum(new) - 1
+        ends = np.append(starts[1:], len(mz))
+        held = np.sort(stretch * len(spectra) + spectrum)
+        apart = mz[ends - 1] - mz[starts] > limit[starts]
+        apart[held[1:][held[1:] == held[:-1]] // len(spectra)] = True
+        for i, end in zip(starts[apart].tolist(), ends[apart].tolist()):
+            seen, first = {spectrum[i]}, i
+            for j in range(i + 1, end):
+                if mz[j] - mz[first] > limit[first] or spectrum[j] in seen:
+                    new[j], seen, first = True, set(), j
                 seen.add(spectrum[j])
-                j += 1
-            if j - i < 8:
-                weight, weighted = w[i], mz[i] * w[i]
-                for k in range(i + 1, j):
-                    weight += w[k]
-                    weighted += mz[k] * w[k]
-                out[float(weighted / weight)] = float(weight / n * mean_scale)
-            else:
-                ws = arr[i:j, 1]
-                out[float((arr[i:j, 0] * ws).sum() / ws.sum())] = float(ws.sum() / n * mean_scale)
-            i = j
-        return out
+        starts, group = np.flatnonzero(new), np.cumsum(new) - 1
+        weight, weighted = np.bincount(group, w), np.bincount(group, mz * w)
+        # (numpy sums 8 values or more in another order than one by one)
+        for g in np.flatnonzero(np.bincount(group) >= 8).tolist():
+            i, j = starts[g], starts[g + 1] if g + 1 < len(starts) else len(mz)
+            weight[g], weighted[g] = w[i:j].sum(), (mz[i:j] * w[i:j]).sum()
+        return distinct(weighted / weight, weight / len(spectra) * np.mean(scale))
+
+    def as_arrays(peaks):
+        return np.fromiter(peaks.keys(), float, len(peaks)), np.fromiter(peaks.values(), float, len(peaks))
+
+    def distinct(mz, intensity):
+        # (of several peaks at one m/z the last one, as a peak dictionary holds them)
+        return (mz, intensity) if (np.diff(np.sort(mz)) > 0).all() else as_arrays(dict(zip(mz.tolist(), intensity.tolist())))
+
+    def as_peaks(mz, intensity):
+        return dict(zip(mz.tolist(), intensity.tolist()))
 
     # (positions in df and its columns as arrays and lists: taking rows of a frame with many columns, string ones among them, for every window was most of the time)
     codes = df.groupby([df[k].astype(str) for k in keys], sort = False, dropna = False).ngroup().to_numpy()
@@ -4928,42 +4943,45 @@ def consensus_spectra(df, ppm = 10.0, gap = 1.0, tolerance = 20.0):
     strongest = df['intensity'].fillna(-1.0).to_numpy(float) if 'intensity' in df else None
     scans = list(df['scan'])
     peaks = {col: list(df[col]) for col in ('peak_d', 'paired_peak_d', 'stepped_peak_d', 'peak_mz', 'peak_int', 'paired_peak_mz', 'paired_peak_int', 'stepped_peak_mz', 'stepped_peak_int') if col in df}
-    out = []
+    out, rows = [], []
     for code in range(codes.max() + 1 if len(codes) else 0):
         part = np.flatnonzero(codes == code)
         part = part[np.argsort(mz_all[part], kind = 'stable')]
-        mz, i = mz_all[part], 0
-        while i < len(mz):
-            j = int(np.searchsorted(mz, mz[i] * (1 + ppm * 1e-6), side = 'right'))
+        ends, i = np.searchsorted(mz_all[part], mz_all[part] * (1 + ppm * 1e-6), side = 'right').tolist(), 0
+        while i < len(part):
+            j = ends[i]
             # (a precursor fragmented once has no consensus)
             if j - i < 2:
                 i = j
                 continue
             near = part[i:j][np.argsort(rt_all[part[i:j]], kind = 'stable')]
             # A precursor's spectra of one elution: consecutive retention times within gap
-            for group in np.split(np.arange(len(near)), np.flatnonzero(np.diff(rt_all[near]) > gap) + 1):
-                if len(group) < 2:
+            for members in np.split(near, np.flatnonzero(np.diff(rt_all[near]) > gap) + 1):
+                if len(members) < 2:
                     continue
-                members = near[group]
-                row = dict(df.iloc[int(members[int(np.argmax(strongest[members]))]) if strongest is not None else int(members[0])].items())
-                row['m/z'], row['RT'] = float(pd.Series(mz_all[members]).median()), float(pd.Series(rt_all[members]).median())
+                rows.append(int(members[int(np.argmax(strongest[members]))]) if strongest is not None else int(members[0]))
+                row = {'m/z': float(np.nanmedian(mz_all[members])), 'RT': float(np.nanmedian(rt_all[members]))}
                 if 'peak_d' in peaks:
-                    row['peak_d'] = averaged([p if isinstance(p, dict) else {} for p in (peaks['peak_d'][k] for k in members)])
+                    row['peak_d'] = as_peaks(*averaged([as_arrays(p if isinstance(p, dict) else {}) for p in (peaks['peak_d'][k] for k in members)]))
                     for col in ('paired_peak_d', 'stepped_peak_d'):
                         if col in peaks:
                             spectra = [peaks[col][k] for k in members]
-                            row[col] = averaged(spectra) if all(isinstance(p, dict) and p for p in spectra) else np.nan
+                            row[col] = as_peaks(*averaged([as_arrays(p) for p in spectra])) if all(isinstance(p, dict) and p for p in spectra) else np.nan
                 else:
                     # (a frame of peak arrays: each average as arrays, in m/z order)
                     for pre in ('', 'paired_', 'stepped_'):
                         if f'{pre}peak_mz' in peaks:
-                            spectra = [dict(zip(m.tolist(), i.tolist())) if isinstance(m, np.ndarray) else {} for m, i in ((peaks[f'{pre}peak_mz'][k], peaks[f'{pre}peak_int'][k]) for k in members)]
-                            averages = averaged(spectra) if not pre or all(spectra) else None
-                            row[f'{pre}peak_mz'], row[f'{pre}peak_int'] = (np.nan, np.nan) if averages is None else (np.array(list(averages)), np.array(list(averages.values())))
+                            spectra = [(peaks[f'{pre}peak_mz'][k], peaks[f'{pre}peak_int'][k]) for k in members]
+                            spectra = [distinct(m, w) if isinstance(m, np.ndarray) else (np.zeros(0), np.zeros(0)) for m, w in spectra]
+                            row[f'{pre}peak_mz'], row[f'{pre}peak_int'] = averaged(spectra) if not pre or all(len(m) for m, _ in spectra) else (np.nan, np.nan)
                 row['consensus_scans'] = ';'.join(str(int(s)) if isinstance(s, (int, float, np.number)) and float(s).is_integer() else str(s) for s in (scans[k] for k in members) if s is not None and s == s)
                 out.append(row)
             i = j
-    return pd.DataFrame(out, columns = [*df.columns, 'consensus_scans']).reset_index(drop = True)
+    # (each row's other columns, those of its most intense spectrum, taken from df at once)
+    made = {col: [row[col] for row in out] for col in (out[0] if out else ())}
+    columns = [*df.columns, 'consensus_scans']
+    values = [made[col] if col in made else df[col].iloc[rows].tolist() for col in columns] if out else []
+    return pd.DataFrame(list(zip(*values)), columns = columns)
 
 
 # Scans written as collisional at a collision energy too low to fragment come from an activation cell added to the instrument (an Omnitrap, an ExD cell), which its

@@ -781,6 +781,20 @@ def test_candycrumbs_rfms_reporters():
     assert domon_costello_to_label(['I_C17H21N4O2']) == 'C_{17}H_{21}N_{4}O_{2}^{+}'
 
 
+def test_candycrumbs_phosphorylcholine_loss():
+    # A phosphorylcholine loses trimethylamine, the 59 Da loss that names a PC glycan and the most intense fragment of their negative-mode MALDI-TOF/TOF
+    # spectra; a glycan without a PC loses nothing of the kind, and neither does disable_global_mods
+    mass_tag = calculate_adduct_mass(modification_formula_dict['2AA'])
+    pc, plain = 'Man6PCho(a1-3)[Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc', 'Man(a1-3)[Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc'
+    names = lambda glycan, mass, **kwargs: {name for v in CandyCrumbs(glycan, [mass], 0.01, charge = -1, mass_tag = mass_tag, simplify = False, **kwargs).values() if v
+                                            for d in v['Domon-Costello nomenclatures'] for name in d}
+    assert names(pc, 1136.3552) == {'M_NMe3'}
+    assert not names(pc, 1136.3552, disable_global_mods = True)
+    assert not names(plain, 971.2997)
+    assert abs(get_fragment_mass(pc, 'M_NMe3', -1, mass_tag) - 1136.3552) < 1e-3
+    assert domon_costello_to_label(['M_NMe3']) == 'M - NMe_{3}'
+
+
 # Settings that take generate_atomic_frags through its paths: cross-rings, global modifications (metal cation pairs, hydrogen shifts, CO2/SO4 of acidic
 # residues), derivatization, mass tags (alditol, free reducing end, 2AB), multiply charged fragments, and positive mode's reducing-end A cross-rings
 PRECHECK_CASES = [dict(glycan = 'Neu5Ac(a2-3)Gal(b1-3)[Neu5Ac(a2-6)]GalNAc', charge = -1, max_cleavages = 3),
