@@ -2143,6 +2143,12 @@ def test_maldi_readers(tmp_path):
         (tmp_path / psd_name).write_bytes((tmp_path / 'a.xy').read_bytes())
         psd = read(tmp_path / psd_name)[0]
         assert psd['m/z'].tolist() == [1700.0] and np.allclose(np.sort(list(psd['peak_d'][0])[:4]), list(peaks), atol = 0.02), psd_name
+    # a text export named .raw, as other MALDI software writes a profile, is no Thermo file, while a zero-filled download still is one
+    (tmp_path / 'a_profile.raw').write_bytes((tmp_path / 'a.xy').read_bytes())
+    assert np.allclose(read(tmp_path / 'a_profile.raw')[1][0], read(tmp_path / 'a.xy')[1][0])
+    (tmp_path / 'cut.raw').write_bytes(bytes(4096))
+    with pytest.raises(ValueError, match = 'damaged or incomplete Thermo'):
+        load_spectra_filepath(str(tmp_path / 'cut.raw'))
     # a last column without a value, intensities in percent beside the intensities, and numbered peaks
     for name, text in (('e.txt', 'm/z\ttime\tIntens.\tSN\tComment\n1257.42\t30940\t730\t24\n1485.53\t33960\t987\t40\n'), ('f.csv', 'm/z,Intensity,Intensity (%)\n1257.42,730,74\n1485.53,987,100\n'),
                        ('g.txt', '#\tm/z\tIntens.\tSN\n1\t1257.42\t730\t24\n2\t1485.53\t987\t40\n'), ('h.txt', '# m/z intensity\n1257.42 730\n1485.53 987\n')):
@@ -3175,6 +3181,41 @@ def test_qtof_mzml(tmp_path):
     assert [m.tolist() for m in load_spectra_filepath(str(tmp_path / 'qtof.cc'), tof_peaks = 30, peak_arrays = True)['peak_mz']] == [list(p)[:30] for p in whole['peak_d']]
 
 
+def test_tof_profile(tmp_path, monkeypatch):
+    # A TOF profile as the instrument software writes it: ion counts on the digitizer grid, ragged at the top of a peak, and a lone point beside a gap. Read
+    # from mzML and mzXML it is one centroid per peak at its summed signal; the Gaussian fit of other analyzers makes several centroids of the ragged peak and
+    # reads the lone point as itself, not as the apex of a peak hidden in the gap; a survey scan keeps its most intense centroids
+    counts = [10, 149, 96, 4232, 1732, 5975, 6948, 7470, 10384, 10079, 14654, 17892, 18822, 20873, 7841, 10023, 5533, 4222, 3144, 5035, 1743, 1174, 6]
+    mzs = np.concatenate([(np.sqrt(876.2591) + 4.9e-5 * np.arange(len(counts))) ** 2, [940.8049, 940.8530, 940.8560, 940.8710]])
+    ints = np.array(counts + [11, 1, 8571, 11], dtype = float)
+    def cv(acc, value = ''):
+        return f'<cvParam cvRef="MS" accession="{acc}" name="" value="{value}"/>'
+    def mzml(analyzer, level = 2):
+        arrays = ''.join(f'<binaryDataArray encodedLength="0">{cv("MS:1000523")}{cv("MS:1000576")}{cv(acc)}<binary>{base64.b64encode(values.astype("<f8").tobytes()).decode()}'
+                         f'</binary></binaryDataArray>' for acc, values in (('MS:1000514', mzs), ('MS:1000515', ints)))
+        path = tmp_path / f'{analyzer[3:]}_{level}.mzML'
+        path.write_text('<?xml version="1.0" encoding="utf-8"?><mzML xmlns="http://psi.hupo.org/ms/mzml" version="1.1.0"><instrumentConfigurationList count="1">'
+                        f'<instrumentConfiguration id="IC1"><componentList count="1"><analyzer order="2">{cv(analyzer)}</analyzer></componentList></instrumentConfiguration>'
+                        f'</instrumentConfigurationList><run id="r"><spectrumList count="1"><spectrum index="0" id="scan=1" defaultArrayLength="{len(mzs)}">{cv("MS:1000511", level)}'
+                        f'{cv("MS:1000130")}{cv("MS:1000128")}<scanList count="1"><scan instrumentConfigurationRef="IC1"><cvParam cvRef="MS" accession="MS:1000016" name="" '
+                        f'value="1" unitName="minute"/></scan></scanList><binaryDataArrayList count="2">{arrays}</binaryDataArrayList></spectrum></spectrumList></run></mzML>')
+        return next(candycrunch.utils.read_mzml(str(path), centroid_levels = (1, 2)))['peaks']
+    tof = mzml('MS:1000084')
+    assert len(tof) == 4 and np.isclose(tof[0, 1], sum(counts)) and np.isclose(tof[0, 0], np.average(mzs[:len(counts)], weights = counts))
+    assert np.allclose(tof[1:], [[940.8049, 11], [940.8560, 8572], [940.8710, 11]], atol = 1e-4)
+    monkeypatch.setattr(candycrunch.utils, 'TIMS_MS1_PEAKS', 2)
+    assert np.allclose(mzml('MS:1000084', 1), tof[[0, 2]])
+    orbitrap = mzml('MS:1000484')
+    assert np.sum(np.abs(orbitrap[:, 0] - 876.3) < 0.1) > 1 and np.allclose(orbitrap[-1], [940.8560, 8571]) and orbitrap[:, 1].max() <= 2 * ints.max()
+    path = tmp_path / 'tof.mzXML'
+    path.write_text('<?xml version="1.0"?><mzXML xmlns="http://sashimi.sourceforge.net/schema_revision/mzXML_3.2"><msRun><msInstrument msInstrumentID="1">'
+                    '<msModel category="msModel" value="ZenoTOF 7600"/><msMassAnalyzer category="msMassAnalyzer" value="quadrupole"/></msInstrument>'
+                    '<scan num="1" msLevel="2" centroided="0" polarity="+" retentionTime="PT60S" msInstrumentID="1"><peaks precision="64" byteOrder="network" '
+                    f'compressionType="none" contentType="m/z-int">{base64.b64encode(np.stack([mzs, ints], axis = 1).astype(">f8").tobytes()).decode()}</peaks></scan></msRun></mzXML>')
+    scan = next(candycrunch.utils.read_mzxml(str(path), centroid_levels = (2,)))
+    assert np.allclose(scan['m/z array'], tof[:, 0]) and np.allclose(scan['intensity array'], tof[:, 1])
+
+
 def test_agilent_mgf(tmp_path):
     # An Agilent MassHunter Q-TOF run as msconvert writes its mgf (GPST000570): native IDs scanId=, no survey scans, and precursor intensities from the
     # moment DDA triggered, which are dropped; without intensities, two stretches of spectra 0.65 min apart (anomers of an unreduced N-glycan) are two clusters
@@ -3874,3 +3915,13 @@ def test_in_source_fragment_of_either_antenna():
                           index = pd.Index([1282.0, 1865.8, 1719.7], name = 'm/z'))
         notes = flag_coeluting_substructures(df, 'N')['notes'].tolist()
         assert notes[1].startswith(f'Possible in-source fragment of {parent}') and 'in-source' not in notes[2]
+
+
+def test_deuteroperacetylated_precursors():
+    # A deuteroperacetylated glycan is weighed without its sulfates (lost in the source, an O-sulfate from a site it kept free of an acetyl) and explains a
+    # precursor with none to all of its uronic acids as lactones (63.04 less each; a 2-O-sulfated iduronic acid closes none)
+    assert abs(composition_to_mass({'HexA': 2, 'HexN': 2, 'S': 2}, sample_prep = 'deuteroperacetylated') - 1232.5651) < 1e-3
+    assert abs(glycan_to_mass('GlcNS6S(a1-4)GlcA(b1-4)GlcNS(a1-4)GlcA', sample_prep = 'deuteroperacetylated') - 1187.5357) < 1e-3
+    for glycan, tag, mz, states in (('GlcNAc(a1-4)GlcA(b1-4)GlcNAc(a1-4)GlcA', 185.087366, 1412.6221, 3), ('IdoA2S(a1-4)GlcNS6S(a1-4)IdoA2S(a1-4)GlcNS6S', None, 1053.4548, 1)):
+        assert [bool(mass_check(mz - k * 63.039961, glycan, mode = 'positive', modification = None, sample_prep = 'deuteroperacetylated', mass_tag = tag,
+                                mass_tolerance = 0.05)) for k in range(4)] == [k < states for k in range(4)]

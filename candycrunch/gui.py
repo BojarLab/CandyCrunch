@@ -104,7 +104,7 @@ NAME_HINTS = {'glycan_class': {'N': r'n-?glycans?|ng|n(?![a-z0-9])', 'O': r'o-?g
                                'RFMS': r'rapi-?fluor\w*|rfms', 'InstantPC': r'instant-?pc',
                                'PA': r'pa-?label\w*|pyridylamin\w*|2-?aminopyridin\w*', 'benzyl': r'benzyl\w*|bn-?galnac|cora',
                                'glycolate+lactate': r'bleach\w*|hypochlorit\w*|ca-?clo|oxidative\w*'},
-              'sample_prep': {'permethylated': r'permethyl\w*', 'deuteropermethylated': r'deutero-?permethyl\w*', 'peracetylated': r'peracetyl\w*'}, 'lc': {'PGC': r'pgc', 'C18': r'c18', 'other': r'hilic', 'infusion': r'(?:direct-?)?infusions?|infused'}}
+              'sample_prep': {'permethylated': r'(?<!deutero-)permethyl\w*', 'deuteropermethylated': r'deutero-?permethyl\w*', 'peracetylated': r'(?<!deutero-)peracetyl\w*'}, 'lc': {'PGC': r'pgc', 'C18': r'c18', 'other': r'hilic', 'infusion': r'(?:direct-?)?infusions?|infused'}}
 BATCH_KEYS = ('intra_cat_thresh', 'top_n_isomers', 'n_jobs')
 FEATURES = '\x00features'
 GLYCAN_CLASSES = [('O-glycans', 'O'), ('N-glycans', 'N'), ('Free oligosaccharides (e.g., milk)', 'free'), ('Glycolipid glycans', 'lipid'),

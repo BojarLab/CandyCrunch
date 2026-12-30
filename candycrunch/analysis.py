@@ -79,7 +79,7 @@ mono_attributes = {
             'atoms': {'01A': [2, 3, 4, 5], '02A': [3, 4, 5], '03A': [4, 5], '15X': [1], '15A': [2, 3, 4, 5],
                       '12X': [1, 3, 4, 5], '03X': [1, 2, 3], '02X': [1, 2], 'Pen': [1, 2, 3, 4, 5]}},
     'Global': {'mass': {'H2O': -calculate_adduct_mass('H2O'), 'NH3': -17.026549, 'CH2O': -30.0106, 'CH4O': -32.026215, 'C2H2O': -42.0106, 'CO2': -43.9898,
-                        'NMe3': -59.073499, 'SO4': -79.9568, 'PO4': -79.9663, 'C3H8O4': -108.0423, 'C2H4O2': -60.0211, 'CD3OH': -35.045046, 'CH3SOH': -63.998285,
+                        'NMe3': -59.073499, 'SO4': -79.9568, 'PO4': -79.9663, 'C3H8O4': -108.0423, 'C2H4O2': -60.0211, 'CD3OH': -35.045046, 'C2HD3O2': -63.039961, 'CH3SOH': -63.998285,
                         '+Acetate': 59.013851,
                         '+Na': +22.989218, '+K': 38.963158, '+Li': 7.015454, '+H': HYDROGEN_MASS, '-H': -HYDROGEN_MASS}}
 }
@@ -277,18 +277,21 @@ derivatization_sites = {
     'peracetylated': {'Hex': (2, 3, 4, 6), 'HexNAc': (3, 4, 6), 'HexN': (2, 3, 4, 6), 'dHex': (2, 3, 4),
                       'Pen': (2, 3, 4), 'HexA': (2, 3, 4), 'Neu5Ac': (4, 7, 8, 9), 'Neu5Gc': (4, 5, 7, 8, 9),
                       'Kdn': (4, 5, 7, 8, 9)}}
-# the mass of one derivatized group; deuteropermethylation (CD3 caps) derivatizes the permethylation sites, whose count tables it shares
-DERIVATIZATION_MASSES = {'permethylated': CH2_MASS, 'deuteropermethylated': CH2_MASS + calculate_adduct_mass('D3-H3'), 'peracetylated': calculate_adduct_mass('C2H2O')}
+# the mass of one derivatized group; deuteropermethylation (CD3 caps) derivatizes the permethylation sites and deuteroperacetylation (CD3CO caps) the peracetylation
+# sites, whose count tables they share
+DERIVATIZATION_MASSES = {'permethylated': CH2_MASS, 'deuteropermethylated': CH2_MASS + calculate_adduct_mass('D3-H3'), 'peracetylated': calculate_adduct_mass('C2H2O'),
+                         'deuteroperacetylated': calculate_adduct_mass('C2H2O') + calculate_adduct_mass('D3-H3')}
+DEUTERATED_PREPS = {'deuteropermethylated': 'permethylated', 'deuteroperacetylated': 'peracetylated'}
 # Substituents of modified monosaccharides (GlcNAc6S, Neu5Ac9Ac, ...) and of compositions, with how each changes the
 # number of derivatized groups as glycowork has it (an O-sulfate takes a hydroxyl out of permethylation: -1, ...)
 SUBSTITUENTS = {s: {'mass': composition_to_mass({s: 1}) - composition_to_mass({})} | {
-    prep: round((composition_to_mass({s: 1}, sample_prep = prep) - composition_to_mass({}, sample_prep = prep) -
-                 composition_to_mass({s: 1}) + composition_to_mass({})) / deriv_mass)
-    for prep, deriv_mass in DERIVATIZATION_MASSES.items()} for s in ('S', 'P', 'Me', 'Ac', 'PCho', 'PEtN', '-H2O')}
+    prep: round((composition_to_mass({s: 1}, sample_prep = parent) - composition_to_mass({}, sample_prep = parent) -
+                 composition_to_mass({s: 1}) + composition_to_mass({})) / DERIVATIZATION_MASSES[parent])
+    for prep, parent in [(p, DEUTERATED_PREPS.get(p, p)) for p in DERIVATIZATION_MASSES]} for s in ('S', 'P', 'Me', 'Ac', 'PCho', 'PEtN', '-H2O')}
 # a sulfate on the amine of a hexosamine (GlcNS) leaves it one N-H, which permethylation caps where it would have made the amine a trimethylammonium
 SUBSTITUENTS['NS'] = {'mass': SUBSTITUENTS['S']['mass']} | {
-    prep: round((composition_to_mass({'HexN': 1, 'S': 1}, sample_prep = prep) - composition_to_mass({'HexN': 1}, sample_prep = prep) - SUBSTITUENTS['S']['mass']) / deriv_mass)
-    for prep, deriv_mass in DERIVATIZATION_MASSES.items()}
+    prep: round((composition_to_mass({'HexN': 1, 'S': 1}, sample_prep = parent) - composition_to_mass({'HexN': 1}, sample_prep = parent) - SUBSTITUENTS['S']['mass']) / DERIVATIZATION_MASSES[parent])
+    for prep, parent in [(p, DEUTERATED_PREPS.get(p, p)) for p in DERIVATIZATION_MASSES]}
 # HexN is HexNAc without the N-acetyl on C2
 mono_attributes['HexN'] = {
     'atoms': {'HexN' if f == 'HexNAc' else f: atoms for f, atoms in mono_attributes['HexNAc']['atoms'].items()},
@@ -578,7 +581,7 @@ def glycan_to_graph_monos(glycan):
         # GalfNAc) is no modified pyranose, though glycowork's composition counts it as one, and a modified inositol (Ins3PEtN) keeps only its residue
         explained = not (len(base) != 1 or comp[base[0]] != 1 or base[0] not in derivatization_sites['permethylated'] or
                          Counter(s for _, s in positions) != {k: v for k, v in comp.items() if k in SUBSTITUENTS and k != '-H2O'} or
-                         re.sub(r'((?:\d/)*\d|O)?(PCho|PEtN|Ac|Me|S|P)|\d,\dlactone|^[DL]-|-ol$|^1(Ser|Thr|Asn|Cer)$', '', modification) or
+                         re.sub(r'((?:\d/)*\d|O)?(PCho|PEtN|Ac|Me|S|P)|\d,\dlactone|^\d,\d-Anhydro-|^[DL]-|-ol$|^1(Ser|Thr|Asn|Cer)$', '', modification) or
                          re.search(r'(?<=[A-NP-Za-z])(PCho|PEtN|Ac|Me|S|P)', modification))
         core = map_to_basic(get_core(label), obfuscate_ptm = False)
         if not explained or core not in (base[0], 'Ins'):
@@ -602,7 +605,8 @@ def glycan_to_graph_monos(glycan):
                    for f in frags}
         mono_attributes[key] = {'atoms': {key if f == base else f: base_attr['atoms'][f] for f in frags}} | {
             prop: {key if f == base else f: base_attr[prop][f] + sum(SUBSTITUENTS[s][prop] for s in in_frag[f])
-                   for f in frags} for prop in ['mass', *derivatization_sites]}
+                   for f in frags} for prop in ['mass', *derivatization_sites]} | {
+            'sulfates': {key if f == base else f: sum(s in ('S', 'NS') for s in in_frag[f]) for f in frags}}
     adj_matrix = np.zeros((len(mono_mask_dic), len(mono_mask_dic)), dtype = int)
     # glycowork alternates monosaccharide (even) and linkage (odd) nodes, with edges pointing parent -> linkage -> child
     for parent, children in ggraph.succ.items():
@@ -1186,8 +1190,7 @@ def precalculate_mod_masses(all_mono_mods, all_terminal_perms, terminal_labels, 
         masses = []
         for mod in mods:
             mod_basic = map_to_basic(mod, obfuscate_ptm = False)
-            masses.append(mono_attributes[label_basic]['mass'][mod_basic] +
-                          get_derivatization_count(label_basic, mod_basic, sample_prep) * deriv_mass)
+            masses.append(mono_attributes[label_basic]['mass'][mod_basic] + get_derivatization_mass(label_basic, mod_basic, sample_prep))
         all_mono_mod_masses.append(masses)
     # a glycosidic cleavage frees the hydroxyl the bond had taken, which stays underivatized
     active_bond_masses = bond_masses | {'bond': -deriv_mass, 'no_bond': -(WATER_MASS + deriv_mass)} if deriv_mass else bond_masses
@@ -1274,15 +1277,16 @@ def preliminary_calculate_mass(mono_mods_mass, atom_mods_mass, global_mods_mass,
     return expanded.ravel().tolist()
 
 
-GLYCAN_ONLY_GLOBAL_MODS = {'CH2O', 'C2H2O', 'C2H4O2', 'C3H8O4', 'CO2', 'NMe3', 'SO4', 'PO4'}
+GLYCAN_ONLY_GLOBAL_MODS = {'CH2O', 'C2H2O', 'C2H4O2', 'C2HD3O2', 'C3H8O4', 'CO2', 'NMe3', 'SO4', 'PO4'}
 PEPTIDE_ONLY_GLOBAL_MODS = {'NH3'}
 # labels whose primary amide loses ammonia, so a glycan fragment that keeps the labeled reducing end loses NH3 like a peptide does: 2-AB Y ions of
 # positive-mode ion-trap CID show [Y - NH3]+ as strong as Y itself (Gal-GalNAc-2AB: Y1 342.17 and 325.14 at the top of the spectrum)
 AMIDE_LABELS = ('2AB',)
 AMIDE_LABEL_MASSES = [calculate_adduct_mass(modification_formula_dict[x]) for x in AMIDE_LABELS]
 ADDUCT_GLOBAL_MODS = {'+Na', '+K', '+Li', '+Acetate'}
-# the methanol only permethylated glycans lose, with its deuterated caps when deuteropermethylated
-METHANOL_LOSSES = {'permethylated': 'CH4O', 'deuteropermethylated': 'CD3OH'}
+# the methanol only permethylated glycans lose, with its deuterated caps when deuteropermethylated, and the acetic acid-d3 of deuteroperacetylated ones (a uronic
+# acid that closed a lactone in place of taking an acetyl is lighter by the same C2HD3O2)
+METHANOL_LOSSES = {'permethylated': 'CH4O', 'deuteropermethylated': 'CD3OH', 'deuteroperacetylated': 'C2HD3O2'}
 # Only small neutral losses realistically occur more than once on a single fragment; combining the
 # bulkier cross-ring losses would inflate the search space without describing real chemistry
 REPEATABLE_GLOBAL_MODS = ('H2O', 'NH3')
@@ -1422,6 +1426,9 @@ def update_global_mods(subg, global_mods, special_residues, amide_label = False)
     if all(len(v) > 1 for v in all_labels) and not (amide_label and any('reducing_end' in d for d in subg.nodes.values())):
         excluded |= PEPTIDE_ONLY_GLOBAL_MODS
     subg_global_mods = [x for x in global_mods if not (excluded & set(parse_global_mod(x)))]
+    # the lactones of a deuteroperacetylated glycan (get_initial_global_mods) are those of a fragment's own uronic acids; without one it only loses acetic acid-d3 itself
+    if 'C2HD3O2' in global_mods and not any(map_to_basic(v, obfuscate_ptm = False).startswith('HexA') and not v.startswith('IdoA2S') for v in all_labels if len(v) > 1):
+        subg_global_mods = [x for x in subg_global_mods if x is None or 'C2HD3O2' not in x or x == 'C2HD3O2']
     # residue by residue (the joined labels of Glc(a1-4)Ara contain GlcA), with every uronic acid (IdoA, GalA) as HexA and only phosphate
     # substituents (Man6P, GlcNAcOP) as P, not the P of Pen, Pse, Pyr or Prop; a derivatized carboxyl (derivatize_carboxyls) loses no CO2
     present_specials = [x for x in special_residues if any(re.search(r'(\d|O)P(?![a-z])', v) if x == 'P' else x in v or (
@@ -1586,8 +1593,7 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
     neighbor_dict = {v: set(nx_mono.predecessors(v)) | set(nx_mono.successors(v)) for v in nx_mono.nodes}
     succ_sets = {v: set(nx_mono.successors(v)) for v in nx_mono.nodes}
     deriv_mass = DERIVATIZATION_MASSES.get(sample_prep, 0)
-    full_masses = {k: mono_attributes[v]['mass'][v] + get_derivatization_count(v, v, sample_prep) * deriv_mass for k, v in
-                   node_dict_basic.items()}
+    full_masses = {k: mono_attributes[v]['mass'][v] + get_derivatization_mass(v, v, sample_prep) for k, v in node_dict_basic.items()}
     # a derivatized glycosidic cleavage loses one more group, which the lower bound has to allow for
     min_bond_mass = min(bond_masses.values()) - deriv_mass - max(W_SIDE_CHAIN_LOSSES.values())
     peptide_graph = isinstance(true_root_node, str)
@@ -1861,7 +1867,7 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
             (sum(len(succ_sets[v] & subg) for v in subg) if isinstance(subg, set) else subg.number_of_edges()) * deriv_mass if deriv_mass else 0)
         max_graph_mass = inner_mass + sum(full_masses[m] for m in terminals) + WATER_MASS * len(terminals)
         max_graph_mass += max_global_mass + max(mass_tag, 0) + PROTON_MASS + 2 * deriv_mass
-        min_terminal_mass = sum(min(mono_attributes[node_dict_basic[m]]['mass'].values()) + min_bond_mass for m in terminals)
+        min_terminal_mass = sum(min(mass + min(get_derivatization_mass(node_dict_basic[m], f, sample_prep), 0) for f, mass in mono_attributes[node_dict_basic[m]]['mass'].items()) + min_bond_mass for m in terminals)
         min_graph_mass = inner_mass + min_terminal_mass + min_global_mass
         avg_graph_mass = (min_graph_mass + max_graph_mass) / 2
         graph_mass_thresh = (max_graph_mass - min_graph_mass) / 2 + threshold
@@ -2007,6 +2013,13 @@ def generate_atomic_frags(nx_mono, global_mods, special_residues, allowed_X_clea
             # -1), and off its 2,5A ion a negative m/z; CandyCrumbs knows the masses of the fragments, not their atoms, so this stands in for a check of those
             if global_mod and mass < -sum(m for m in map(mono_attributes['Global']['mass'].get, parse_global_mod(global_mod)) if m < 0):
                 continue
+            # ... and a deuteroperacetylated fragment lacks at most one acetic acid-d3 per uronic acid of its own that can have closed a lactone, and holds metal
+            # cations beyond the precursor's charge only as salts of the carboxyls of those that closed none
+            if sample_prep == 'deuteroperacetylated' and global_mod and global_mod != 'C2HD3O2' and (
+                    (lost := (parts := parse_global_mod(global_mod)).count('C2HD3O2')) + (salts := max(sum(x in METAL_GLOBAL_MODS for x in parts) - abs(charge), 0))):
+                acids = [d['string_labels'].startswith('IdoA2S') for d in node_data.values() if map_to_basic(d['string_labels'], obfuscate_ptm = False).startswith('HexA')]
+                if lost > len(acids) - sum(acids) or lost + salts > len(acids):
+                    continue
             kept_masses.append(mass)
             kept_fragments.append(Fragment(node_data, succ, nx_mono.graph, mono_mods, [perms[k] for perms, k in zip(atom_dict_perms, option)], global_mod, terminals))
     # the fragments by their mass rounded to 5 decimals, all rounded at once
@@ -2706,6 +2719,15 @@ def get_initial_global_mods(nx_mono, charge, disable_global_mods = False, max_gl
         repeatable = [x for x in combos if x in REPEATABLE_GLOBAL_MODS or (x in METAL_GLOBAL_MODS and not peptide)]
         combos += sorted({combine_global_mods(c) for n in range(2, max_global_mods + 1)
                           for c in combinations_with_replacement(repeatable, n)})
+    if sample_prep == 'deuteroperacetylated':
+        # its sulfates left in the source, so its fragments lose none. Each uronic acid may have closed a lactone in place of taking an acetyl (a 2-O-sulfated
+        # iduronic acid closes none), which leaves a fragment, also one with a metal cation, lighter by one acetic acid-d3; one that closed none keeps a free
+        # carboxyl, which holds a further metal cation as its salt ([F+2Na-H]+). Every such state of the glycan's uronic acids, of which generate_atomic_frags
+        # keeps those a fragment's own allow
+        present_special_residues = [x for x in present_special_residues if x != 'S']
+        acids = [v.startswith('IdoA2S') for v in labels if map_to_basic(v, obfuscate_ptm = False).startswith('HexA')]
+        combos += [x for x in dict.fromkeys(combine_global_mods([c] * (1 + salts) * (c is not None) + ['C2HD3O2'] * n) for c in [None] + [x for x in combos if x in METAL_GLOBAL_MODS]
+                                            for salts in range(len(acids) + 1 if c else 1) for n in range(len(acids) - sum(acids) + 1) if n + salts <= len(acids)) if x and x not in combos]
     if hydrogen_shifts:
         combos += list(HYDROGEN_SHIFTS) + [combine_global_mods(parse_global_mod(c) + parse_global_mod(s)) for c in combos for s in HYDROGEN_SHIFTS]
     return [None] + combos, present_special_residues
@@ -2961,8 +2983,15 @@ def glycopeptide_string_to_input(gpep_string):
 
 
 def get_derivatization_count(mono_type, fragment_type, sample_prep = 'permethylated'):
-    """Returns the number of derivatized groups (methyls when (deutero)permethylated, acetyls when peracetylated) a fragment keeps"""
-    return mono_attributes.get(mono_type, {}).get('permethylated' if sample_prep == 'deuteropermethylated' else sample_prep, {}).get(fragment_type, 0)
+    """Returns the number of derivatized groups (methyls when (deutero)permethylated, acetyls when (deutero)peracetylated) a fragment keeps"""
+    return mono_attributes.get(mono_type, {}).get(DEUTERATED_PREPS.get(sample_prep, sample_prep), {}).get(fragment_type, 0)
+
+
+def get_derivatization_mass(mono_type, fragment_type, sample_prep):
+    """Returns what derivatization changes the mass of a fragment by: its derivatized groups, less the sulfates it held when deuteroperacetylated, which leave
+    such a glycan in the source (a hydroxyl that carried one stays without acetyl, the nitrogen of an N-sulfate has its acetyl)"""
+    return get_derivatization_count(mono_type, fragment_type, sample_prep) * DERIVATIZATION_MASSES.get(sample_prep, 0) - (
+        mono_attributes.get(mono_type, {}).get('sulfates', {}).get(fragment_type, 0) * SUBSTITUENTS['S']['mass'] if sample_prep == 'deuteroperacetylated' else 0)
 
 
 def _composition_parts(composition, sample_prep):
@@ -2982,8 +3011,8 @@ def _composition_parts(composition, sample_prep):
     # a substituent (S, P, Ac, ...) of a composition can sit on any residue, so a fragment can carry any number of them
     parts = mono_types + sorted(m for m in composition if m in SUBSTITUENTS and composition[m] > 0)
     deriv_mass = DERIVATIZATION_MASSES.get(sample_prep, 0)
-    return composition, mono_types, parts, {m: mono_attributes[m]['mass'][m] + get_derivatization_count(m, m, sample_prep) * deriv_mass if
-                                            m in mono_types else SUBSTITUENTS[m]['mass'] + SUBSTITUENTS[m].get(sample_prep, 0) * deriv_mass for m in parts}
+    return composition, mono_types, parts, {m: mono_attributes[m]['mass'][m] + get_derivatization_mass(m, m, sample_prep) if m in mono_types else
+                                            SUBSTITUENTS[m]['mass'] * (m != 'S' or sample_prep != 'deuteroperacetylated') + SUBSTITUENTS[m].get(sample_prep, 0) * deriv_mass for m in parts}
 
 
 def _build_composition_fragments(composition, re_bonus, sample_prep = 'underivatized',
@@ -3044,8 +3073,7 @@ def _build_composition_fragments(composition, re_bonus, sample_prep = 'underivat
             if frag_type == mono or (frag_type in A_cross_rings and disable_A_cross_rings is True):
                 continue
             if frag_type in A_cross_rings or frag_type in allowed_X:
-                frags.append((frag_mass + get_derivatization_count(mono, frag_type, sample_prep) * deriv_mass,
-                              f'{frag_type} {mono}', 1))
+                frags.append((frag_mass + get_derivatization_mass(mono, frag_type, sample_prep), f'{frag_type} {mono}', 1))
             # The A piece of a residue keeps what sits on its kept ring atoms (the 2,4A ladder of a 4-linked chain, the 0,2A ion of a 3-linked branch
             # residue with its branch), as a structure's A ions do; a composition does not say where the rest sits, so any part of it (residues,
             # substituents) rides on a piece that keeps a hydroxyl, each glycosidic bond to the piece taking a derivatizable group. Which residue is
@@ -3134,7 +3162,7 @@ def _glycan_on_peptide(composition_items, sample_prep, disable_X_cross_rings, n_
     on_peptide = codes
     if n_site:
         on_peptide = codes[codes // math.prod(n + 1 for n in counts[parts.index('HexNAc') + 1:]) % (composition['HexNAc'] + 1) > 0] if 'HexNAc' in parts else codes[:0]
-    cross = [(mass + get_derivatization_count(mono, kind, sample_prep) * deriv_mass, f'{kind} {mono}', kind) for mono in mono_types
+    cross = [(mass + get_derivatization_mass(mono, kind, sample_prep), f'{kind} {mono}', kind) for mono in mono_types
              for kind, mass in mono_attributes[mono]['mass'].items() if kind != mono]
     states = _GlycanPieces(part_sums[on_peptide], on_peptide, (('Y ', -deriv_mass), ('Z ', -(WATER_MASS + deriv_mass))), parts, counts,
                            [x[:2] for x in cross if n_site and not disable_X_cross_rings and x[2] in X_cross_rings and x[1].split(' ')[1] == 'HexNAc'])
@@ -3194,7 +3222,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
     | simplify (bool): whether to condense fragment options to the most likely; default:True
     | disable_global_mods (bool): whether to disable global modifications; default:False
     | disable_X_cross_rings (bool): whether to disable X-type cross-ring cleavages; default:None (disabled in positive mode)
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated
     | peptide_seq (string): amino acid sequence; when provided, generates glycopeptide fragments; default:None
     | glycosites (list): 0-indexed peptide positions for each glycan; inferred from sequence if None; default:None
     | glycan_class (string): 'N' or 'O', to infer glycosites; default:None (both)
@@ -3239,10 +3267,18 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
             for n in range(2, max_global_mods + 1):
                 for combo in combinations_with_replacement(repeatable, n):
                     global_mods_dict[combine_global_mods(combo)] = sum(global_mods_dict[x] for x in combo)
+        if sample_prep == 'deuteroperacetylated':
+            # as in get_initial_global_mods: one acetic acid-d3 less per uronic acid that closed a lactone, a further metal cation per one that closed none
+            acids = max(comp.get('HexA', 0) for comp in all_comps)
+            for c in [None] + [x for x in global_mods_dict if x in METAL_GLOBAL_MODS]:
+                for salts in range(acids + 1 if c else 1):
+                    for n in range(acids - salts + 1):
+                        if c or n:
+                            global_mods_dict.setdefault(combine_global_mods([c] * (1 + salts) * (c is not None) + ['C2HD3O2'] * n), (global_mods_dict[c] * (1 + salts) if c else 0) + n * global_mods_dict['C2HD3O2'])
         # per residue, as the joined labels of {'Hex': 2, 'Ac': 1} contain HexA; a sialic acid of known linkage (Neu5Ac_a2-6) too
         if any(m.split('_')[0] in ['Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn'] for comp in all_comps for m in comp):
             global_mods_dict['CO2'] = mono_attributes['Global']['mass']['CO2']
-        if any('S' in comp for comp in all_comps):
+        if any('S' in comp for comp in all_comps) and sample_prep != 'deuteroperacetylated':
             global_mods_dict['SO4'] = mono_attributes['Global']['mass']['SO4']
         if any(m == 'P' or m.endswith('P') for comp in all_comps for m in comp):
             global_mods_dict['PO4'] = mono_attributes['Global']['mass']['PO4']
@@ -3569,7 +3605,7 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
     | disable_A_cross_rings (bool or string): whether to strip out any A-type cross-rings, or 'non_reducing' for all but the A_R ions (cross-rings of the
     |                                         reducing-terminal residue) of fragments with a metal cation; default:None ('non_reducing' in positive mode for
     |                                         unreduced glycans (mass_tag 0), stripped for other positive-mode glycans)
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated
     | prior_weight (float): weighting of prior-informed scoring in simplify=True
     | glycan_class (string): "N" or "O" if relevant (only used to assign candidate sites in glycopeptides, nowhere else)
     | fragmentation_method (string): 'CID'/'HCD'/'ETD'/'ECD'/'EThcD'/'ETciD'/'EED'/'EDD'/'NETD'/'UVPD'; restricts peptide backbone ion types (not for
@@ -3606,8 +3642,8 @@ def CandyCrumbs(input_string, fragment_masses, mass_threshold = None,
     if not len(fragment_masses):
         return {}
     # Any other sample_prep would be annotated at underivatized masses
-    if sample_prep not in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated'):
-        raise ValueError(f"Unknown sample_prep {sample_prep!r}; CandyCrumbs annotates 'underivatized', 'permethylated', 'deuteropermethylated', or 'peracetylated' glycans.")
+    if sample_prep not in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', 'deuteroperacetylated'):
+        raise ValueError(f"Unknown sample_prep {sample_prep!r}; CandyCrumbs annotates 'underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', or 'deuteroperacetylated' glycans.")
     if isinstance(input_string, str) and '*' in input_string:
         # A glycopeptide string is read as its peptide, glycans, and glycosites; a last glycan without its closing asterisk names no site and gets one as in a dict without glycosites
         parts = glycopeptide_string_to_input(input_string)
@@ -4020,7 +4056,7 @@ def supporting_ions(glycan, peaks, charge = -1, candidates = (), mass_tolerance 
     | mass_tolerance (float): fragment tolerance in Da; default:0.3
     | top_n_peaks (int): how many of the most intense peaks can support a residue; default:20
     | mass_tag (float): mass of the glycan label or reducing end modification, as in CandyCrumbs; default:None (alditol)
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated
     | reference_glycans (list): known structures that define where a donor can attach; default:None (the CandyCrunch vocabulary)
     | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization, as in CandyCrumbs; the precursor mass then fixes how many sialic
     |                                          acids are a2-6 and how many a2-3/8/9, so placements and candidates with other counts are left out; default:None\n
@@ -4961,7 +4997,7 @@ def get_fragment_mass(glycan, fragment, charge = -1, mass_tag = None, sample_pre
     |                         CandyCrumbs returns (['02A_5_Alpha'], ['Y_1_Alpha', 'M_+H'], ['I_HSO4'])
     | charge (int): charge state of the fragment ion, sign sets the ion mode; default:-1
     | mass_tag (float): mass of the glycan label or reducing end modification; default:None (alditol, 2 H)
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated
     | max_cleavages (int): maximum number of allowed concurrent fragmentations; default:3
     | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization, as in CandyCrumbs; default:None\n
     | Returns:
@@ -6168,7 +6204,7 @@ def spectrum_hits(input_string, peaks, charge, mass_threshold = 0.5, mass_thresh
     | mass_threshold (float): fragment tolerance in Da, also the window of deisotoping (at most 0.05); default:0.5
     | mass_threshold_ppm (float): fragment tolerance in ppm, which then bounds the matches alone; default:None
     | mass_tag (float): mass of the glycan label or reducing end modification, as in CandyCrumbs; default:None
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
     | max_cleavages (int): maximum concurrent fragmentations per mass; default:3
     | **kwargs: passed straight to CandyCrumbs, e.g., fragmentation_method, disable_X_cross_rings, sialic_derivatization\n
     | Returns:
@@ -6212,7 +6248,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     | mass_threshold (float): maximum tolerated mass difference for fragment matching; default:None (see CandyCrumbs)
     | max_cleavages (int): maximum concurrent fragmentations per mass; default:3
     | mass_tag (float): mass of the glycan label or reducing end modification; default:None
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
     | disable_global_mods (bool): whether to disable global modifications; default:False
     | prior_weight (float): weighting of prior-informed scoring; default:1.0
     | charge (int): charge state of the precursor ion; taken from the dataframe when available; default:None

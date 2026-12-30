@@ -559,7 +559,7 @@ MIRAGE_ENDS = {'reduced': 'Reduction to alditols', 'reduced_D': 'Reduction to al
                'InstantPC': 'InstantPC label', 'aminoxyTMT': 'aminoxyTMT label',
                'GirardP': "Girard's reagent P label", 'benzyl': 'Benzyl glycosides', 'glycolate': 'Oxidative release (glycolic acid of Ser)',
                'lactate': 'Oxidative release (lactic acid of Thr)', 'custom': 'Free reducing end'}
-MIRAGE_PREPS = {'permethylated': 'Permethylation', 'deuteropermethylated': 'Permethylation (deuterated)', 'peracetylated': 'Peracetylation'}
+MIRAGE_PREPS = {'permethylated': 'Permethylation', 'deuteropermethylated': 'Permethylation (deuterated)', 'peracetylated': 'Peracetylation', 'deuteroperacetylated': 'Peracetylation (deuterated)'}
 MIRAGE_LC = {'PGC': 'Porous graphitized carbon (PGC)', 'C18': 'Reversed phase (C18)', 'infusion': 'Direct infusion (no LC)'}
 SIALIC_NAMES = {'EE': 'ethyl esterification', 'EEA': 'ethyl esterification and amidation', 'ME': 'methyl esterification', 'DMA': 'dimethylamidation',
                 ('methylamide', 'methylamide'): 'methylamidation',
@@ -667,7 +667,7 @@ def mirage_report(runs, filepath = None, features = None, settings = None, files
         ('Glycomic search', 'Glycomic Search', 'Taxonomy', next((t for t in MIRAGE_TAXA if t.lower().startswith(taxon.lower())), '') if s['taxonomy_level'] == 'Species' else ''),
         ('Glycomic search', 'Glycomic Search', 'Glycan modifications', '; '.join(
             (['Reduction'] if any(e in ('reduced', 'reduced_D') for e in ends) else []) + (['Permethylation'] if prep in ('permethylated', 'deuteropermethylated') else []) +
-            (['Acetylation'] if prep == 'peracetylated' else []))),
+            (['Acetylation'] if prep in ('peracetylated', 'deuteroperacetylated') else []))),
         ('Glycomic search', 'Glycomic Search', 'Allowed adducts', '; '.join(adducts[m] for m in modes) + (f"; {', '.join(user_adducts)}" if user_adducts else '') +
          f"; up to charge {abs(s['max_charge'])}"),
         ('Glycomic search', 'Glycomic Search', 'Loss of small molecules', 'H2O'),

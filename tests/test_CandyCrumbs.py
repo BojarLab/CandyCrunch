@@ -139,11 +139,13 @@ DERIVATIZATION_GLYCANS = ['Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Man(a1-6)]
 
 
 @pytest.mark.parametrize("glycan", DERIVATIZATION_GLYCANS)
-@pytest.mark.parametrize("sample_prep", ['underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated'])
+@pytest.mark.parametrize("sample_prep", ['underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', 'deuteroperacetylated'])
 def test_candycrumbs_precursor_matches_glycowork(glycan, sample_prep):
     # The intact ion is the sum of every residue, substituent, derivatization and reducing-end table CandyCrumbs uses
     for mass_tag, modification in ((2 * HYDROGEN_MASS, 'reduced'), (0, None)):
-        expected = glycan_to_mass(glycan, sample_prep = sample_prep, modification = modification) - PROTON_MASS
+        # (a deuteroperacetylated glycan is weighed without its sulfates, which leave in the source)
+        expected = glycan_to_mass(glycan, sample_prep = sample_prep, modification = modification) - PROTON_MASS - (
+            len(re.findall(r'(?:\d|O|N)S', glycan)) * calculate_adduct_mass('SO3') if sample_prep == 'deuteroperacetylated' else 0)
         assert abs(get_fragment_mass(glycan, 'M', charge = -1, mass_tag = mass_tag,
                                      sample_prep = sample_prep) - expected) < 1e-3
 
@@ -213,6 +215,24 @@ def test_candycrumbs_deuteropermethylated():
     assert [out[m]['Domon-Costello nomenclatures'][0] for m in masses] == [['Y_1_Alpha'], ['B_1_Alpha', 'M_CD3OH'], ['B_1_Alpha'], ['B_2_Alpha']]
     out = CandyCrumbs('GalOMe(b1-3)GalNAc', [228.18, 231.20], 0.02, charge = 1, sample_prep = 'deuteropermethylated')
     assert out[228.18]['Domon-Costello nomenclatures'][0] == ['B_1_Alpha'] and out[231.20] is None
+
+
+def test_candycrumbs_deuteroperacetylated():
+    # One-step deuterated peracetylation of heparan sulfate: CD3CO on every hydroxyl and amine, the sulfates lost in the source from the sites they kept free (an
+    # N-sulfate from an acetylated nitrogen), and each uronic acid but a 2-O-sulfated iduronic acid either a lactone (one acetic acid-d3 less) or a free carboxyl
+    # that can hold a second sodium. Peaks of the LIFT spectra of two octasaccharide standards with a para-(6-azidohexanamido)phenyl aglycone
+    out = CandyCrumbs('GlcNS(a1-4)GlcA(b1-4)GlcNS(a1-4)GlcA(b1-4)GlcNS(a1-4)GlcA(b1-4)GlcNS(a1-4)GlcA', [1084.47, 1362.72, 1583.65], mass_threshold = 0.5, charge = 1,
+                      sample_prep = 'deuteroperacetylated', mass_tag = 185.087366, simplify = False)
+    assert [out[m]['Domon-Costello nomenclatures'][0] for m in (1084.47, 1362.72, 1583.65)] == [
+        ['C_4_Alpha', 'M_+Na|2C2HD3O2'], ['B_5_Alpha', 'M_+Na|2C2HD3O2'], ['C_6_Alpha', 'M_+Na|3C2HD3O2']]
+    out = CandyCrumbs('GlcNAc(a1-4)GlcA(b1-4)GlcNS(a1-4)IdoA2S(a1-4)GlcNS(a1-4)IdoA2S(a1-4)GlcNS(a1-4)GlcA', [963.51], mass_threshold = 0.5, charge = 1,
+                      sample_prep = 'deuteroperacetylated', mass_tag = 185.087366, simplify = False)
+    assert out[963.51]['Domon-Costello nomenclatures'][0] == ['C_3_Alpha', 'M_2+Na']
+    # 2,5-anhydromannose disaccharides (nitrous acid) labeled with ethyl 4-aminobenzoate, [M+Na]+ 690.28: a lactone of GlcA2S only, a sodium salt of either
+    for glycan, lactone in (('IdoA2S(a1-4)2,5-Anhydro-Man6S', None), ('GlcA2S(b1-4)2,5-Anhydro-Man6S', [['M_+Na|C2HD3O2']])):
+        out = CandyCrumbs(glycan, [627.24, 690.28, 712.26], mass_threshold = 0.05, charge = 1, sample_prep = 'deuteroperacetylated', mass_tag = 104.054669,
+                          simplify = False)
+        assert [out[m] and out[m]['Domon-Costello nomenclatures'] for m in (627.24, 690.28, 712.26)] == [lactone, [['M_+Na']], [['M_2+Na']]]
 
 
 def test_smiles_mono_attributes_reproduce_hand_tables():

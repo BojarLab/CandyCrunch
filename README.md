@@ -47,7 +47,7 @@ If you would like to run our main inference function from the command line, you 
 <pre>
 --mode, type=string: mass spectrometry mode; options are 'negative' or 'positive'; default: 'negative' <br />
 --max_charge, type=int: maximum precursor charge to consider; default:3 <br />
---sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', and 'peracetylated'; the oxonium ions of accurate positive-mode MS2 spectra override 'underivatized' and 'permethylated'; default:'underivatized' <br />
+--sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', and 'deuteroperacetylated'; the oxonium ions of accurate positive-mode MS2 spectra override 'underivatized' and 'permethylated'; default:'underivatized' <br />
 --sialic_derivatization, type=string: linkage-specific sialic acid derivatization of underivatized samples, or of samples permethylated after it; options are 'EE' (ethyl esterification), 'EEA' (ethyl esterification and amidation), 'ME' (methyl esterification), 'DMA' (dimethylamidation), 'MA' (methylamidation of every sialic acid, which tells no linkage), 'SALSA', 'GQ' (glycoqueuing: aniline on every sialic acid, which tells no linkage; with GirardP), and 'GQ-d5' (d5-aniline on a2-6); precursor masses then tell a2-6 from a2-3/8/9 sialic acids; accurate positive-mode MS2 spectra name 'MA' and 'EEA' by themselves; default:None <br />
 --reducing_end_variants, type=string(s): other reducing ends the glycans may carry: 'free' (glycans that escaped reduction or labeling, counted for their glycan), 'ethyl_glycoside' (rows of their own), 'glycosylamine' (PA glycans whose label was not reduced, counted for their glycan), 'glycosylaminitol' (1-amino-1-deoxy-alditols of reduced N-glycans that were still glycosylamines when reduced, counted for their glycan), and/or 'free_glycosylamine' (N-glycans with a free reducing end that are still PNGase F's glycosylamines, counted for their glycan); give none of them to turn this off; default: free, plus ethyl_glycoside for lipid, glycosylamine for PA, glycosylaminitol for reduced N-glycans, and free_glycosylamine for N-glycans with a free reducing end and accurate survey scans <br />
 --adducts, type=string(s): ions that carry the charge of the precursors in place of protons, e.g., Li+ for lithium salts in the mobile phase ([M+Li]+, [M+2Li]2+, ...); the usual adducts (Na+, K+, NH4+ in positive, acetate, formate, HCO3- in negative mode; with orbitrap survey scans also Ca2+ and Mg2+, [M+Ca]2+) are always considered; default:None (Na+ for permethylated glycans in positive mode) <br />
@@ -147,7 +147,7 @@ ppm_thresh, type=float: mass tolerance in ppm, used for grouping spectra, matchi
 fragment_tolerance, type=float: fragment (MS2) mass tolerance in Da, in place of the MS2 analyzer's; default:None (by analyzer) <br />
 fragment_ppm, type=float: fragment (MS2) mass tolerance in ppm, alone or on top of fragment_tolerance; default:None (by analyzer) <br />
 crumbs_thresh, type=float: CandyCrumbs annotation score a prediction has to exceed to be kept (2 lower for files with orbitrap or timsTOF survey scans); default:3 <br />
-sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', and 'peracetylated'; the oxonium ions of accurate positive-mode MS2 spectra override 'underivatized' and 'permethylated'; default:'underivatized' <br />
+sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', and 'deuteroperacetylated'; the oxonium ions of accurate positive-mode MS2 spectra override 'underivatized' and 'permethylated'; default:'underivatized' <br />
 extra_thresh, type=float: model probability from which structures of another glycan class are allowed (e.g., N-glycans in O-glycan samples); default:0.2 <br />
 supplement, type=bool: whether to impute observed biosynthetic intermediaries from biosynthetic networks; default:True <br />
 experimental, type=bool: whether to impute missing predictions via database searches etc.; default:True <br />
@@ -254,7 +254,7 @@ simplify, type=bool: whether to select a single fragment for each mass based on 
 charge, type=int: the charge state of the precursor ion (singly-charged, doubly-charged, etc.); default:-1 <br />
 mass_tag, type=float: mass of the glycan label or reducing end modification; default:None (alditol, 2 H) <br />
 iupac, type=bool: whether to also return the fragment sequence in IUPAC-condensed nomenclature; default:False <br />
-sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', and 'peracetylated'; default:'underivatized' <br />
+sample_prep, type=string: options are 'underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', and 'deuteroperacetylated'; default:'underivatized' <br />
 glycan_class, type=string: 'N' or 'O', used to assign candidate sites in glycopeptides; default:None <br />
 fragmentation_method, type=string: 'CID', 'HCD', 'ETD', 'ECD', 'EED', 'EDD', 'NETD', 'EThcD', 'ETciD', or 'UVPD', which sets the peptide ion types of glycopeptides and the hydrogen shifts of radical fragments; default:None <br />
 sialic_derivatization, type=string or tuple: as in wrap_inference; every sialic acid then needs its linkage; default:None <br />

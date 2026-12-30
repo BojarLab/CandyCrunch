@@ -33,11 +33,11 @@ from glycowork.motif.processing import enforce_class, canonicalize_iupac, get_cl
 from glycowork.motif.annotate import get_molecular_properties
 from glycowork.motif.tokenization import (composition_to_mass as glycowork_composition_to_mass, get_ion_mzs,
                                           glycan_to_composition, PROTON_MASS, HYDROGEN_MASS, ELECTRON_MASS,
-                                          glycan_to_mass, modification_formula_dict, calculate_adduct_mass, get_formula,
+                                          glycan_to_mass as glycowork_glycan_to_mass, modification_formula_dict, calculate_adduct_mass, get_formula,
                                           mz_to_composition, structure_to_basic, mass_dict, SIALIC_KEYS,
                                           sialic_linkage_splits, resolve_sialic_linkages, _carboxyl_sites)
 from candycrunch.inference import CandyCrunchCNN, load_weights, set_num_threads, transform_mz, transform_rt
-from candycrunch.analysis import CandyCrumbs, PEPTIDE_ION_TYPES, supporting_ions, run_jobs, deisotope_ms2, precursor_metals, is_metal_cut, ranked_peaks
+from candycrunch.analysis import CandyCrumbs, PEPTIDE_ION_TYPES, DEUTERATED_PREPS, supporting_ions, run_jobs, deisotope_ms2, precursor_metals, is_metal_cut, ranked_peaks
 from candycrunch.confidence import calibrated_confidence
 # (rt_drift, acidic_count and ACIDIC_RESIDUES live in utils, which the app and the reports import without this module; scripts import them from here too)
 from candycrunch.utils import read_mzml, read_mzxml, read_mzdata, read_mgf, read_raw_scan_table, read_raw_packet, read_masshunter, read_wiff, read_baf, read_tsf, read_waters, read_flex, read_t2d, read_spectrum_text, untimed_export, centroid_ion_trap, centroid_tof, centroid_maldi, mz_order, read_glycan_database, read_transition_list, run_labels, format_composition, rt_drift, acidic_count, write_excel, ACIDIC_RESIDUES, TIMS_MS1_PEAKS, TIMS_MS2_PEAKS
@@ -119,10 +119,13 @@ def __getattr__(name):
 # Composition masses, kept across calls by the composition's monosaccharides and counts (with their types) in order, the order glycowork adds them up in,
 # and the settings: a run weighs the same compositions many times over
 _COMP_MASSES = {}
+# What the ions of a deuteroperacetylated glycan weigh less than its molecule: every sulfate, which leaves in the source (its hydroxyl stays without acetyl, the
+# nitrogen of an N-sulfate has its acetyl), and an acetic acid-d3 per uronic acid that closed a lactone in place of taking an acetyl
+SULFATE_MASS, LACTONE_MASS = calculate_adduct_mass('SO3'), calculate_adduct_mass('C2HD3O2')
 
 
 def composition_to_mass(comp, *args, **kwargs):
-    """glycowork's composition_to_mass, kept across calls"""
+    """glycowork's composition_to_mass, kept across calls; a deuteroperacetylated composition weighs what its ions do, without its sulfates (SULFATE_MASS)"""
     try:
         key = (tuple((k, v, type(v)) for k, v in comp.items()), args, tuple(kwargs.items()))
         mass = _COMP_MASSES.get(key)
@@ -132,8 +135,14 @@ def composition_to_mass(comp, *args, **kwargs):
         # (cleared when full, so a long session or batch does not grow it without end)
         if len(_COMP_MASSES) > 100000:
             _COMP_MASSES.clear()
-        mass = _COMP_MASSES[key] = glycowork_composition_to_mass(comp, *args, **kwargs)
+        mass = _COMP_MASSES[key] = glycowork_composition_to_mass(comp, *args, **kwargs) - (comp.get('S', 0) * SULFATE_MASS if kwargs.get('sample_prep') == 'deuteroperacetylated' else 0)
     return mass
+
+
+def glycan_to_mass(glycan, *args, **kwargs):
+    """glycowork's glycan_to_mass; a deuteroperacetylated glycan weighs what its ions do, without its sulfates (SULFATE_MASS)"""
+    return glycowork_glycan_to_mass(glycan, *args, **kwargs) - (glycan_to_composition(glycan).get('S', 0) * SULFATE_MASS if kwargs.get('sample_prep') == 'deuteroperacetylated' else 0)
+
 
 _trapezoid = getattr(np, 'trapezoid', None) or np.trapz
 
@@ -179,6 +188,9 @@ modification_mass_dict = {k: calculate_adduct_mass(v) for k, v in modification_f
 # fragments weigh what composition_to_mass gives the precursor; an alditol (reduced) CandyCrumbs knows by its 2 H and derivatizes itself
 crumbs_mass_dict = {(k, prep): v if prep == 'underivatized' or k == 'reduced' else composition_to_mass({}, sample_prep = prep, modification = k) - composition_to_mass({}, sample_prep = prep)
                     for k, v in modification_mass_dict.items() for prep in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated')}
+# (a deuteroperacetylated glycan holds a deuterated acetyl wherever a peracetylated one holds an acetyl: three deuterium for three hydrogen in each)
+crumbs_mass_dict |= {(k, 'deuteroperacetylated'): crumbs_mass_dict[(k, 'peracetylated')] + round((crumbs_mass_dict[(k, 'peracetylated')] - v) / calculate_adduct_mass('C2H2O')) * calculate_adduct_mass('D3-H3')
+                     for k, v in modification_mass_dict.items()}
 # Natural abundances of each element's isotopes at +0, +1, +2, ... Da, for the share of a glycan's molecules within the integrated isotope peaks
 ISOTOPE_ABUNDANCES = {'C': [0.9893, 0.0107], 'H': [0.999885, 0.000115], 'N': [0.99636, 0.00364], 'O': [0.99757, 0.00038, 0.00205],
                       'S': [0.9499, 0.0075, 0.0425, 0, 0.0001], 'P': [1.0]}
@@ -2177,7 +2189,7 @@ def extract_xic_areas(ms1, target_mzs, rt_centers, charges = None, rt_window = 1
     | weights (array-like): if given, precursors that land on the same peak (same apex and m/z) split its area in proportion to these instead of each claiming all of it; default:None
     | mz_calibration (tuple): (m/z offset, half-width) from ms1_mz_calibration; default:None (estimated from the targets)
     | glycans (list): if given, each area is divided by the share of the glycan's molecules within the summed isotope peaks (computed from its elemental formula; None entries are interpolated by mass); a composition or an element formula counts as the whole molecule, e.g., a glycopeptide as get_formula('H5N4', peptide = 'EEQYNSTYR'); default:None
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated, for the elemental formula; default:'underivatized'
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated, for the elemental formula; default:'underivatized'
     | other_charges (list): if given, per target the other charge states of its molecule whose envelopes are added if they co-elute with it (over its peak); default:None
     | mode (string): ion mode, which sets the charge carrier of other_charges; default:'negative'
     | adduct_ions (list): if given, per target the adduct ions of its molecule, as (charge, mass added to the neutral glycan, name), whose envelopes are added if they co-elute with it (over its peak); default:None
@@ -2338,7 +2350,7 @@ def extract_xic_areas(ms1, target_mzs, rt_centers, charges = None, rt_window = 1
             # (a structure without one, such as one with floating parts, has the formula of its composition)
             _FORMULAS.update({g: (props['molecular_formula'].get(g) if 'molecular_formula' in props.columns else None) or (get_formula(get_comp(g)) if get_comp(g) else None) for g in new})
         formulas = {g: _FORMULAS[g] for g in set(glycans) if isinstance(g, str) and g not in whole and _FORMULAS[g] is not None} | whole
-        unit = {'permethylated': 'CH2', 'deuteropermethylated': 'CH2', 'peracetylated': 'C2H2O'}.get(sample_prep)
+        unit = {'permethylated': 'CH2', 'deuteropermethylated': 'CH2', 'peracetylated': 'C2H2O', 'deuteroperacetylated': 'C2H2O'}.get(sample_prep)
         share = np.full(len(target_mzs), np.nan)
         for t, g in enumerate(glycans):
             if g not in formulas:
@@ -2349,11 +2361,11 @@ def extract_xic_areas(ms1, target_mzs, rt_centers, charges = None, rt_window = 1
             counts = defaultdict(int, {el: int(k or 1) for el, k in re.findall(r'([A-Z][a-z]?)(\d*)', formulas[g])})
             if unit and g not in whole:
                 comp = get_comp(g)
-                n_units = round((composition_to_mass(comp, sample_prep = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep) - composition_to_mass(comp)) / calculate_adduct_mass(unit))
+                n_units = round((composition_to_mass(comp, sample_prep = DEUTERATED_PREPS.get(sample_prep, sample_prep)) - composition_to_mass(comp)) / calculate_adduct_mass(unit))
                 for el, k in re.findall(r'([A-Z][a-z]?)(\d*)', unit):
                     counts[el] += int(k or 1) * n_units
                 # a deuterated cap is CD3 for CH3: three H of each cap are D, which adds no heavier isotope worth counting
-                if sample_prep == 'deuteropermethylated':
+                if sample_prep in DEUTERATED_PREPS:
                     counts['H'] -= 3 * n_units
             share[t] = _ISOTOPE_SHARES[(g, sample_prep, int(isotopes[t]))] = isotope_distribution(counts, isotopes[t] + 1).sum()
         known = ~np.isnan(share)
@@ -2609,7 +2621,7 @@ def mass_check(mass, glycan, mode = 'negative', modification = 'reduced', sample
    | glycan (string): glycan in IUPAC-condensed nomenclature
    | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default: 'negative'
    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
-   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
    | mass_tag (float): label mass to add when calculating possible m/z (the mass of a 'custom' label); default:None
    | double_thresh (float): mass threshold over which to consider doubly-charged ions; default:900
    | triple_thresh (float): mass threshold over which to consider triply-charged ions; default:1500
@@ -2638,6 +2650,9 @@ def mass_check(mass, glycan, mode = 'negative', modification = 'reduced', sample
                     sites = Counter(base if base == 'HexA' or i is None else SIALIC_KEYS[base][i] for base, i, _, _ in _carboxyl_sites(glycan))
                     mz = np.array([mz + composition_to_mass(c, sample_prep = sample_prep, sialic_derivatization = sialic_derivatization) - composition_to_mass(c, sample_prep = sample_prep)
                                    for c in sialic_linkage_splits(sites, sialic_derivatization = sialic_derivatization)])
+                if sample_prep == 'deuteroperacetylated':
+                    # ... and with none to all of its uronic acids as lactones (a 2-O-sulfated iduronic acid closes none)
+                    mz = np.ravel(np.subtract.outer(mz, LACTONE_MASS * np.arange(sum(base == 'HexA' for base, *_ in _carboxyl_sites(glycan)) - glycan.count('IdoA2S') + 1)))
             else:
                 mz = glycan + composition_to_mass({}, sample_prep = sample_prep,
                                                   modification = modification) - composition_to_mass({},
@@ -3790,6 +3805,12 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
                 comps_in = [split for x in comps_in for split in sialic_linkage_splits(x, sialic_derivatization = sialic_derivatization)]
             comp_masses = np.array([composition_to_mass(x, mass_value = 'monoisotopic', sample_prep = sample_prep, modification = modification,
                                                         sialic_derivatization = sialic_derivatization) + tag for x in comps_in])
+            if sample_prep == 'deuteroperacetylated':
+                # each uronic acid may have closed a lactone in place of taking an acetyl, which leaves the molecule lighter by LACTONE_MASS: a composition is a
+                # candidate in each such state (its copies, with none to all of its HexA as lactones)
+                copies = np.repeat(np.arange(len(comps_in)), [x.get('HexA', 0) + 1 for x in comps_in])
+                comp_masses = comp_masses[copies] - LACTONE_MASS * (np.arange(len(copies)) - np.searchsorted(copies, copies))
+                comps_in = [comps_in[k] for k in copies]
             if masses is not None:
                 masses[(id(pool_df), fallback)] = (comps_in, comp_masses)
         # (shifting the masses by a charge carrier or dividing them by a charge keeps their order, so one sort serves every such scenario; with masses, it and
@@ -3798,7 +3819,9 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
             by_comp_mass, comps_with_none = masses[key]
         else:
             by_comp_mass = np.argsort(comp_masses, kind = 'stable')
-            comps_with_none = [(x, pool_comp_map, pool_topo_map) for x in comps_in] + [None]
+            # (a deuteroperacetylated composition with what its lactones take off its mass, as a fourth entry)
+            comps_with_none = [(x, pool_comp_map, pool_topo_map) + ((LACTONE_MASS * round((composition_to_mass(x, mass_value = 'monoisotopic', sample_prep = sample_prep, modification = modification) + tag - m) / LACTONE_MASS),)
+                                                                    if sample_prep == 'deuteroperacetylated' else ()) for x, m in zip(comps_in, comp_masses)] + [None]
             if masses is not None:
                 masses[key] = (by_comp_mass, comps_with_none)
         # With accurate survey scans, a cross-class composition has to match the precursor m/z within ms1_ppm
@@ -4020,14 +4043,14 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
     for x, e in zip(comps_out, extra):
         matched = ([(c, x[1]) for c in x[0][0]] if x[0] else []) + [(c, z) for y, z in e for c in y[0]]
         if not matched:
-            candidate_data.append(([None], [None], [None]))
+            candidate_data.append(([None], [None], [None], [0.0]))
         else:
             # Prefer topology-level structures when available; fall back to the most common structure for that composition. With a linkage-specific
             # derivatization, compositions carry their sialic linkages, which the structure is fitted to for CandyCrumbs
-            pairs = [(s, comp, z) for (comp, pool_comp_map, pool_topo_map), z in matched for s in
+            pairs = [(s, comp, z, -sum(lactones)) for (comp, pool_comp_map, pool_topo_map, *lactones), z in matched for s in
                      pool_topo_map.get(stringify_dict(plain_composition(comp)), [pool_comp_map[stringify_dict(plain_composition(comp))]])]
-            candidate_data.append(([s if sialic_derivatization is None else fit_sialic_linkages(s, c, scoring = True) for s, c, _ in pairs], [c for _, c, _ in pairs],
-                                   [z for _, _, z in pairs]))
+            candidate_data.append(([s if sialic_derivatization is None else fit_sialic_linkages(s, c, scoring = True) for s, c, _, _ in pairs], [c for _, c, _, _ in pairs],
+                                   [z for _, _, z, _ in pairs], [o for _, _, _, o in pairs]))
     # One row per candidate, its spectrum's columns repeated (explode's rows and dtypes), made as one frame: the candidates' columns set on the caller's
     # frame, its rows repeated and three columns replaced took most of the time of one spectrum's candidates
     rep = np.repeat(np.arange(len(df_in)), [len(x[0]) for x in candidate_data])
@@ -4036,6 +4059,9 @@ def assign_candidate_structures(df_in, df_glycan_in, comp_struct_map, topo_struc
            'charge': np.array([v for x in candidate_data for v in x[2]], dtype = float),
            'cross_class': np.array([bool(x[0]) and x[0][0][0][1] is not comp_struct_map for x in comps_out], dtype = bool)[rep],
            'hexose_ladder': np.array(ladder, dtype = bool)[rep]}
+    # (re_offset: what a candidate's molecule weighs beside its composition at the run's reducing end, here by the lactones of a deuteroperacetylated glycan)
+    if sample_prep == 'deuteroperacetylated':
+        new['re_offset'] = np.array([v for x in candidate_data for v in x[3]], dtype = float)
     data = {'spec_id': df_in.index.to_numpy()[rep]}
     for c, v in df_in.items():
         data[c] = new[c] if c in new else v.array.take(rep) if pd.api.types.is_extension_array_dtype(v.dtype) else v.to_numpy()[rep]
@@ -4086,7 +4112,7 @@ def assign_annotation_scores_pooled(df_in, multiplier, mass_tag, mass_tolerance,
                                         sialic_derivatization = sialic_derivatization) + (mass_tag if mass_tag else 0) + offset
         adducts = precursor_adducts(comp_mass, mz_vals[rows], np.abs(charge_vals[rows]), adduct_list, mass_tolerance)
         crumbs_kwargs, fixed_charge = candidate_crumbs_settings(comp_map[glycan], int(multiplier * abs(row_charge)), adducts, modification, mass_tag, sample_prep,
-                                                                sialic_derivatization, fragment_ppm, offset)
+                                                                sialic_derivatization, fragment_ppm, 0 if sample_prep == 'deuteroperacetylated' else offset)
         spare_acid = acidic_count(comp_map[glycan]) > abs(row_charge)
         # Clusters of at least 20 MS2 spectra name a deisotoped pattern by its most intense peak (relabel), as their pooled noise puts a weak peak 1-3 Da
         # below most fragments, which deisotope_ms2 otherwise takes as their monoisotopic peak (10 or 40 spectra were worse)
@@ -4312,7 +4338,7 @@ def domain_filter(df_out, glycan_class, mode = 'negative', modification = 'reduc
    | glycan_class (string or list): glycan class of the run, options are "O", "N", "lipid", "free", or a list of several measured together
    | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default: 'negative'
    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
-   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
    | max_charge (int): maximum signed charge to consider for composition matching etc.; default:-3
    | mass_tolerance (float): the general mass tolerance that is used for composition matching; default:0.5
    | filter_out (set): set of monosaccharide or modification types that is used to filter out compositions (e.g., if you know there is no Pen); default:set()
@@ -4398,7 +4424,8 @@ def domain_filter(df_out, glycan_class, mode = 'negative', modification = 'reduc
     # Fragment window of the absent-sialic-acid checks: the fragment tolerance of accurate MS2 (None: fragment_ppm of each fragment), else mass_tolerance
     sia_tol = mass_tolerance if fragment_tolerance is None else (None if fragment_ppm else fragment_tolerance)
     has_sulfate = {}
-    water = {'permethylated': calculate_adduct_mass('CH4O'), 'deuteropermethylated': calculate_adduct_mass('CD3OH'), 'peracetylated': calculate_adduct_mass('C2H4O2')}.get(sample_prep, mass_dict['H2O'])
+    water = {'permethylated': calculate_adduct_mass('CH4O'), 'deuteropermethylated': calculate_adduct_mass('CD3OH'), 'peracetylated': calculate_adduct_mass('C2H4O2'),
+             'deuteroperacetylated': LACTONE_MASS}.get(sample_prep, mass_dict['H2O'])
     # Sialic acid ions as a share of the base peak per spectrum (None where the scan range starts above all of them), for accurate MS2; in negative mode
     # also as C ions (plus water), as milk oligosaccharides there show their sialylated antenna as its C ion (Neu5Ac-Hex-HexNAc 673.23) without any B1
     # (positive-mode oxonium ions are B ions: the C-ion masses only matched noise of TOF spectra)
@@ -4567,7 +4594,7 @@ def domain_filter(df_out, glycan_class, mode = 'negative', modification = 'reduc
                         cc_out = CandyCrumbs(m.replace('-ol', '').replace('1Cer', ''), peaks, mass_tolerance, simplify = False, charge = int(charge_col[k]),
                                              disable_global_mods = True, disable_X_cross_rings = True, disable_A_cross_rings = charge_col[k] > 0, max_cleavages = 2, sample_prep = sample_prep,
                                              mass_tag = crumbs_mass_dict.get((modification, sample_prep), 0) + (mass_tag or 0) + (
-                                                 df_out['re_offset'].values[k] if 're_offset' in df_out.columns else 0))
+                                                 df_out['re_offset'].values[k] if 're_offset' in df_out.columns and sample_prep != 'deuteroperacetylated' else 0))
                     except Exception:
                         cc_out = {}
                     multiply_charged = sum(bool(v) and all(abs(q) > 1 for q in v['Fragment charges']) and any(
@@ -4604,7 +4631,7 @@ def impute(df_out, pred_thresh, mode = 'negative', modification = 'reduced', sam
     | pred_thresh (float): confidence given to an imputed prediction
     | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default:'negative'
     | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
     | mass_tag (float): mass of custom reducing end tag that should be considered if relevant; default:0.0
     | glycan_class (string or list): glycan class of the run, options are "O", "N", "lipid", "free", or a list of several measured together; default:"O"
     | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization (glycowork's SIALIC_DERIVATIZATIONS); variants with a sialic acid of
@@ -4703,7 +4730,7 @@ def make_mass_dic(glycans, glycan_class, filter_out, df_use, sample_prep = 'unde
    | glycan_class (string or list): glycan class of the run, options are "O", "N", "lipid", "free", or a list of several measured together
    | filter_out (set): set of monosaccharide or modification types that is used to filter out compositions (e.g., if you know there is no Pen)
    | df_use (dataframe): sugarbase-like database of glycans with species associations etc.
-   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
    | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization (glycowork's SIALIC_DERIVATIZATIONS); a glycan is then listed under
    |                                          the mass of every way its sialic acids can be linked, with the linkages that mass decides filled in; default:None\n
    | Returns:
@@ -5147,6 +5174,11 @@ def _read_spectra_file(spectra_filepath, extract_ms1 = False, peak_arrays = Fals
         # Waters MassLynx runs are .raw folders, Thermo runs .raw files
         if os.path.isdir(spectra_filepath):
             return process_waters_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
+        # MALDI software also exports a spectrum as text under this name (<spectrum>_profile.raw): a file whose head is text alone is read as one
+        with open(spectra_filepath, 'rb') as f:
+            head = f.read(4096)
+        if head.strip() and not head.translate(None, bytes(range(32, 127)) + b'\t\r\n'):
+            return process_maldi_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, tof_peaks = tof_peaks)
         return process_raw_stack(spectra_filepath, intensity = True, extract_ms1 = extract_ms1, peak_arrays = peak_arrays)
     if ext in (".mzdata", ".xml"):
         # mzData, PSI's format before mzML (Agilent MassHunter's MzDataExport writes run.mzdata.xml); any other .xml is no spectra file
@@ -5778,7 +5810,7 @@ def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_cl
     | filter_out (set): set of monosaccharide or modification types that is used to filter out compositions (e.g., if you know there is no Pen)
     | mass_tolerance (float): the general mass tolerance (in Da) that is used for composition matching
     | mass_dic (dict): dictionary of form mass : list of glycans; generated here if None
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated
     | max_charge (int): maximum signed charge to consider for composition matching etc.; default:-3
     | glycans (list): CandyCrunch vocabulary whose structures of glycan_class join df_use in a mass_dic built here; default: the shipped vocabulary
     | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization (glycowork's SIALIC_DERIVATIZATIONS); default:None
@@ -5908,7 +5940,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
     | mass_tag (float): mass of custom reducing end tag that should be considered if relevant
     | ppm_thresh (float): ppm error threshold; the file's own robust ppm error spread can only make it stricter
     | rt_diff (float): maximum retention time difference (in minutes) for combining adduct species of one glycan
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated
     | glycan_class (string or list): glycan class of the run, options are "O", "N", "lipid", "free", or a list of several measured together
     | mass_tolerance (float): flat-Da mass tolerance used for composition matching and XIC extraction; default:0.5
     | ms1 (tuple): flat MS1 data from process_mzML_stack; if given, abundances are XIC areas; default:None
@@ -6139,7 +6171,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                 envelope = 1.0
                 if isinstance(df_out['composition'].iat[i], dict):
                     try:
-                        own = isotope_distribution(get_formula(df_out['composition'].iat[i], sample_prep = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep), 4)
+                        own = isotope_distribution(get_formula(df_out['composition'].iat[i], sample_prep = DEUTERATED_PREPS.get(sample_prep, sample_prep)), 4)
                         if on_isotope:
                             on_isotope = heights[2] < 0.8 * own[1] / own[0] * heights[1]
                         expected = own / own[0] * heights[1]
@@ -6466,7 +6498,7 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
                 def isotope_pattern(comp):
                     # relative abundances of a composition's isotope peaks M, M+1, ... from its elemental formula (None without one)
                     try:
-                        formula = get_formula(comp, sample_prep = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep)
+                        formula = get_formula(comp, sample_prep = DEUTERATED_PREPS.get(sample_prep, sample_prep))
                     except ValueError:
                         return None
                     return isotope_distribution(formula, 12)
@@ -6997,7 +7029,7 @@ def quantify_transitions(df_out, transitions, ms1, mode, modification = 'reduced
     | mode (string): ion mode, 'negative' or 'positive'
     | modification (string): the run's reducing end, as in wrap_inference; default:'reduced'
     | mass_tag (float): mass of a custom reducing-end label; default:None
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
     | mass_tolerance (float): m/z half-width of the search on survey scans that are not accurate; default:0.5
     | mz_calibration (tuple): the run's (m/z offset, half-width) from ms1_mz_calibration (df_out.attrs['ms1_calibration']); default:None
     | accurate_ms1 (bool): whether the survey scans are accurate (orbitrap, TOF); default:False
@@ -7012,7 +7044,7 @@ def quantify_transitions(df_out, transitions, ms1, mode, modification = 'reduced
     | already; names of the entries without a peak)
     """
     multiplier = -1 if mode == 'negative' else 1
-    unit = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep
+    unit = DEUTERATED_PREPS.get(sample_prep, sample_prep)
     adducts = [a for a in RUN_ADDUCTS.get() if a.endswith('+') == (mode == 'positive')]
     shift = mz_calibration[0] if mz_calibration is not None else 0.0
     window = mz_calibration[1] if accurate_ms1 and mz_calibration is not None else mass_tolerance
@@ -7160,7 +7192,7 @@ def fill_transitions(tables, transitions, filepaths, features = None, intra_cat_
     modification = modification[0] if isinstance(modification, (list, tuple)) else modification
     # ('custom' labels are described by mass_tag alone, as in wrap_inference; glycowork's mass functions only know the named modifications)
     modification = None if modification == 'custom' else modification
-    if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated') and max_charge > 0:
+    if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated', 'deuteroperacetylated') and max_charge > 0:
         adducts = ['Na+']
     context = contextvars.copy_context()
     context.run(RUN_ADDUCTS.set, tuple([adducts] if isinstance(adducts, str) else adducts or ()))
@@ -7249,7 +7281,7 @@ def flag_coeluting_substructures(df_out, glycan_class, sample_prep = 'underivati
     | :-
     | df_out (dataframe): finalized predictions (index m/z; top1_pred, RT, charge, rel_abundance)
     | glycan_class (string or list): glycan class of the run, options are "O", "N", "lipid", "free", or a list of several measured together
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
     | unreduced (bool): whether the glycans have a free reducing end, whose anomers make two peaks of one structure; default:False
     | ms1 (tuple): flat MS1 data from process_mzML_stack; with it, an in-source fragment also needs the apex and peak shape of its parent; default:None
     | mz_tolerance (float): largest m/z half-width of an isotope window; default:0.5
@@ -7791,7 +7823,7 @@ def check_maldi_settings(survey, compositions, name, rivals = None, modification
     | rivals (dict): the glycan classes the run does not look for, each with its compositions, from maldi_compositions; default:None
     | modification (string): reducing end, None for a free one or one labeled by its mass; default:None
     | mass_tag (float): mass of a custom reducing-end label; default:None
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
     | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization, as in wrap_inference; default:None
     | mode (string): ion mode, 'negative' or 'positive'; default:'positive'
     | other_mode (bool): whether the file may be of the other ion mode, as it does not state its own; default:False
@@ -7801,6 +7833,10 @@ def check_maldi_settings(survey, compositions, name, rivals = None, modification
     | Returns a dictionary of the settings that take over (modification, mass_tag, sample_prep, sialic_derivatization, and mode), and of adducts (['Na+']) if none
     | are given and the glycans are sodium adducts; empty if those given stand
     """
+    # A deuteroperacetylated run keeps its settings: the check knows no other derivatization of such glycans, and the few MS peaks of a purified oligosaccharide
+    # fit underivatized compositions by chance
+    if sample_prep == 'deuteroperacetylated':
+        return {}
     # (a taxon can have no glycans of another class)
     (_, mzs, ints, offsets), counts, rivals = survey[0], compositions[1] or compositions[0], {c: v for c, v in (rivals or {}).items() if v}
     pools = {'own': counts, 'all': dict(sum((Counter(c) for c in rivals.values()), Counter(counts))), **rivals}
@@ -7966,7 +8002,7 @@ def quantify_maldi(spectra, compositions, mode = 'positive', modification = None
     | mode (string): ion mode, 'negative' or 'positive'; default:'positive'
     | modification (string): the glycans' reducing end, as in wrap_inference (None: free); default:None
     | mass_tag (float): mass of a custom reducing-end label; default:None
-    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; default:'underivatized'
+    | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; default:'underivatized'
     | sialic_derivatization (string or tuple): linkage-specific sialic acid derivatization, as in wrap_inference; default:None
     | adducts (list): the ions that may carry the glycans' charge (e.g., ['Na+']), of which the one that finds the most is taken; default:() (positive mode: H+
     |                 or Na+; negative mode: a lost proton)
@@ -8253,7 +8289,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
    | supplement (bool): whether to impute observed biosynthetic intermediaries from biosynthetic networks; default:True
    | experimental (bool): whether to impute missing predictions via database searches etc.; default:True
    | mass_dic (dict): dictionary of form mass : list of glycans; will be generated internally
-   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; a run given as underivatized or permethylated whose accurate
+   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; a run given as underivatized or permethylated whose accurate
    |                       positive-mode MS2 spectra show the other (spectra_sample_prep) is processed as that; default:'underivatized'
    | taxonomy_level (string): taxonomy level of taxonomy_filter; default:'Class'
    | taxonomy_filter (string): only glycans of this taxon in df_use supply candidate compositions and database structures; default:'Mammalia'
@@ -8328,7 +8364,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     given = {**run_args, 'glycan_class': glycan_class}
     only = glycan_database is not None and database_mode == 'only'
     # Permethylated glycans carry no proton in positive mode: their sodium adducts are the run's own charge carrier (protonated ions are under 1% of the signal), so finalise_predictions keeps them without a protonated partner; adducts = [] opts out
-    if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated') and max_charge > 0:
+    if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated', 'deuteroperacetylated') and max_charge > 0:
         adducts = ['Na+']
     adducts = [adducts] if isinstance(adducts, str) else list(adducts or [])
     if unknown := [a for a in adducts if a not in mass_dict or not (a[-1] in '+-' or a in NEGATIVE_ADDUCTS) or a == 'H+']:
@@ -8353,9 +8389,9 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     for end in [modification] + other_ends:
         if end is not None and end not in modification_formula_dict:
             raise ValueError(f"Unknown modification {end!r}; use one of {list(modification_formula_dict)}, or 'custom' with mass_tag."
-                             + f" Derivatization of the whole glycan is sample_prep = {end!r}." * (end in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated')))
-    if sample_prep not in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated'):
-        raise ValueError(f"Unknown sample_prep {sample_prep!r}; use 'underivatized', 'permethylated', 'deuteropermethylated', or 'peracetylated'.")
+                             + f" Derivatization of the whole glycan is sample_prep = {end!r}." * (end in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', 'deuteroperacetylated')))
+    if sample_prep not in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', 'deuteroperacetylated'):
+        raise ValueError(f"Unknown sample_prep {sample_prep!r}; use 'underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', or 'deuteroperacetylated'.")
     mode = "negative" if max_charge < 0 else "positive"
     # Several glycan classes measured in one run (e.g., N- and O-glycans of one sample) are a list; a list of one class is that class
     classes = glycan_classes(glycan_class)
@@ -8718,7 +8754,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                 ms1_rts, ms1_mzs, ms1_ints, ms1_offsets = ms1
                 scans = np.clip(np.searchsorted(ms1_rts, loaded_file['RT'].values[known], side = 'right') - 1, 0, len(ms1_rts) - 1)
                 # atoms per Da of a disialylated biantennary N-glycan as the run's sample prep makes it, and its envelope per 10 Da
-                prep, envelopes = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep, {}
+                prep, envelopes = DEUTERATED_PREPS.get(sample_prep, sample_prep), {}
                 per_da = {el: int(n or 1) / composition_to_mass({'Hex': 5, 'HexNAc': 4, 'Neu5Ac': 2}, sample_prep = prep) for el, n in re.findall(r'([A-Z][a-z]?)(\d*)', get_formula({'Hex': 5, 'HexNAc': 4, 'Neu5Ac': 2}, sample_prep = prep))}
                 for i in np.flatnonzero(moves):
                     lighter, picked, below = mzs[i] - moves[i] * ISOTOPE_SPACING / z_all[i], 0.0, 0.0
@@ -8848,6 +8884,9 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # The model's structures of compositions that no database of the taxon holds, for spectra whose fragments prove a charge state at which the database
     # has no composition (assign_candidate_structures)
     vocabulary = vocabulary_maps(classes, glycans, filter_out) if sialic_derivatization is None and _pair is None and not only else None
+    if sample_prep == 'deuteroperacetylated':
+        # A sulfate keeps its site free of an acetyl, so where a glycan's sulfates sit sets what its fragments weigh: every structure of a composition is a candidate of its own
+        topo_struct_map = {**topo_struct_map, **{k: list(dict.fromkeys(v)) for k, v in df_use.groupby('comp_str')['glycan']}}
     df_out = assign_candidate_structures(df_out, df_use, common_structure_map, topo_struct_map, mass_tolerance, mode,
                                          mass_tag, modification = modification, max_charge = max_charge,
                                          sample_prep = sample_prep, cross_class = cross_class, ms1_ppm = 20 if accurate_ms1 else None,
@@ -8859,6 +8898,10 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     df_out = assign_annotation_scores_pooled(df_out, multiplier, mass_tag, mass_tolerance, modification = modification,
                                              sample_prep = sample_prep, sialic_derivatization = sialic_derivatization, n_jobs = n_jobs,
                                              fragment_tolerance = annotation_tolerance[0], fragment_ppm = annotation_tolerance[1], deisotoped = condensed.setdefault('deisotoped', {}))
+    if sample_prep == 'deuteroperacetylated':
+        # ... and the one that explains a spectrum best comes first among those of its composition, as an input keeps the score of its first row
+        first = df_out.assign(n = np.arange(len(df_out)), c = df_out['composition'].map(str)).groupby(['spec_id', 'c', 'charge', 're_offset'], dropna = False)['n'].transform('min').values
+        df_out = df_out.iloc[np.lexsort((-df_out['annotation_score'].values, first))]
     # A glycosylamine (of a PA or free glycan) or glycosylaminitol reading is checked against every candidate of its spectrum at the run's own reducing end (below): their best
     # annotation score, and their masses, against which every side-product reading is checked
     own_best = df_out.groupby('spec_id')['annotation_score'].max() if {'glycosylamine', 'glycosylaminitol', 'free glycosylamine'} & set(re_names.values()) else None
@@ -9366,7 +9409,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
             def pattern_centre(comp, mz, z, ref):
                 # mean m/z of a composition's isotope pattern (monoisotopic at mz) within the window envelope_centre sums around ref
                 try:
-                    dist = isotope_distribution(get_formula(comp, sample_prep = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep), 12)
+                    dist = isotope_distribution(get_formula(comp, sample_prep = DEUTERATED_PREPS.get(sample_prep, sample_prep)), 12)
                 except ValueError:
                     return np.nan
                 pos = mz + ISOTOPE_SPACING / z * np.arange(len(dist))
@@ -9909,7 +9952,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
    | supplement (bool): whether to impute observed biosynthetic intermediaries from biosynthetic networks; default:True
    | experimental (bool): whether to impute missing predictions via database searches etc.; default:True
    | mass_dic (dict): dictionary of form mass : list of glycans; will be generated internally
-   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated; files given as underivatized or permethylated whose first
+   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated; files given as underivatized or permethylated whose first
    |                       file's accurate positive-mode MS2 spectra show the other (spectra_sample_prep) are processed as that; default:'underivatized'
    | taxonomy_level (string): taxonomy level to filter by; default:'Class'
    | taxonomy_filter (string): which taxonomy to pull glycans for; default:'Mammalia'
@@ -9966,7 +10009,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     ms1_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors = True)
     # The charge carriers of the batch's own steps (augment_predictions, finalise_predictions) as each file's wrap_inference takes them, with the Na+ of
     # permethylated glycans in positive mode; the files get adducts as given, so that a file of the other mode drops that Na+ (wrap_inference)
-    RUN_ADDUCTS.set(('Na+',) if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated') and max_charge > 0 else tuple([adducts] if isinstance(adducts, str) else adducts or ()))
+    RUN_ADDUCTS.set(('Na+',) if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated', 'deuteroperacetylated') and max_charge > 0 else tuple([adducts] if isinstance(adducts, str) else adducts or ()))
     RUN_ANION.set(run_anion)
     inference_kwargs = dict(glycans = glycans, bin_num = bin_num, max_charge = max_charge,
                             frag_num = frag_num, modification = ends or modification, mass_tag = mass_tag, lc = lc, trap = trap,
@@ -10148,7 +10191,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         # (the files of each ion mode together, as their glycans stand at other masses)
         for file_mode in dict.fromkeys(file_modes[k] for k in surveys):
             own = [k for k in surveys if file_modes[k] == file_mode]
-            carriers = ['Na+'] if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated') and file_mode == 'positive' else [adducts] if isinstance(adducts, str) else adducts or []
+            carriers = ['Na+'] if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated', 'deuteroperacetylated') and file_mode == 'positive' else [adducts] if isinstance(adducts, str) else adducts or []
             filled.update(zip(own, add_maldi_abundances([tables[k] for k in own], [surveys[k] for k in own], own, *comps, mode = file_mode, modification = modification, mass_tag = mass_tag,
                                                         sample_prep = sample_prep, sialic_derivatization = sialic_derivatization, adducts = carriers, n_jobs = n_jobs)))
         for table in filled.values():
@@ -10644,7 +10687,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                 # With accurate survey scans the apex has to show the glycan's isotope envelope (M..M+3 of its formula, dot product >= 0.9 over the survey scans around
                 # it, as match between runs takes analytes in MaillardMorsels): the narrow window alone takes any centroid there
                 if calibration and isinstance(row['repr_composition'], dict) and envelope_dotp(ms1, theo_mzs[i], abs(int(row['repr_charge'])) or 1, apex_rt, isotope_distribution(get_formula(
-                        plain_composition(row['repr_composition']), sample_prep = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep), 4),
+                        plain_composition(row['repr_composition']), sample_prep = DEUTERATED_PREPS.get(sample_prep, sample_prep)), 4),
                         mz_calibration = calibration, ppm = max(10.0, calibration[1] / theo_mzs[i] * 1e6)) < 0.9:
                     continue
                 z = abs(int(row['repr_charge'])) or 1
@@ -10677,7 +10720,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                         continue
                     if not ((traces.std(axis = 1) > 0).all() and np.corrcoef(traces)[0, 1] >= 0.95):
                         peak = shared[1] >= 0.3 * shared[1].max()
-                        distribution = isotope_distribution(get_formula(plain_composition(row['repr_composition']), sample_prep = 'permethylated' if sample_prep == 'deuteropermethylated' else sample_prep),
+                        distribution = isotope_distribution(get_formula(plain_composition(row['repr_composition']), sample_prep = DEUTERATED_PREPS.get(sample_prep, sample_prep)),
                                                             2) if isinstance(row['repr_composition'], dict) else None
                         smoothed = np.array([np.convolve(x, np.ones(3) / 3, mode = 'same') for x in shared[1:]])
                         if (distribution is None or not (smoothed.std(axis = 1) > 0).all() or np.corrcoef(smoothed)[0, 1] < 0.97 or
@@ -11152,7 +11195,7 @@ def supplement_prediction(df_in, glycan_class, mode = 'negative', modification =
    | glycan_class (string): glycan class as string, options are "O", "N", "lipid", "free"
    | mode (string): mass spectrometry mode, either 'negative' or 'positive'; default: 'negative'
    | modification (string): chemical modification of glycans; options are reduced/reduced_D/2AA/2AB/procainamide/PA/APTS/RFMS/InstantPC/aminoxyTMT/GirardP/benzyl/glycolate/lactate or 'custom'; default:'reduced'
-   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated
+   | sample_prep (string): underivatized/permethylated/deuteropermethylated/peracetylated/deuteroperacetylated
    | mass_tag (float): mass of custom reducing end tag that should be considered if relevant; default:None\n
    | Returns:
    | :-

@@ -11,7 +11,7 @@ repo where one has cc_files/): <data_root>/cc_files, mz_maps, file_checklist.csv
 folder; without either only the test runs of tests/ are left out) and the output <data_root>/cc_training.
 
 Inputs: <cc_root>/<project>/**/<run>.cc (project = a map ID: GlycoPOST, PMC, MassIVE, ...), <maps>/df_mz_<project>[_<suffix>].csv (Mass, RT, glycan, optional
-sample columns whose names are substrings of the run names, optional reducing_end (a REDUCING_ENDS value or 'custom <tag mass>'), sialic_derivatization,
+sample columns whose names are substrings of the run names, optional reducing_end (a REDUCING_ENDS value or 'custom <tag mass>'), sample_prep, sialic_derivatization,
 trap and lc (PGC, C18, HILIC or other) and adduct (the ion carrying the charge of the row's Mass in place of protons, e.g. Li+) per row, which set them
 for a run whose rows all agree (adduct: every carrier its rows name, protonated rows left blank); charge, the row's ion charge, raises max_charge where it exceeds the default) and the checklist row of the project (mode, LC_type, trap,
 glycan_type, reducing_end, sample_prep, sialic_derivatization, mass_tag).
@@ -59,7 +59,7 @@ import pandas as pd
 BASE_DIR = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE_DIR))
 NON_SAMPLE = {'Mass', 'RT', 'glycan', 'added_db', 'removed_db', 'glycan_class', 'rt_group', 'charge', 'reducing_end', 'sialic_derivatization', 'trap', 'lc',
-              'adduct'}
+              'adduct', 'sample_prep'}
 # Class of a map by the first part of its suffix (_N_rt: N)
 SUFFIX_CLASSES = {'N': 'N', 'Nsulf': 'N', 'O': 'O', 'Osulf': 'O', 'GSL': 'lipid', 'milk': 'free', 'free': 'free'}
 LOG_COLUMNS = ['project', 'run', 'path', 'excluded', 'maps', 'glycan_class', 'rt_shift', 'rt_alignment', 'rt_anchors', 'masses_rescued', 'settings_fitted', 'status',
@@ -228,6 +228,13 @@ def convert_run(task):
         # (one polarity of a file that switches it: wrap_inference keeps the spectra of the mode max_charge asks for)
         if task['mode']:
             settings['max_charge'] = abs(settings['max_charge']) * (1 if task['mode'] == 'positive' else -1)
+        # The sample preparation of the run's map rows where a deposit holds several (permethylated runs beside underivatized ones), with its default max_charge
+        preps = task['mapping']['sample_prep'] if task['mapping'] is not None and 'sample_prep' in task['mapping'].columns else pd.Series(dtype = object)
+        if len(preps) and preps.notna().all() and preps.nunique() == 1 and preps.iloc[0] in ('underivatized', 'permethylated', 'deuteropermethylated', 'peracetylated', 'deuteroperacetylated'):
+            settings.update(sample_prep = preps.iloc[0], max_charge = (4 if preps.iloc[0] != 'underivatized' else 3) * int(np.sign(settings['max_charge'])))
+            # (a sialic acid derivatization only exists on underivatized glycans)
+            if preps.iloc[0] != 'underivatized':
+                settings.pop('sialic_derivatization', None)
         ends = task['mapping']['reducing_end'] if task['mapping'] is not None and 'reducing_end' in task['mapping'].columns else pd.Series(dtype = object)
         if len(ends) and ends.notna().all() and ends.nunique() == 1 and ends.iloc[0] in REDUCING_ENDS:
             settings['modification'] = ends.iloc[0]

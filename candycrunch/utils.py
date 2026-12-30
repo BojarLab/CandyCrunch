@@ -241,7 +241,7 @@ def centroid_gaussian(mzs, ints):
    | ints (array): profile intensities\n
    | Returns:
    | :-
-   | Returns an (n, 2) array of centroid m/z and the fitted apex intensity
+   | Returns an (n, 2) array of centroid m/z and the fitted apex intensity (the highest point itself where the fit comes out over twice its height)
    """
     x, y = np.asarray(mzs, dtype = np.float64), np.asarray(ints, dtype = np.float64)
     pos = np.arange(2, len(y) - 1)
@@ -255,6 +255,10 @@ def centroid_gaussian(mzs, ints):
         mu = (double_log * (x1 * x1 - x3 * x3) - x1 * x1 + x2 * x2) / (2 * (x2 - x1) - 2 * double_log * (x3 - x1))
         c_squared = (x2 * x2 - x1 * x1 - 2 * x2 * mu + 2 * x1 * mu) / (2 * np.log(y1 / y2))
         apex = y1 * np.exp((x1 - mu) * (x1 - mu) / (2 * c_squared))
+        # A fit over twice its highest point is no peak these points sample: a lone point beside a gap of a zero-suppressed profile fits a peak hidden in
+        # the gap, thousands of times its height, so such a maximum is its highest point
+        off = apex > 2 * y2
+    mu, apex = np.where(off, x2, mu), np.where(off, y2, apex)
     fine = np.isfinite(mu) & np.isfinite(apex)
     return np.stack([mu[fine], apex[fine]], axis = 1)
 
@@ -305,7 +309,7 @@ def read_mzml(filepath, centroid_levels = ()):
    | :-
    | filepath (string): absolute filepath to the .mzML file
    | centroid_levels (tuple): MS levels whose profile spectra are centroided (Thermo ion-trap scans as by Thermo's centroider, Bruker and Agilent ion-trap
-   |                          scans at valleys as in read_mzxml, others by a 3-point Gaussian fit at each local maximum); default:()\n
+   |                          scans at valleys as in read_mzxml, TOF spectra with centroid_tof, others by a 3-point Gaussian fit at each local maximum); default:()\n
    | Returns:
    | :-
    | Yields a dict per spectrum: element (its XML element, with the params of a referenced param group appended), ms_level (int or None),
@@ -400,6 +404,13 @@ def read_mzml(filepath, centroid_levels = ()):
             # As in read_mzxml: Bruker and Agilent ion traps resolve the isotopes of doubly charged ions, so peaks are split at valleys and only merged
             # below 0.3 m/z; on an HCT run the Gaussian fit below kept 56% of the MS2 intensity of Bruker's own line spectra within 0.1 m/z, this 94%
             peaks = centroid_ion_trap(peaks[:, 0], peaks[:, 1], min_gap = 0.3, bin_shift = False)
+        elif ms_level in centroid_levels and 'MS:1000128' in first and 'MS:1000084' in instrument:
+            # A TOF profile is ion counts on the digitizer grid, ragged at a peak's top and zero-suppressed between peaks, where the Gaussian fit below makes
+            # several centroids of one peak and fits lone points beside a gap far over their height. As for timsTOF frames, each peak is one centroid of its
+            # summed signal, as the instrument's own centroids are: EAD spectra of two isomers read so explain those of their mixtures, centroided by the
+            # instrument, at a cosine of 0.996-0.999 (0.48-0.54 with the fit), the precursor as one centroid within 5 ppm (five within 11-18 ppm). Survey
+            # scans keep their TIMS_MS1_PEAKS most intense centroids, as those read from the vendor's own files do
+            peaks = centroid_tof(peaks[:, 0], peaks[:, 1], max_peaks = TIMS_MS1_PEAKS if ms_level == 1 else None)
         elif ms_level in centroid_levels and 'MS:1000128' in first:
             peaks = centroid_gaussian(peaks[:, 0], peaks[:, 1])
         rt = first.get('MS:1000016')
@@ -490,6 +501,9 @@ def read_mzxml(filepath, centroid_levels = ()):
             # centroids 0.1-0.2 m/z apart (1040.39 and 1040.58 for one peak), so peaks are split at valleys as for Thermo, but only merged below 0.3 m/z
             elif 'filterLine' not in scan and 'ion trap' in scan['instrument']:
                 cents = centroid_ion_trap(values[0::2], values[1::2], min_gap = 0.3, bin_shift = False)
+            # (a TOF profile as in read_mzml)
+            elif 'tof' in scan['instrument'] or 'time-of-flight' in scan['instrument']:
+                cents = centroid_tof(values[0::2], values[1::2], max_peaks = TIMS_MS1_PEAKS if scan['msLevel'] == 1 else None)
             else:
                 cents = centroid_gaussian(values[0::2], values[1::2])
             scan['m/z array'], scan['intensity array'] = cents[:, 0], cents[:, 1]
