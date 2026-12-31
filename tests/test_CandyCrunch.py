@@ -1269,6 +1269,26 @@ def test_calibrated_confidence():
     assert np.isfinite(calibrated_confidence(df[['top1_pred', 'predictions', 'charge', 'composition']])[0][:3]).all()
 
 
+def test_uncalibrated_run(capsys):
+    # A Q-TOF run that reads 40 ppm low is corrected by that (Man5 is no Hex2HexNAc4S1, 12 ppm from its m/z as read), and one 5 ppm low stays as it is
+    df_use = create_struct_maps(df_glycan, ['N'], phylo_level = 'Class', phylo_filter = 'Mammalia')[1]
+    comps = [glycan_to_composition(g) for g in ('Man(a1-3)[Man(a1-3)[Man(a1-6)]Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc', *df_use['glycan'].drop_duplicates().iloc[::40])]
+    comps = list({stringify_dict(c): c for c in comps}.values())[:60]
+    theo = np.array([composition_to_mass(c, modification = 'procainamide') for c in comps]) + PROTON_MASS
+
+    def run(offset):
+        loaded = pd.DataFrame({'m/z': theo * (1 + offset * 1e-6), 'peak_d': [{300.0: 1.0, 441.27: 2.0, 700.3: 0.5}] * len(theo), 'RT': np.linspace(5, 60, len(theo)), 'precursor_charge': 1.0})
+        loaded.attrs.update(detected_mode = 'positive', detected_ms1_trap = 'tof')
+        return candycrunch.prediction.wrap_inference('run.mzML', 'N', modification = 'procainamide', max_charge = 3, trap = 'other', return_inputs = True, _loaded = loaded)
+
+    inputs = run(-40)
+    assert '40 ppm too low' in capsys.readouterr().out
+    man5 = inputs[np.abs(inputs.index.values.astype(float) - theo[0]) < 0.01]
+    assert len(man5) and stringify_dict(comps[0]) in {stringify_dict(c) for c in man5['composition']}
+    inputs = run(-5)
+    assert 'ppm too' not in capsys.readouterr().out and np.abs(inputs.index.values.astype(float) / theo[0] - 1 + 5e-6).min() < 1e-6
+
+
 def test_precursor_refinement():
     # Three survey scans: a jittering z = 1 isotope envelope at 600.2 and a precursor at 700.2 with an unrelated weak peak 1 Da below it
     jitter, scale = [-0.02, 0.02, 0.0], [0.9, 1.0, 1.1]
@@ -1356,6 +1376,29 @@ def test_label_inputs_accurate_ms1():
     assert sorted(labelled['spec_id']) == [0, 1, 2, 3]
 
 
+def test_label_inputs_accurate_precursors():
+    # Precursors accurate without accurate survey scans (a peak list exported without them): with at least 10 labeled inputs at their row's own ion, 90% of
+    # them within ppm_tolerance of it, the run is labeled as with accurate survey scans, so an ion 0.2 m/z from a row of its composition keeps no label; it
+    # keeps one in an ion trap, and where the precursors lie 0.1 m/z off their rows
+    import training.pipeline_labels as pl
+    from glycowork.motif.tokenization import glycan_to_mass
+    glycans = ['Glc(a1-4)' * k + 'Glc' for k in range(2, 13)]
+    masses = [round(glycan_to_mass(g) + 1.007276, 4) for g in glycans]
+    rts = [10.0 + k for k in range(11)] + [10.2]
+    inputs = pd.DataFrame({'spec_id': range(12), 'RT': rts, 'intensity': 1e5, 'peak_d': [{300.0: 1.0}] * 12, 'rt_range': [(r, r) for r in rts], 'num_spectra': 3,
+                           'composition': [{'Hex': k + 1} for k in range(2, 13)] + [{'Hex': 3}], 'charge': 1, 'annotation_score': 12.0,
+                           'model_input': [np.zeros((3, 1), np.float32)] * 12, 'RT2': 0.3, 'glycan_type': 1, 'compositional_vector': [np.zeros(12)] * 12},
+                          index = pd.Index(masses + [masses[0] + 0.2], name = 'm/z'))
+    inputs.attrs.update(mode = 'positive', trap = 'other', lc = 'PGC', modification = None, mass_tag = None, sample_prep = 'underivatized', ms1_trap = None, accurate_ms1 = False)
+    mapping = pd.DataFrame({'Mass': masses, 'RT': rts[:11], 'glycan': glycans})
+    assert sorted(pl.label_inputs(inputs, mapping)[0]['spec_id']) == list(range(11))
+    inputs.attrs['trap'] = 'linear'
+    assert sorted(pl.label_inputs(inputs, mapping)[0]['spec_id']) == list(range(12))
+    inputs.attrs['trap'] = 'other'
+    inputs.index = pd.Index([m + 0.1 for m in masses] + [masses[0] + 0.3], name = 'm/z')
+    assert sorted(pl.label_inputs(inputs, mapping)[0]['spec_id']) == list(range(12))
+
+
 def test_label_inputs_adduct_ions():
     # A row with RT also labels its glycan's adduct ions as wrap_inference reads them, within the RT window and at its composition: the formate ion 0.2 min
     # from the [M-H]- row, not the one 4 min away, and not for a row whose map names its carrier (its Mass is no deprotonated ion); in positive mode [M+Na+H]2+
@@ -1379,6 +1422,16 @@ def test_label_inputs_adduct_ions():
     pos.attrs = dict(inputs.attrs, mode = 'positive')
     labelled, _ = pl.label_inputs(pos, mapping.assign(Mass = round(ions['[M+2H]2+'], 4)))
     assert labelled['spec_id'].tolist() == [0, 1]
+    # The divalent cations are read in a run with a calibration, which its inputs carry: an ion 15 ppm below [M+Ca]2+ (32 ppm below [M+K+H]2+) labels with it
+    # and not without, whatever run the process read last
+    from candycrunch.prediction import RUN_CENTER
+    calcium = get_ion_mzs(glycan_to_mass(glycan), max_charge = 2, adducts = ['Ca2+'])['[M+Ca]2+'] * (1 - 15e-6)
+    pos = pos.set_axis(pd.Index([ions['[M+2H]2+'], calcium], name = 'm/z'))
+    for carried, ambient, expected in ((1.5, None, [0, 1]), (None, 1.5, [0])):
+        pos.attrs = dict(inputs.attrs, mode = 'positive', run_center = carried)
+        RUN_CENTER.set(ambient)
+        assert pl.label_inputs(pos, mapping.assign(Mass = round(ions['[M+2H]2+'], 4)))[0]['spec_id'].tolist() == expected
+    RUN_CENTER.set(None)
 
 
 def test_label_inputs_open_rows():
@@ -1397,6 +1450,48 @@ def test_label_inputs_open_rows():
     labelled, unlabelled = pl.label_inputs(inputs, mapping)
     assert labelled['spec_id'].tolist() == [0] and len(unlabelled) == 2
     assert [r['status'] for r in labelled.attrs['map_rows']] == ['labelled', 'no_structure', 'open_row_nearer', 'no_structure']
+
+
+def test_label_inputs_open_row_ions():
+    # A row without structure also keeps the inputs at its other charge states and adduct ions: of two isomers 0.8 min apart, the second left open, the
+    # [M+Na]+ spectrum at the structured peak is labelled, and the [M+Na]+ and [M+2H]2+ spectra at the open peak are not
+    import training.pipeline_labels as pl
+    from glycowork.motif.tokenization import glycan_to_mass, get_ion_mzs
+    glycan = 'Fuc(a1-2)Gal(b1-4)Glc'
+    ions = get_ion_mzs(glycan_to_mass(glycan), max_charge = 2, adducts = ['Na+'])
+    mzs, rts = [ions['[M+H]+'], ions['[M+Na]+'], ions['[M+Na]+'], ions['[M+2H]2+']], [10.0, 10.1, 10.7, 10.7]
+    inputs = pd.DataFrame({'spec_id': range(4), 'RT': rts, 'intensity': 1e5, 'peak_d': [{300.0: 1.0}] * 4, 'rt_range': [(r, r) for r in rts], 'num_spectra': 3,
+                           'composition': [{'Hex': 2, 'dHex': 1}] * 4, 'charge': [1, 1, 1, 2], 'annotation_score': 12.0, 'model_input': [np.zeros((3, 1), np.float32)] * 4,
+                           'RT2': 0.3, 'glycan_type': 1, 'compositional_vector': [np.zeros(12)] * 4}, index = pd.Index(mzs, name = 'm/z'))
+    inputs.attrs.update(mode = 'positive', trap = 'orbitrap', lc = 'C18', modification = None, mass_tag = None, sample_prep = 'underivatized', ms1_trap = 'orbitrap', accurate_ms1 = True)
+    mapping = pd.DataFrame({'Mass': [round(ions['[M+H]+'], 4)] * 2, 'RT': [10.0, 10.8], 'glycan': [glycan, np.nan]})
+    labelled, unlabelled = pl.label_inputs(inputs, mapping)
+    assert labelled['spec_id'].tolist() == [0, 1] and labelled['glycan'].tolist() == [glycan] * 2 and unlabelled['spec_id'].tolist() == [2, 3]
+    assert [r['status'] for r in labelled.attrs['map_rows']] == ['labelled', 'no_structure']
+    # (without the open row they are the structured row's ions)
+    assert pl.label_inputs(inputs, mapping.iloc[:1])[0]['spec_id'].tolist() == [0, 1, 2, 3]
+
+
+def test_label_inputs_isobaric_rows():
+    # Two compositions of the same mass (Hex + Neu5Ac is HexNAc + Kdn) are read from one peak, and each row keeps the inputs nearer it: the [M+Na]+ spectrum
+    # on the tail of the first glycan's peak, whose fragments only pass under the second composition, is not the second glycan's 0.7 min later, and a row whose
+    # inputs all sit nearer the other composition's row says so
+    import training.pipeline_labels as pl
+    from glycowork.motif.tokenization import glycan_to_mass, get_ion_mzs
+    glycans = ['Neu5Ac(a2-3)Gal(b1-3)GalNAc', 'GlcNAc(b1-3)[Kdn(a2-6)]GalNAc']
+    comps = [{'Hex': 1, 'HexNAc': 1, 'Neu5Ac': 1}, {'HexNAc': 2, 'Kdn': 1}]
+    ions = get_ion_mzs(glycan_to_mass(glycans[0]), max_charge = 1, adducts = ['Na+'])
+    mzs, rts = [ions['[M+H]+']] * 2 + [ions['[M+Na]+']] * 2 + [ions['[M+H]+']] * 2, [30.25, 30.25, 30.4, 30.4, 31.1, 31.1]
+    inputs = pd.DataFrame({'spec_id': [0, 0, 1, 1, 2, 2], 'RT': rts, 'intensity': 1e5, 'peak_d': [{300.0: 1.0}] * 6, 'rt_range': [(r, r) for r in rts], 'num_spectra': 3,
+                           'composition': comps * 3, 'charge': 1, 'annotation_score': [12.0, 5.0, 3.0, 4.0, 5.0, 12.0], 'model_input': [np.zeros((3, 1), np.float32)] * 6,
+                           'RT2': 0.3, 'glycan_type': 1, 'compositional_vector': [np.zeros(12)] * 6}, index = pd.Index(mzs, name = 'm/z'))
+    inputs.attrs.update(mode = 'positive', trap = 'orbitrap', lc = 'C18', modification = None, mass_tag = None, sample_prep = 'underivatized', ms1_trap = 'orbitrap', accurate_ms1 = True)
+    mapping = pd.DataFrame({'Mass': [round(ions['[M+H]+'], 4)] * 2, 'RT': [30.25, 31.13], 'glycan': glycans})
+    labelled, unlabelled = pl.label_inputs(inputs, mapping)
+    assert labelled['spec_id'].tolist() == [0, 2] and labelled['glycan'].tolist() == glycans and unlabelled['spec_id'].tolist() == [1]
+    assert [r['status'] for r in labelled.attrs['map_rows']] == ['labelled', 'labelled']
+    labelled, _ = pl.label_inputs(inputs.iloc[:4], mapping)
+    assert labelled['spec_id'].tolist() == [0] and [r['status'] for r in labelled.attrs['map_rows']] == ['labelled', 'isobar_nearer']
 
 
 def test_label_inputs_precursor_only():
@@ -1687,6 +1782,22 @@ def test_run_inputs_activation_split(monkeypatch):
     assert calls == [['CID'] * 3] and 'activation' not in inputs.columns and inputs.attrs['activation'] == 'CID'
 
 
+def test_carriers_of_one_mass():
+    # [M+K]+ of a glycan with a dHex weighs what [M+Na]+ of the one with a Hex in its place does (0.02 Da): in a run of both carriers both are candidates, but for a
+    # precursor whose MS spectrum lacks the first glycan's [M+Na]+
+    comp_map, df_use, topo_map = create_struct_maps(df_glycan, ['N'], phylo_level = 'Class', phylo_filter = 'Mammalia')
+    with_dhex, with_hex = ({'Hex': 4, 'HexNAc': 2, 'dHex': 1}, {'Hex': 5, 'HexNAc': 2})
+    sodium, potassium = mass_dict['Na+'], mass_dict['K+']
+    mz = composition_to_mass(with_hex, modification = '2AB') + sodium
+    survey = lambda *peaks: (np.zeros(1), np.array([m for m, _ in peaks], dtype = np.float32), np.array([i for _, i in peaks], dtype = np.float32), np.array([0, len(peaks)]))
+    found = lambda survey: {stringify_dict(c) for c in assign_candidate_structures(pd.DataFrame({'m/z': [mz], 'peak_d': [{300.0: 1.0, 900.0: 0.5}]}), df_use, comp_map, topo_map, 0.48, 'positive', 0,
+                                                                                   modification = '2AB', max_charge = 3, adducts = ['K+', 'Na+'], survey = survey)['composition'] if isinstance(c, dict)}
+    both, partner = {stringify_dict(with_dhex), stringify_dict(with_hex)}, mz + sodium - potassium
+    assert both <= found(None) and both <= found(survey((mz, 10.0), (partner, 200.0))) and both <= found(survey((partner, 200.0)))
+    alone = found(survey((mz, 200.0), (partner, 1.0)))
+    assert stringify_dict(with_hex) in alone and stringify_dict(with_dhex) not in alone
+
+
 def test_charge_carrier_candidates():
     # A sodiated permethylated run (free reducing end, adducts Na+) with accurate survey scans (ms1_ppm): every charge is carried by Na+, so Man5 [M+2Na]2+ 801.3864 is no
     # Hex1HexNAc1Neu5Ac3 [M+Na+H]2+ (8 ppm off) and FM3 [M+2Na]2+ 684.3261 no Hex6HexNAc2dHex1P1 [M+Na+2H]3+ (0.33 Da off), the matches tried first before;
@@ -1703,6 +1814,17 @@ def test_charge_carrier_candidates():
     # Without accurate survey scans the first match within 0.5 Da stays
     out = candidates(None)
     assert 'Hex5HexNAc3P1' in {stringify_dict(c) for s, c in zip(out['spec_id'], out['composition']) if s == 2}
+    # A native O-methyl is one of a permethylated glycan's methyls: the methylated twin of a database composition weighs the same and yields to it, a methylated
+    # composition without a twin stays; deuteropermethylated, a native methyl is 3.019 lighter than the label's, and the twin keeps its own m/z
+    comps = [{'Hex': 5, 'HexNAc': 4, 'dHex': 1}, {'Hex': 5, 'HexNAc': 4, 'dHex': 1, 'Me': 1}, {'Hex': 3, 'HexNAc': 2, 'Me': 1}]
+    pool = pd.DataFrame({'comp_str': [stringify_dict(c) for c in comps], 'Composition': comps})
+    structures = dict(zip(pool['comp_str'], ['Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)Man(a1-6)]Man(b1-4)GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc',
+                                             'Gal(b1-4)GlcNAc(b1-2)Man(a1-3)[Gal(b1-4)GlcNAc(b1-2)ManOMe(a1-6)]Man(b1-4)GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc',
+                                             'Man(a1-3)[ManOMe(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc']))
+    named = lambda c, prep: {stringify_dict(x) for x in assign_candidate_structures(pd.DataFrame({'m/z': [composition_to_mass(c, sample_prep = prep) / 2 + PROTON_MASS], 'peak_d': [peaks]}),
+                                                                                    pool, structures, {}, 0.5, 'positive', 0, modification = None, sample_prep = prep, max_charge = 4, ms1_ppm = 20)['composition'] if x}
+    assert named(comps[0], 'permethylated') == {'Hex5HexNAc4dHex1'} and named(comps[2], 'permethylated') == {'Hex3HexNAc2Me1'}
+    assert named(comps[1], 'deuteropermethylated') == {'Hex5HexNAc4Me1dHex1'}
 
 
 def test_divalent_cations():
@@ -1935,6 +2057,31 @@ def test_condense_isotope_apex():
     assert np.allclose(out['m/z'], [779.470, 1100.4]) and out['num_spectra'].tolist() == [12, 3]
     assert all(300.0 not in p for p in out['peak_d'])
 
+
+def test_condense_baseline_spectra():
+    # A run that fragments the same precursor in every cycle: nine cycles of the elution among 190 of the baseline at 1.5% of the apex, whose spectra hold
+    # a background ion. The baseline stays in the cluster's count, span, and scans, and out of its pooled spectrum and the spectra it lists as pooled.
+    # Pooled as before: two tail spectra at 3% of an apex (a hundredth of its signal), 60 tail spectra in every cycle that look like their peak, and 20
+    # baseline spectra fragmented every 0.1 min
+    shape = np.array([0.2, 0.5, 0.8, 1.0, 0.9, 0.6, 0.4, 0.2, 0.1])
+    rts = np.round(np.arange(0.05, 2.04, 0.01), 2)
+    elution = (rts >= 1.0) & (rts < 1.09)
+    ints = np.full(len(rts), 1.5e4)
+    ints[elution] = 1e6 * shape
+    df = pd.DataFrame({'m/z': [876.296] * 199 + [1200.5] * 11 + [1500.7] * 69 + [1700.9] * 29,
+                       'RT': rts.tolist() + [5 + 0.01 * i for i in range(11)] + [8 + 0.01 * i for i in range(69)] + [11.5 + 0.01 * i for i in range(9)] + [10.6 + 0.1 * i for i in range(9)] + [11.6 + 0.1 * i for i in range(11)],
+                       'intensity': ints.tolist() + (1e6 * shape).tolist() + [3e4] * 2 + (1e6 * shape).tolist() + [3e4] * 60 + (1e6 * shape).tolist() + [4e4] * 20,
+                       'peak_d': [{204.087: 100.0 * i / 1e6, 366.14: 50.0 * i / 1e6} if e else {204.087: 1.5, 226.951: 30.0} for i, e in zip(ints, elution)]
+                                 + [{528.19: 100.0 * s, 690.24: 40.0 * s} for s in shape] + [{528.19: 3.0, 241.0: 1.0}] * 2
+                                 + [{657.23: 100.0 * s, 819.29: 40.0 * s} for s in shape] + [{657.23: 3.0, 819.29: 1.2}] * 60
+                                 + [{731.27: 100.0 * s, 893.32: 40.0 * s} for s in shape] + [{731.27: 1.5, 226.951: 30.0}] * 20})
+    df['scan'] = range(len(df))
+    out = condense_dataframe(df.copy()).sort_values('RT')
+    assert out['num_spectra'].tolist() == [199, 11, 69, 29] and out['rt_range'].iloc[0] == (0.05, 2.03) and len(out['member_scans'].iloc[0]) == 199
+    assert sorted(round(m, 2) for m in out['peak_d'].iloc[0]) == [204.09, 366.14] and np.allclose(out['member_rts'].iloc[0], rts[elution])
+    assert len(out['member_peaks'].iloc[0]) == 9 and len(out['member_mzs'].iloc[0]) == 199
+    assert [len(p) for p in out['member_peaks'].iloc[1:]] == [11, 69, 29] and any(abs(m - 241.0) < 0.01 for m in out['peak_d'].iloc[1])
+    assert any(abs(m - 226.951) < 0.01 for m in out['peak_d'].iloc[3])
 
 def test_centroid_gaussian():
     # Profile spectra get pymzml's 3-point Gaussian fit: a Gaussian's centre and height come back, a maximum at position 0 or 1, beside a point of no
@@ -2897,6 +3044,18 @@ def test_spectra_reducing_end():
     assert run(('light',)) == ('custom', 134.0844) and run(('light', 'heavy', 'heavy')) in (('custom', 134.0844), ('custom', 140.1045)) and run(('light', '2AA')) is None
 
 
+def test_batch_keeps_run_calibration(monkeypatch):
+    # The calibration center a file's run was read with reaches the batch's later steps, which tell a calcium ion from a potassium one by it
+
+    def run(path, **kwargs):
+        out = pd.DataFrame({'predictions': []})
+        out.attrs.update(mode = 'positive', accurate_ms1 = True, run_center = 3.9)
+        return out
+
+    monkeypatch.setattr(candycrunch.prediction, 'wrap_inference', run)
+    assert candycrunch.prediction._batch_inference_file('run.raw', None, {})[0].attrs['run_center'] == 3.9
+
+
 def test_spectra_label_masses():
     # A label without a name is told by its mass: the lighter ion of a pair a HexNAc or a core fucose apart that no unlabeled glycan explains is HexNAc and the label
     rng = np.random.default_rng(0)
@@ -2914,6 +3073,8 @@ def test_spectra_label_masses():
     # not told: the lighter ion alone, unlabeled and reduced glycans, B ions with their isotope peaks, ion-trap MS2, and too few spectra
     assert run(y(218.1056)) == run(y(0, 203.07937)) == run(y(2.01565, 146.05791, 203.07937)) == run([365.13219, 366.13554, 568.21156, 569.21491]) == []
     assert run(y(218.1056, 203.07937), trap = 'linear') == run(y(218.1056, 203.07937), n = 40) == run(y(218.1056, 203.07937), share = 0.02) == []
+    # nor two polysiloxanes that lie a Fuc apart (299.0617 and 445.1200), their isotope peaks, or two fragments of a glycan that hold Fe3+ (581.1044 and 784.1837)
+    assert run([298.0544, 444.1127]) == run([299.0549, 445.1132]) == run([580.0971, 783.1764]) == []
     # where 3% of the spectra or more hold its ions, the reducing end check takes it over as it is, and a listed label by its name
     for tag, named in ((218.1056, ('custom', 218.1056)), (219.1735, ('procainamide', None)), (690.4433, None)):
         df = pd.DataFrame({'peak_d': [{204.0867: 90.0, **({m + 1.00728: 100.0 for m in y(tag, 203.07937)} if k < 10 else {}), **{900.0 + 7 * k: 1.0}} for k in range(100)]})
@@ -3045,6 +3206,13 @@ def test_tdf_frames(tmp_path):
     df = process_tdf_stack(str(folder), intensity = True, extract_ms1 = True)
     assert len(df) == 1 and abs(df['m/z'][0] - mz(tof(1111.392))) < 1e-4 and df['precursor_charge'][0] == 2 and df['collision_energy'][0] == 40.0
     assert np.allclose(sorted(df['peak_d'][0]), [mz(tof(500.0)), mz(tof(600.0) + 1), mz(tof(700.0)), mz(tof(800.0))], rtol = 1e-6)
+    # An MRM target is typed (to one or two decimals) and moves onto the strongest survey ion from 0.05 m/z below to 0.1 above it; another one stays
+    for typed, found in ((1111.3, mz(tof(1111.392))), (1111.41, mz(tof(1111.392))), (1111.45, 1111.45), (1111.6, 1111.6)):
+        db = sqlite3.connect(folder / 'analysis.tdf')
+        db.execute('UPDATE FrameMsMsInfo SET TriggerMass = ?, PrecursorCharge = NULL', (typed,))
+        db.commit()
+        db.close()
+        assert abs(process_tdf_stack(str(folder))['m/z'][0] - found) < 1e-4
 
 
 def test_thermo_raw(tmp_path):
@@ -3888,6 +4056,32 @@ def test_library_edge_cases(tmp_path):
                          rows.iloc[[0]].assign(charge = -2, rel_abundance = 20.0).set_axis(pd.Index([520.0], name = 'm/z'))])
     combined = combine_charge_states(charges)
     assert combined.sort_values('RT')['rel_abundance'].tolist() == [120.0, 5.0] and combined.index.tolist() == sorted(combined.index)
+
+
+def test_tof_tof_precursors():
+    # A TOF/TOF instrument selects each precursor by itself: fragment-backed glycans keep their rows up to 0.7 Da off, although three others of the run read 0.06 Da
+    # low, those without that backing are cut, and other runs keep nothing beyond mass_tolerance
+    glycans = ['Man(a1-3)[Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc', 'Man(a1-3)[Man(a1-6)]Man(b1-4)GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc',
+               'Man(a1-3)Man(a1-6)[Man(a1-3)]Man(b1-4)GlcNAc(b1-4)GlcNAc', 'Man(a1-2)Man(a1-3)[Man(a1-3)[Man(a1-6)]Man(a1-6)]Man(b1-4)GlcNAc(b1-4)GlcNAc',
+               'Man(a1-2)Man(a1-3)[Man(a1-2)Man(a1-6)]Man(a1-6)[Man(a1-2)Man(a1-3)]Man(b1-4)GlcNAc(b1-4)GlcNAc']
+    rows = pd.DataFrame([{'m/z': composition_to_mass(get_comp(g), modification = 'PA') + PROTON_MASS + off, 'predictions': [(g, 0.01)], 'composition': get_comp(g), 'num_spectra': 1, 'charge': 1,
+                          'RT': 0.0, 'rel_abundance': 1.0, 'top_fragments': [300.1, 503.2], 'peak_d': {300.1: 100.0, 503.2: 50.0}, 'annotation_score': score, 'evidence': 'composition', 'adduct': None,
+                          'top1_pred': g} for g, off, score in zip(glycans, (-0.06, -0.06, -0.06, 0.18, 0.6), (12.0, 12.0, 12.0, 20.0, 20.0))]).set_index('m/z')
+    for tof_tof, score, kept in ((True, 20.0, 5), (True, 9.0, 3), (False, 20.0, 4)):
+        given = rows.assign(annotation_score = [12.0, 12.0, 12.0, score, score])
+        given.attrs['tof_tof'] = tof_tof
+        out, _ = finalise_predictions(given, False, 'positive', 'PA', None, 300, 1.0, glycan_class = 'N', mass_tolerance = 0.48)
+        assert sorted(out['top1_pred']) == sorted(glycans[:kept])
+
+
+def test_maldi_derivatized_sialic_acids():
+    # A MALDI-TOF/TOF spectrum of a tetraantennary glycan whose a2-3 Neu5Ac lost water and whose a2-6 Neu5Ac would be ethyl esters gives its composition's structure
+    peaks = {171.7: 844, 217.34: 447, 229.48: 1225, 402.37: 329, 3114.62: 882, 3115.97: 773, 3264.22: 427, 3265.41: 781, 3269.3: 699, 3271.77: 815, 3394.91: 7163, 3401.04: 1017, 3402.94: 2545,
+             3407.46: 3651, 3414.12: 1071, 3415.81: 2040, 3419.92: 929, 3421.02: 625, 3422.93: 5802, 3749.96: 370}
+    loaded = pd.DataFrame({'m/z': [3752.0], 'peak_d': [peaks], 'RT': [0.0], 'polarity': ['+']})
+    loaded.attrs.update(maldi = True, no_rt = True, detected_mode = 'positive', detected_trap = 'other')
+    out = candycrunch.prediction.wrap_inference('run.cc', 'N', modification = '2AB', max_charge = 3, trap = 'other', lc = 'other', sialic_derivatization = 'EE', adducts = ['K+', 'Na+'], _loaded = loaded)
+    assert out['composition'].tolist() == [{'Hex': 7, 'HexNAc': 6, 'Neu5Ac_a2-3': 4, 'dHex': 1}] and out['top1_pred'].iloc[0].count('Neu5Ac(a2-3)') == 4
 
 
 def test_side_product_isotope_row():

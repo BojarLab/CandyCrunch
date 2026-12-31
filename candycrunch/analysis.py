@@ -343,7 +343,7 @@ fragmentation_priors = {
 # What a linkage-specific sialic acid derivatization makes of a carboxyl, written into the residue: at C1 of a sialic acid (Neu1Et5Ac is the ethyl ester of
 # Neu5Ac, as glycowork writes its methyl ester Neu1Me5Ac), at C6 of a uronic acid (GlcA6Et)
 CARBOXYL_TOKENS = {'ethyl ester': 'Et', 'methyl ester': 'Me', 'lactone': 'lactone', 'amide': 'N', 'methylamide': 'NMe', 'dimethylamide': 'NMe2',
-                   'isopropylamide': 'NiPr', 'anilide': 'NPh', 'd5-anilide': 'NPhD5'}
+                   'isopropylamide': 'NiPr', 'anilide': 'NPh', 'd5-anilide': 'NPhD5', 'nitrophenylhydrazide': 'NPH'}
 CARBOXYL_LABELS = set()  # the residues derivatize_carboxyls made, which a composition counts like base residues
 linkage_lability = {
     ('Neu5Ac', '2-3'): 1.0, ('Neu5Ac', '2-6'): 0.3, ('Neu5Ac', '2-8'): 0.5,
@@ -1327,7 +1327,9 @@ HYDROGEN_SHIFTS = ('+H', '-H', '2+H', '2-H')
 # anions of sulfates and phosphates (negative mode; SO3- is a radical anion), and in positive mode the protonated label of a reductively aminated glycan
 # (its net reducing-end formula, glycowork's, lacks the label's oxygen), the diethylmethyleneammonium ion of procainamide's side chain, and of RapiFluor-MS's
 # urea the protonated isocyanate of its amine (C17H21N4O2+, 313.1659) and that minus diethylamine (C13H10N3O2+, 240.0768): in HCD, at 2% of the base peak
-# or more, in 18 and 17 of the 18 spectra of GPST000705 (median 18% and 34% of it), against 14 and 0 of 26,928 other positive Orbitrap spectra (0.01 Da)
+# or more, in 18 and 17 of the 18 spectra of GPST000705 (median 18% and 34% of it), against 14 and 0 of 26,928 other positive Orbitrap spectra (0.01 Da).
+# A phosphorylcholine leaves as protonated phosphocholine (184.0733) and choline (104.1070), in positive mode: at 2% of the base peak or more in 97% and 85%
+# of 197 MALDI-TOF/TOF spectra of glycans with one, against 11% and 13% of 655 and 587 of glycans without
 SMALL_IONS = {'HSO4': (calculate_adduct_mass('HSO4') + ELECTRON_MASS, 'S', 'HSO_{4}^{-}', 'HSO<sub>4</sub><sup>-</sup>'),
               'SO3': (calculate_adduct_mass('SO3') + ELECTRON_MASS, 'S', 'SO_{3}^{-\u2022}', 'SO<sub>3</sub><sup>-&bull;</sup>'),
               'H2PO4': (calculate_adduct_mass('H2PO4') + ELECTRON_MASS, 'P', 'H_{2}PO_{4}^{-}', 'H<sub>2</sub>PO<sub>4</sub><sup>-</sup>'),
@@ -1336,7 +1338,9 @@ SMALL_IONS = {'HSO4': (calculate_adduct_mass('HSO4') + ELECTRON_MASS, 'S', 'HSO_
     for label in ('2AA', '2AB', 'procainamide')} | {
     'C5H12N': (calculate_adduct_mass('C5H12N') - ELECTRON_MASS, 'procainamide', 'C_{5}H_{12}N^{+}', 'C<sub>5</sub>H<sub>12</sub>N<sup>+</sup>'),
     'C17H21N4O2': (calculate_adduct_mass('C17H21N4O2') - ELECTRON_MASS, 'RFMS', 'C_{17}H_{21}N_{4}O_{2}^{+}', 'C<sub>17</sub>H<sub>21</sub>N<sub>4</sub>O<sub>2</sub><sup>+</sup>'),
-    'C13H10N3O2': (calculate_adduct_mass('C13H10N3O2') - ELECTRON_MASS, 'RFMS', 'C_{13}H_{10}N_{3}O_{2}^{+}', 'C<sub>13</sub>H<sub>10</sub>N<sub>3</sub>O<sub>2</sub><sup>+</sup>')}
+    'C13H10N3O2': (calculate_adduct_mass('C13H10N3O2') - ELECTRON_MASS, 'RFMS', 'C_{13}H_{10}N_{3}O_{2}^{+}', 'C<sub>13</sub>H<sub>10</sub>N<sub>3</sub>O<sub>2</sub><sup>+</sup>'),
+    'C5H15NO4P': (calculate_adduct_mass('C5H15NO4P') - ELECTRON_MASS, 'PCho', 'C_{5}H_{15}NO_{4}P^{+}', 'C<sub>5</sub>H<sub>15</sub>NO<sub>4</sub>P<sup>+</sup>'),
+    'C5H14NO': (calculate_adduct_mass('C5H14NO') - ELECTRON_MASS, 'PCho', 'C_{5}H_{14}NO^{+}', 'C<sub>5</sub>H<sub>14</sub>NO<sup>+</sup>')}
 # Ions of the open chain a reductive amination label makes of the reducing-end residue, in negative mode, where the label holds the charge: the label with
 # carbons C1 to Ck of that residue (^{0,k}X_0, a bond of the chain cleaved), as such or after losing water, hydrogen and, from a HexNAc, acetamide or acetic
 # acid, as {name: (k, HexNAc only)}, the losses written in the name. These are the ones 2AB N-glycans give in >= 25% of their HCD spectra against <= 2% for
@@ -1362,7 +1366,7 @@ def acidic_groups(label):
 
 def small_ions(residues, charge, mass_tag):
     """The ions without a residue (SMALL_IONS) a glycan gives, as {token: m/z}: in negative mode those of its sulfates and phosphates, in positive
-    mode the reporter ions of its reducing-end label, recognized by mass_tag\n
+    mode the reporter ions of its reducing-end label, recognized by mass_tag, and those of its phosphorylcholines\n
     | Arguments:
     | :-
     | residues (iterable): the glycan's monosaccharide labels, or the keys of a composition
@@ -1378,7 +1382,7 @@ def small_ions(residues, charge, mass_tag):
     else:
         # (RFMS where glycowork names it, from 1.12.3)
         present = {label for label in ('2AA', '2AB', 'procainamide', 'RFMS') if mass_tag is not None and label in modification_formula_dict and
-                   abs(mass_tag - calculate_adduct_mass(modification_formula_dict[label])) < 0.01}
+                   abs(mass_tag - calculate_adduct_mass(modification_formula_dict[label])) < 0.01} | ({'PCho'} if any('PCho' in r for r in residues) else set())
     return {f'I_{k}': v[0] for k, v in SMALL_IONS.items() if v[1] in present}
 
 

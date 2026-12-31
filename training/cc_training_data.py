@@ -239,9 +239,9 @@ def convert_run(task):
         if len(ends) and ends.notna().all() and ends.nunique() == 1 and ends.iloc[0] in REDUCING_ENDS:
             settings['modification'] = ends.iloc[0]
             settings.pop('mass_tag', None)
-        elif len(ends) and ends.notna().all() and ends.nunique() == 1 and str(ends.iloc[0]).startswith('custom'):
-            # 'custom <mass>': a tagged reducing end, as the CORA benzyl glycosides ('custom 76.0313' on permethylated glycans)
-            tag = str(ends.iloc[0])[len('custom'):].strip()
+        elif len(ends) and ends.notna().all() and ends.nunique() == 1 and (ends.iloc[0] == 'free' or str(ends.iloc[0]).startswith('custom')):
+            # 'free': the free reducing end; 'custom <mass>': a tagged one, as the CORA benzyl glycosides ('custom 76.0313' on permethylated glycans)
+            tag = str(ends.iloc[0])[len('custom'):].strip() if ends.iloc[0] != 'free' else ''
             settings.update(modification = 'custom', mass_tag = float(tag) if tag else None)
         # Rows of several reducing ends side by side (O-glycans released oxidatively on the glycolic acid of their Ser and the lactic acid of their Thr, some
         # with a free end): each end is a pass of its own with its rows, as wrap_inference(modification = [...]) runs them
@@ -291,7 +291,9 @@ def convert_run(task):
             if key not in used:
                 reused += key in cached
                 used[key] = cached[key] if key in cached else run_inputs(str(path), task['glycan_class'], **s)
-            return (*label_inputs(used[key], mapping, crumbs_thresh = s.get('crumbs_thresh', 3)), s, mapping, rescued)
+            # (the reducing end wrap_inference read from the run itself, where it differs from the one tried, is the one the inputs were made with)
+            shown = {k: v for k, v in used[key].attrs.get('overrides', {}).items() if k in ('modification', 'mass_tag')}
+            return (*label_inputs(used[key], mapping, crumbs_thresh = s.get('crumbs_thresh', 3)), dict(s, **shown), mapping, rescued)
 
         # The first of the most labeling settings
         best, fitted = (None, False) if mixed else (max([attempt(s) for s in tries], key = lambda r: len(r[0])), False)

@@ -5,14 +5,15 @@ On 24 runs with audited ground truths (2026-10-20), these labels were as often r
 instead of 105 wrong compositions and 9% instead of 26% of spectra away from any ground-truth peak; as candidate sets (every structure of the input's
 composition the map lists within the RT window) the right structure was in the label for 97.7% of the spectra.
 """
+import contextvars
 import re
 from collections import Counter, defaultdict
 import numpy as np
 import pandas as pd
 from glycowork.glycan_data.loader import stringify_dict
 from glycowork.motif.processing import canonicalize_iupac
-from glycowork.motif.tokenization import get_ion_mzs, glycan_to_composition
-from candycrunch.prediction import ISOTOPE_SPACING, PROTON_MASS, acidic_count, bin_intensities, get_adduct_list, load_spectra_filepath, plain_composition, wrap_inference
+from glycowork.motif.tokenization import composition_to_mass, get_ion_mzs, glycan_to_composition
+from candycrunch.prediction import ISOTOPE_SPACING, PROTON_MASS, RUN_ANION, RUN_CENTER, acidic_count, bin_intensities, get_adduct_list, load_spectra_filepath, plain_composition, wrap_inference
 
 SPECTRUM_COLUMNS = ['spec_id', 'peak_d', 'RT', 'rt_range', 'intensity', 'num_spectra', 'model_input', 'RT2']
 # Where a label's structure came from: its mapping row's RT as the mapping gives it (fewer than 5 anchors), shifted by the median offset, by the fitted
@@ -124,7 +125,9 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
    | crumbs_thresh (float): annotation score an input needs to take a mapping row without RT, and to anchor the RT shift, as the pipeline's gate; default:3
    | ppm_tolerance (float): with accurate survey scans (the inputs' attrs accurate_ms1), the maximum distance in ppm of a mapping Mass, of its first two
    |                        13C peaks or of one 13C spacing below it at the input's charge instead of mz_tolerance, widened to half the last decimal the
-   |                        mapping gives the Mass with (1171.58: 0.005) and at most mz_tolerance; default:20\n
+   |                        mapping gives the Mass with (1171.58: 0.005) and at most mz_tolerance; also for a run without them whose precursors are
+   |                        accurate all the same (a peak list exported without its survey scans: at least 10 labeled inputs at their row's own ion,
+   |                        90% of them within ppm_tolerance of it or its 13C peaks, and no ion trap); default:20\n
    | Returns:
    | :-
    | (1) labeled inputs: index m/z, columns spec_id (pooled spectrum), peak_d, RT, rt_range, intensity, num_spectra, model_input (the spectrum as the model
@@ -139,8 +142,9 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
    |     candidate compositions, their composition vectors and annotation scores, and whether the mapping lists them there too); attrs:
    |     rt_shift (the median shift applied to the mapping's RTs), rt_alignment ('none', 'median', 'model' or 'dropped'), rt_anchors (compositions
    |     the shift rests on), map_rows (records, one per mapping row: Mass, RT, glycan, any map_file / map_row columns of the mapping, status (labeled, or why
-   |     not: no_structure, no_mass, unreadable, no_input_at_mass, other_composition, outside_rt, open_row_nearer (its inputs sit nearer a same-mass
-   |     row without structure), precursor_only (its inputs hold the isolated precursor alone), not_strongest (a row without RT whose composition's
+   |     not: no_structure, no_mass, unreadable, no_input_at_mass, other_composition, outside_rt, open_row_nearer (its inputs sit nearer a row
+   |     without structure, at its Mass, another charge state, or an adduct ion of it), isobar_nearer (its inputs sit nearer a row of another composition
+   |     of the same mass), precursor_only (its inputs hold the isolated precursor alone), not_strongest (a row without RT whose composition's
    |     strongest passing inputs were taken by its isomers or failed crumbs_thresh), spectrum_taken (its spectra kept another composition's label)),
    |     inputs (labeled inputs with it in their candidate set) and labels (of them, with it as the nearest row))
    | (2) unlabelled pooled spectra (for pretraining), one row per spectrum that got no label: index m/z, the spectrum columns of (1), compositions,
@@ -161,7 +165,7 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
         labelled.attrs.update(rt_shift = 0.0, rt_alignment = 'none', rt_anchors = 0, map_rows = map_rows.to_dict('records'))
         return labelled, empty(SPECTRUM_COLUMNS + ['compositions', 'compositional_vectors', 'glycan_types', 'charges', 'annotation_scores', 'annotation_score', 'annotated',
                                                    'fragments'] + settings_columns)
-    settings = inputs.attrs
+    settings, given = inputs.attrs, inputs
     inputs = inputs.copy()
     rows = mapping[mapping['glycan'].notna() & mapping['Mass'].notna()]
     rts = pd.to_numeric(rows['RT'], errors = 'coerce') if 'RT' in rows.columns else pd.Series(np.nan, index = rows.index)
@@ -208,10 +212,12 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
     # their own charge: there it took noise at other charges)
     sign = -1 if settings['mode'] == 'negative' else 1
     z_in = np.nan_to_num(np.abs(inputs['charge'].to_numpy(dtype = float)), nan = 1.0)[:, None]
-    other_charge = np.zeros_like(fits)
-    decimals = np.array([next((d for d in range(7) if round(m, d) == m), 6) for m in masses])
+    # (rows without structure too, in the columns after the structured rows': the other charge states and adduct ions of an open peak are that peak's)
+    ion_masses = np.concatenate([masses, open_masses])
+    other_charge = np.zeros((len(mz_values), len(ion_masses)), bool)
+    decimals = np.array([next((d for d in range(7) if round(m, d) == m), 6) for m in ion_masses])
     for z in range(1, 5):
-        at_z = ((masses - sign * PROTON_MASS) * z)[None, :] / z_in + sign * PROTON_MASS
+        at_z = ((ion_masses - sign * PROTON_MASS) * z)[None, :] / z_in + sign * PROTON_MASS
         tol = (np.minimum(mz_tolerance, np.maximum(ppm_tolerance * mz_values[:, None] / 1e6, 0.5 * 10.0 ** -decimals[None, :] * z / z_in))
                if settings.get('accurate_ms1') else mz_tolerance)
         other_charge |= np.abs(mz_values[:, None] - at_z) <= tol
@@ -220,17 +226,25 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
     # [M+H+Na]2+, [M+H+NH4]2+ ... ions of the same peak, which wrap_inference reads under the row's composition (they label, but do not place rows for the
     # RT shift: as placement evidence they switched the alignment of a few runs, which lost labels)
     carriers = mapping['adduct'].dropna().astype(str).str.strip() if 'adduct' in mapping.columns else pd.Series(dtype = object)
-    carriers = get_adduct_list(settings['mode'], adducts = sorted(set(carriers[carriers != ''])))
-    adduct_fit = np.zeros_like(fits)
-    plain_row = (mapping.loc[row_ids, 'adduct'].fillna('').astype(str).str.strip() == '').to_numpy() if 'adduct' in mapping.columns else np.ones(len(row_ids), bool)
+    # The mode's usual adducts are those of the inputs' own run (its mobile phase's anion and, with a calibration, the divalent cations), not of the run the
+    # process read last, which is another one or none where cached inputs are labeled
+    context = contextvars.copy_context()
+    context.run(RUN_ANION.set, settings.get('run_anion'))
+    context.run(RUN_CENTER.set, settings.get('run_center'))
+    carriers = context.run(get_adduct_list, settings['mode'], adducts = sorted(set(carriers[carriers != ''])))
+    adduct_fit = np.zeros_like(other_charge)
+    plain_row = ((mapping.loc[[*row_ids, *open_rows.index], 'adduct'].fillna('').astype(str).str.strip() == '').to_numpy() if 'adduct' in mapping.columns
+                 else np.ones(len(ion_masses), bool))
     for z in range(1, 5):
-        for name, at_z in get_ion_mzs((masses - sign * PROTON_MASS) * z, max_charge = sign * 4, adducts = carriers).items():
+        for name, at_z in get_ion_mzs((ion_masses - sign * PROTON_MASS) * z, max_charge = sign * 4, adducts = carriers).items():
             z_ion = int(name.rsplit(']', 1)[1][:-1] or 1)
             if re.fullmatch(r'\[M[+-]\d*H\]\d*[+-]', name):
                 continue
             tol = (np.minimum(mz_tolerance, np.maximum(ppm_tolerance * mz_values[:, None] / 1e6, 0.5 * 10.0 ** -decimals[None, :] * z / z_in))
                    if settings.get('accurate_ms1') else mz_tolerance)
             adduct_fit |= (z_in == z_ion) & (np.abs(mz_values[:, None] - np.atleast_1d(at_z)[None, :]) <= tol) & plain_row[None, :]
+    open_ions = open_fits | (other_charge | adduct_fit)[:, len(masses):]
+    other_charge, adduct_fit = other_charge[:, :len(masses)], adduct_fit[:, :len(masses)]
     input_keys = [tuple(sorted(plain_composition(c).items())) if isinstance(c, dict) else None for c in inputs['composition']]
     input_acid = [acidic_count(dict(k)) if k else 0 for k in input_keys]
     # Inputs from the most intense down (spectrum counts without precursor intensities); crumbs_thresh as the pipeline's gate
@@ -428,12 +442,28 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
     windowed = {k for n in near for k in n}
     # An input nearer a same-mass row without structure (moved as above, with the acidic residues of the input's composition) than a structured row is the
     # open row's peak, not the structured row's: an isomer's composition-level row 0.3-0.8 min from a structured one otherwise gives its peak the
-    # structured row's label
+    # structured row's label. The same at the open row's other charge states and adduct ions: DDA fragments them too, and they took the label of a
+    # structured row 0.3-0.8 min away
     if alignment != 'dropped' and len(open_masses):
         open_run = {n: open_rts + np.where(open_own, 0.0, open_shift(n)) for n in set(input_acid)}
-        open_dist = np.array([np.nanmin(np.abs(open_run[n][f] - rt), initial = np.inf) for f, rt, n in zip(open_fits, inputs['RT'], input_acid)])
+        open_dist = np.array([np.nanmin(np.abs(open_run[n][f] - rt), initial = np.inf) for f, rt, n in zip(open_ions, inputs['RT'], input_acid)])
         near = [[k for k in n if not open_dist[i] < abs(map_rts[k] - rt)] for i, (n, rt) in enumerate(zip(near, inputs['RT']))]
     open_taken = windowed - {k for n in near for k in n}
+    # ... and nearer a row of another composition of the same mass (Hex + Neu5Ac is HexNAc + Kdn, dHex + Neu5Gc is Hex + Neu5Ac), at its Mass or one of
+    # its ions: the pipeline reads such a peak under both compositions, and the one whose row sits further away otherwise labels the other glycan's peak
+    weights = {}
+    for key in {*keys, *(key for key, n in zip(input_keys, near) if n)}:
+        try:
+            weights[key] = composition_to_mass(dict(key), sample_prep = settings.get('sample_prep') or 'underivatized')
+        except Exception:
+            weights[key] = np.nan
+    at_ion = (fits | other_charge | adduct_fit) & ~np.isnan(map_rts)[None, :]
+    for i in [i for i, n in enumerate(near) if n]:
+        isobars = [k for k in np.flatnonzero(at_ion[i]) if keys[k] != input_keys[i] and abs(weights[keys[k]] - weights[input_keys[i]]) <= ppm_tolerance * weights[keys[k]] / 1e6]
+        if isobars:
+            isobar_dist = np.abs(map_rts[isobars] - input_rts[i]).min()
+            near[i] = [k for k in near[i] if not isobar_dist < abs(map_rts[k] - input_rts[i])]
+    isobar_taken = windowed - open_taken - {k for n in near for k in n}
     # An input without a peak more than 5 m/z from its precursor (nearer than any fragment or neutral loss of a glycan) holds the isolated precursor alone
     # and labels nothing: rows with RT label inputs below crumbs_thresh, and took such spectra (annotation score 0), most in runs whose activation left
     # the precursors whole, single ones in others
@@ -496,6 +526,18 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
     labelled = labelled[~labelled['spec_id'].duplicated()].sort_values('order')
     labelled = labelled.assign(glycan = [c[0] for c in labelled['glycan_candidates']],
                                glycan_match_status = ['unique' if len(c) == 1 else 'candidates' for c in labelled['glycan_candidates']])
+    # Precursors can be accurate without accurate survey scans (the peak list of a Q-TOF or orbitrap run, exported without them): where at least 10 labeled
+    # inputs sit at their row's own ion, 90% of them within ppm_tolerance of it or its 13C peaks, the run is labeled again as one with accurate survey
+    # scans, as at mz_tolerance its other ions took the rows' structures (an unfragmented ion 140 ppm from a glycan's [M+H+K]2+; the 13C peak of a 3+ ion,
+    # labeled from its glycan's 2+ row instead of its own). MALDI-TOF/TOF precursors lie 100s of ppm off their rows, and ion traps stay as they are
+    if not settings.get('accurate_ms1') and settings['trap'] not in ('linear', 'amazon'):
+        own = labelled[labelled['mz_error'].abs() <= mz_tolerance]
+        spacing = ISOTOPE_SPACING / np.nan_to_num(own['precursor_charge'].abs().to_numpy(dtype = float), nan = 1.0)
+        off = np.min([np.abs(own['mz_error'].to_numpy(dtype = float) - k * spacing) for k in range(-1, 3)], axis = 0) / own.index.to_numpy(dtype = float) * 1e6
+        if len(own) >= 10 and np.mean(off <= ppm_tolerance) >= 0.9:
+            again = given.copy()
+            again.attrs = dict(settings, accurate_ms1 = True)
+            return label_inputs(again, mapping, mz_tolerance = mz_tolerance, rt_window = rt_window, crumbs_thresh = crumbs_thresh, ppm_tolerance = ppm_tolerance)
     # What became of each mapping row, from the first step it failed (rows with inputs at their mass but of other compositions are the mass-check
     # failures map curation looks for)
     kept_orders = set(labelled['order'])
@@ -518,6 +560,8 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
             status = 'outside_rt'
         elif not takes[k] and k in open_taken:
             status = 'open_row_nearer'
+        elif not takes[k] and k in isobar_taken:
+            status = 'isobar_nearer'
         elif not takes[k] and k in bare_taken:
             status = 'precursor_only'
         elif not takes[k]:

@@ -14,7 +14,7 @@ from candycrunch.analysis import CandyCrumbs, get_fragment_mass, glycan_to_graph
     CHAIN_IONS, domon_costello_to_label, deisotope_ms2, spectrum_hits, \
     peptide_to_glycowork, infer_glycosites, AA_masses, fragment_residue_mass, backbone_ions, generate_atomic_frags, get_initial_global_mods, input_to_graph, glycopeptide_string_to_input, extend_masses, \
     subgraphs_to_domon_costello, rank_chains, X_cross_rings, peptide_to_RF_nomenclature, get_glycan_cleavages, max_fragment_charge, chance_fragment, relabel_graph
-from glycowork.motif.tokenization import glycan_to_mass, composition_to_mass, calculate_adduct_mass, HYDROGEN_MASS, PROTON_MASS, modification_formula_dict
+from glycowork.motif.tokenization import glycan_to_mass, composition_to_mass, calculate_adduct_mass, HYDROGEN_MASS, PROTON_MASS, modification_formula_dict, structure_to_basic
 
 TEST_DICTS = [{'glycan_string':'GalNAc(b1-4)GlcNAc(b1-3)[GalNAc(b1-4)GlcNAc(b1-6)]Gal(b1-4)Glc',
 'charge': -2,
@@ -643,14 +643,13 @@ def test_glycopeptide_met_sulfoxide_loss():
 
 def test_rank_glycopeptide_structures_published():
     # The published disialyl core 2 O-glycopeptide (doi:10.1007/s13361-018-1945-7) against every database structure of its composition: its
-    # topology ranks first, tied only with its sialic acid linkage isomers, which have the same fragment masses
+    # topology ranks first, tied only with its linkage isomers (a2-3 / a2-6 sialic acids, Gal(b1-3 / b1-4)GlcNAc), which have the same fragment masses
     gp = TEST_DICTS[6]
     df = rank_glycopeptide_structures('AVAVTLQSH', 'T5(Hex2HexNAc2NeuAc2)', gp['masses'], charge = gp['charge'], mass_threshold = 0.4,
                                       mass_threshold_ppm = None)
     top = [s[0] for s, r in zip(df['structures'], df['rank']) if r == 1]
     assert 'Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-6)[Neu5Ac(a2-3)Gal(b1-3)]GalNAc' in top
-    assert {re.sub(r'a2-[36]', 'a2-?', s) for s in top} == {
-        'Neu5Ac(a2-?)Gal(b1-4)GlcNAc(b1-6)[Neu5Ac(a2-?)Gal(b1-3)]GalNAc'}
+    assert {structure_to_basic(s) for s in top} == {structure_to_basic('Neu5Ac(a2-3)Gal(b1-4)GlcNAc(b1-6)[Neu5Ac(a2-3)Gal(b1-3)]GalNAc')}
 
 
 def test_rank_glycopeptide_structures_hexnac_evidence():
@@ -813,6 +812,12 @@ def test_candycrumbs_phosphorylcholine_loss():
     assert not names(plain, 971.2997)
     assert abs(get_fragment_mass(pc, 'M_NMe3', -1, mass_tag) - 1136.3552) < 1e-3
     assert domon_costello_to_label(['M_NMe3']) == 'M - NMe_{3}'
+    # in positive mode it leaves as protonated phosphocholine and choline
+    for name, mass in (('I_C5H15NO4P', 184.0733), ('I_C5H14NO', 104.1070)):
+        ions = lambda glycan, **kwargs: {n for v in CandyCrumbs(glycan, [mass], 0.003, charge = 1, simplify = False, **kwargs).values() if v
+                                         for d in v['Domon-Costello nomenclatures'] for n in d if n.startswith('I_')}
+        assert ions(pc) == {name} and not ions(plain) and not ions(pc, disable_global_mods = True)
+        assert abs(get_fragment_mass(pc, name, 1, 0) - mass) < 1e-3
 
 
 # Settings that take generate_atomic_frags through its paths: cross-rings, global modifications (metal cation pairs, hydrogen shifts, CO2/SO4 of acidic
@@ -963,6 +968,20 @@ def test_glycopeptide_strings():
         placed, still_open, given = [CandyCrumbs(x, [ester], None, charge = 2, mass_threshold_ppm = 10, sialic_derivatization = ('methyl ester',) * 2) for x in
                                      (f'KN*{glycan}*GT', f'KNGT*{glycan}', {'peptide': 'KNGT', 'glycans': [glycan], 'glycosites': [1]})]
         assert placed[ester] and placed == still_open == given
+
+
+def test_candycrumbs_nitrophenylhydrazide():
+    # 3-Nitrophenylhydrazine and EDC make a hydrazide of every sialic acid ('3-NPH'): its B ion, the Y ion that keeps it, and the precursor carry the +135.0433,
+    # the neutral branch and the reducing-end Y ion do not; a sialic acid methyl ester has no carboxyl left for it
+    peaks = [204.091, 409.138, 415.148, 427.149, 618.226, 841.286, 1044.364]
+    out = CandyCrumbs('GlcNAc(b1-3)[Neu5Ac(a2-6)]GalNAc', peaks, 0.02, charge = 1, mass_tag = 193.0487, sialic_derivatization = '3-NPH')
+    assert {k: v['Domon-Costello nomenclatures'][0] for k, v in out.items()} == {
+        204.091: ['B_1_Beta'], 409.138: ['B_1_Alpha', 'M_H2O'], 415.148: ['Y_1_Alpha', 'Y_1_Beta'], 427.149: ['B_1_Alpha'], 618.226: ['Y_1_Alpha'], 841.286: ['Y_1_Beta'],
+        1044.364: ['M']}
+    assert out[427.149]['Theoretical fragment masses'][0] == pytest.approx(292.10268 + 135.04326, abs = 1e-4)
+    assert out[1044.364]['Theoretical fragment masses'][0] == pytest.approx(glycan_to_mass('GlcNAc(b1-3)[Neu5Ac(a2-6)]GalNAc', sialic_derivatization = '3-NPH') + 193.0487 + PROTON_MASS, abs = 1e-4)
+    ester = CandyCrumbs('Neu1Me5Ac(a2-6)GalNAc', [306.118, 415.148], 0.02, charge = 1, mass_tag = 193.0487, sialic_derivatization = '3-NPH')
+    assert ester[306.118]['Domon-Costello nomenclatures'][0] == ['B_1_Alpha'] and ester[415.148]['Domon-Costello nomenclatures'][0] == ['Y_1_Alpha']
 
 
 def test_substituents_without_smiles():

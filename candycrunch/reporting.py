@@ -563,7 +563,8 @@ MIRAGE_PREPS = {'permethylated': 'Permethylation', 'deuteropermethylated': 'Perm
 MIRAGE_LC = {'PGC': 'Porous graphitized carbon (PGC)', 'C18': 'Reversed phase (C18)', 'infusion': 'Direct infusion (no LC)'}
 SIALIC_NAMES = {'EE': 'ethyl esterification', 'EEA': 'ethyl esterification and amidation', 'ME': 'methyl esterification', 'DMA': 'dimethylamidation',
                 ('methylamide', 'methylamide'): 'methylamidation',
-                'SALSA': 'linkage-specific alkylamidation (SALSA)', 'GQ': 'glycoqueuing (aniline)', 'GQ-d5': 'glycoqueuing (d5-aniline on a2-6, d0 on a2-3)'}
+                'SALSA': 'linkage-specific alkylamidation (SALSA)', 'GQ': 'glycoqueuing (aniline)', 'GQ-d5': 'glycoqueuing (d5-aniline on a2-6, d0 on a2-3)',
+                '3-NPH': '3-nitrophenylhydrazine derivatization (3-NPH)'}
 MIRAGE_TAXA = ['Arabidopsis thaliana (Mouse-ear cress)', 'Caenorhabditis elegans', 'Drosophila melanogaster (Fruit fly)', 'Escherichia coli', 'Homo sapiens (Human)',
                'Mus musculus (Mouse)', 'Rattus rattus (Black rat)', "Saccharomyces cerevisiae (Baker's yeast)", 'Schizosaccharomyces pombe (Fission yeast)']
 
