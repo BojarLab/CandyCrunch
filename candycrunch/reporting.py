@@ -265,7 +265,10 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
         rows.append({'Structure': structure, 'Composition': format_composition(comp, 'names'),
                      'Class': get_class(structure) if structure else '', 'Formula': formula(comp, end_of) + (f' + {mass_tag:g} Da label' if mass_tag and not other(end_of) else ''),
                      'Mass': mass(comp, end_of),
-                     'm/z (theoretical)': ion_mz(comp, z, end_of), 'Charge': z, 'RT (min)': ', '.join(f'{x:.1f}' for x in sorted(f['RT'])),
+                     # (the ion measured: of the mode's usual adduct ions the one within 1 of its m/z, as MALDI's [M+Na]+, else the (de)protonated one)
+                     'm/z (theoretical)': min([m for m in get_ion_mzs(neutral(comp, end_of), max_charge = z, adducts = ['Na+', 'K+', 'NH4+'] if z > 0 else ['Acetate', 'Formate', 'HCO3-']).values()
+                                               if abs(m - main['m/z']) < 1] or [ion_mz(comp, z, end_of)], key = lambda m: abs(m - main['m/z'])),
+                     'Charge': z, 'RT (min)': ', '.join(f'{x:.1f}' for x in sorted(f['RT'])),
                      'GlyTouCan ID': next((x for x in f.get('GlyTouCan_ID', []) if isinstance(x, str) and x), ''), 'Best confidence': confidence.get(structure, np.nan),
                      # (the residues placed and the readings, without the count of residues before them)
                      'Diagnostic ions': re.sub(r'^\d+/\d+ residues supported(: |; |$)', '', support) if isinstance(support, str) else '',

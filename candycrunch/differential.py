@@ -81,7 +81,7 @@ def compare_groups(features, groups, pairs = None, motifs = False, transform = N
     small = [g for g in names if len(members[g]) < 2]
     if small:
         counts = ', '.join(g + (' has one' if members[g] else ' has none') for g in small)
-        raise ValueError(f'Every group needs at least two runs with glycan signal, to estimate its variance: {counts}')
+        raise ValueError(f"Every group needs at least two runs with {'glycan structures, on which motifs are counted' if motifs else 'glycan signal'}, to estimate its variance: {counts}")
     pairs = {r: p for r, p in (pairs or {}).items() if p and groups.get(r) and r not in empty}
     if pairs and len(names) > 2:
         raise ValueError('Pairs only work for two groups (a paired t-test); clear them to compare three or more groups')

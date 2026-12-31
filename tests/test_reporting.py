@@ -5,7 +5,7 @@ import zipfile
 import numpy as np
 import pandas as pd
 import pytest
-from glycowork.motif.tokenization import composition_to_mass, PROTON_MASS
+from glycowork.motif.tokenization import composition_to_mass, get_ion_mzs, PROTON_MASS
 import candycrunch
 import candycrunch.prediction
 from candycrunch import cli
@@ -253,6 +253,11 @@ def test_glycan_report_without_standard():
     report = glycan_report(features, runs, standards = None, drawings = False)
     # Without a standard everything but the flagged glycan is in the profile, and the samples sheet has no amounts
     assert len(report['glycans']) == 8 and 'Glycan signal / standard' not in report['samples'].columns
+    # A glycan measured as an adduct ion has that ion's theoretical m/z in the profile, the others that of their deprotonated ion
+    formate = get_ion_mzs(composition_to_mass(GLYCANS['G4'][1], modification = 'reduced'), max_charge = -1, adducts = ['Formate'])['[M+Formate]-']
+    features.loc[features['top1_pred'] == GLYCANS['G4'][0], 'm/z'] = formate + 0.2
+    theoretical = glycan_report(features, runs, standards = None, drawings = False)['glycans'].set_index('Structure')['m/z (theoretical)']
+    assert np.isclose(theoretical[GLYCANS['G4'][0]], formate) and np.isclose(theoretical[GLYCANS['G1'][0]], ion(GLYCANS['G1'][1], -1))
     # A batch without a glycan peak in any run (wrap_inference_batch's feature table without columns) has no profile to report
     with pytest.raises(ValueError, match = 'no glycan profile'):
         glycan_report(pd.DataFrame(), {run: table.iloc[:0] for run, table in runs.items()})

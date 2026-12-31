@@ -106,6 +106,9 @@ def test_compare_groups_run_without_signal():
     assert paired['left_out'] == ['a3', 'b3'] and paired['members'] == {'a': ['a1', 'a2'], 'b': ['b1', 'b2']}
     with pytest.raises(ValueError, match = 'a has one'):
         compare_groups(df, {'a2': 'a', 'a3': 'a', 'b1': 'b', 'b2': 'b'})
+    # runs without a structure have no motifs to count, which the error then names
+    with pytest.raises(ValueError, match = 'glycan structures.*a has none, b has none'):
+        compare_groups(df.assign(top1_pred = None), {run: run[0] for run in runs}, motifs = True)
 
 
 def test_compare_three_groups_and_errors():

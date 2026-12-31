@@ -279,6 +279,12 @@ def test_mirrored_spectrum():
         _, titled = plot_annotated_spectrum('VQPFN*H3N4F1*VTQGK', list(hcd), list(hcd.values()), charge = 2, mass_threshold_ppm = 10, fragmentation_method = 'HCD', draw_glycans = False, title = title)
         said = {a.get('s') for fig in (titled.figure, titled.figure.in_palette('aura')) for axes in fig.axes for a in axes.artists if a['kind'] == 'text'}
         assert any(str(s).startswith('Annotated MS') for s in said) is (title is None) and ('My spectrum' in said) is (title == 'My spectrum') and '' not in said
+    # and the title of a mirrored glycan, whose cartoons stand above taller axes, stays on the page
+    peaks = {290.0876: 100.0, 384.15: 40.0, 673.23: 70.0}
+    _, glycan = plot_annotated_spectrum('Neu5Ac(a2-3)Gal(b1-3)GalNAc', list(peaks), list(peaks.values()), charge = -1, mass_threshold = 0.05, mirror = {'mzs': list(peaks), 'intensities': list(peaks.values())})
+    glycan.figure.layout()
+    heading = next(a for a in glycan.artists if a['kind'] == 'text' and str(a.get('s')).startswith('Annotated MS'))
+    assert glycan.rect[1] + heading['y'] * glycan.rect[3] + heading['size'] <= glycan.figure.height
 
 
 def test_colored_peaks_are_named():

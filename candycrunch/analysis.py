@@ -584,7 +584,7 @@ def glycan_to_graph_monos(glycan):
                          re.sub(r'((?:\d/)*\d|O)?(PCho|PEtN|Ac|Me|S|P)|\d,\dlactone|^\d,\d-Anhydro-|^[DL]-|-ol$|^1(Ser|Thr|Asn|Cer)$', '', modification) or
                          re.search(r'(?<=[A-NP-Za-z])(PCho|PEtN|Ac|Me|S|P)', modification))
         core = map_to_basic(get_core(label), obfuscate_ptm = False)
-        if not explained or core not in (base[0], 'Ins'):
+        if not explained or core not in (base[0], 'Ins') or '-Anhydro-' in modification:
             # everything else (Kdo, heptoses, furanoses, QuiNAc, diphosphates, ...) is read off its atoms, if glycowork can write it as SMILES; one it cannot
             # write (Fru6P) keeps its residue, without cross-rings, where its composition explains it
             try:
@@ -3267,7 +3267,7 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
         if not is_glycopeptide:
             excluded.add('NH3')
         global_mods_dict = {k: v for k, v in mono_attributes['Global']['mass'].items()
-                            if k not in ('CO2', 'SO4', 'PO4', 'CH3SOH', *HYDROGEN_ATOMS) and k not in excluded and (k not in METHANOL_LOSSES.values() or k == METHANOL_LOSSES.get(sample_prep))}
+                            if k not in ('CO2', 'NMe3', 'SO4', 'PO4', 'CH3SOH', *HYDROGEN_ATOMS) and k not in excluded and (k not in METHANOL_LOSSES.values() or k == METHANOL_LOSSES.get(sample_prep))}
         if max_global_mods > 1:
             repeatable = [x for x in global_mods_dict if x in REPEATABLE_GLOBAL_MODS or (x in METAL_GLOBAL_MODS and not is_glycopeptide)]
             for n in range(2, max_global_mods + 1):
@@ -3288,6 +3288,8 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
             global_mods_dict['SO4'] = mono_attributes['Global']['mass']['SO4']
         if any(m == 'P' or m.endswith('P') for comp in all_comps for m in comp):
             global_mods_dict['PO4'] = mono_attributes['Global']['mass']['PO4']
+        if any('PCho' in comp for comp in all_comps):
+            global_mods_dict['NMe3'] = mono_attributes['Global']['mass']['NMe3']
         # a Met sulfoxide loses methanesulfenic acid on collisional activation, not on electron transfer or capture alone
         if is_glycopeptide and 'm' in peptide_seq and fragmentation_method not in ('ETD', 'ECD'):
             global_mods_dict['CH3SOH'] = mono_attributes['Global']['mass']['CH3SOH']
@@ -3476,13 +3478,13 @@ def composition_to_fragments(composition, fragment_masses, mass_threshold, max_c
                         if not size.isdigit() or not any(k < int(size) if ion in ('a', 'b', 'c', 'c-1') else k >= len(peptide_seq) - int(size)
                                                          for k, aa in enumerate(peptide_seq) if aa == 'm'):
                             continue
-                    if gmod in ('CO2', 'SO4', 'PO4'):
+                    if gmod in ('CO2', 'NMe3', 'SO4', 'PO4'):
                         # as update_global_mods does for structures, a residue's own loss needs that residue on the fragment: in the glycans an ion keeps
                         # whole ('M' on a peptide) or in part ('B Hex(1)/Neu5Ac(1)', '02A Neu5Ac'), not in those it lost
                         residues = {r.split('(')[0].split('_')[0] for i, (piece, *_) in enumerate(label[1:] if is_glycopeptide else [label])
                                     if not piece.startswith('loss of') for r in (all_comps[i] if piece == 'M' else piece.split(' ')[1].split('/'))}
                         if not (residues & {'Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn'} if gmod == 'CO2' else 'S' in residues if gmod == 'SO4' else
-                                any(r == 'P' or r.endswith('P') for r in residues)):
+                                'PCho' in residues if gmod == 'NMe3' else any(r == 'P' or r.endswith('P') for r in residues)):
                             continue
                     if nc + 1 <= max_cleavages:
                         if is_glycopeptide:
@@ -6567,9 +6569,11 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     above, below = (frame_y if mirror is None else zero, frame_y + frame_height), (frame_y, zero)
     cartoons_drawn, led, shown = False, set(), set()
     sticks_up = np.column_stack([ax.page(mz_values, rel_intensities)[0], np.full(len(mz_values), zero), ax.page(mz_values, rel_intensities)[1]])
-    # In page points: cartoons fill the band between the axes and the title (which sits at 1.4 axes heights) or the peptide ladder
+    # In page points: cartoons fill the band between the axes and the title or the peptide ladder; the title sits at 1.4 axes heights, or, above the
+    # taller axes of a mirror laid out here, in the 0.8 inches these leave
     gap = 5
-    band = (frame_y + frame_height + gap, min(frame_y + 1.4 * frame_height, figure.height) - gap)
+    title_at = min(1.4, 1 + 57.6 / frame_height) if own_figure and mirror is not None and ladder_ax is None else 1.4
+    band = (frame_y + frame_height + gap, min(frame_y + title_at * frame_height, figure.height) - gap)
     if ladder_ax is not None and ladder_ax.rect[1] > frame_y + frame_height:
         band = (band[0], min(band[1], ladder_ax.rect[1] - gap))
     to_mz = lambda px: float(ax.data(px, frame_y)[0])
@@ -6951,7 +6955,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     stage = f'MS\u00b3 spectrum of m/z {kwargs["ms3_precursor"]:.2f}' if kwargs.get('ms3_precursor') is not None else 'MS\u00b2 spectrum'
     if title is None:
         title = f'Annotated {stage}: {peptide + "*" + glycan_string if peptide else input_string}' + (f' (N-terminal {kwargs["n_term_modification"]})' if kwargs.get('n_term_modification') is not None else '')
-    title_ax, title_y = (ladder_ax, 1.0) if ladder_ax is not None else (ax, 1.40 if cartoons_drawn else 1.0)
+    title_ax, title_y = (ladder_ax, 1.0) if ladder_ax is not None else (ax, title_at if cartoons_drawn else 1.0)
     center = title_ax.rect[0] + title_ax.rect[2] / 2
     room = 2 * min(center, figure.width - center)
     # A title too wide for one line at 12 points takes 9, as a long one does, before it breaks: two lines at 12 points ran off the top of a window's

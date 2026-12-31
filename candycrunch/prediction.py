@@ -1775,7 +1775,7 @@ def ms1_mz_calibration(ms1, target_mzs, rt_centers, charges, mz_tolerance = 0.5,
     return shift, min(mz_tolerance, 4 * 1.4826 * float(np.median(np.abs(np.array(offsets) - shift))))
 
 
-def report_main_adduct(name, tables):
+def report_main_adduct(name, tables, lone = False):
     # What the main adduct set for a run explained, per ion: rows read as a charge carrier, peaks whose abundance holds the anion's ions (known only with MS1 and xic details).
     # One that explains none of its peaks is likely not the run's, and the app shows that line to the user
     peaks = sum(len(t) for t in tables)
@@ -1784,6 +1784,10 @@ def report_main_adduct(name, tables):
         counts[RUN_ANION.get()] = sum(isinstance(x, list) and any(o['ion'] for d in x for o in d['others']) for t in tables if 'xic' in t.columns for x in t['xic'])
     for ion, n in counts.items() if peaks else ():
         print(f"{name}: {ion} as main adduct: {n} of {peaks} peak(s)." if n else f"WARNING: {name}: none of {peaks} peak(s) shows {ion}, the main adduct set for this run; leaving it unset (Automatic in the app) may suit it better.")
+    # (lone: glycan ions were read as adducts, whose rows count only beside the protonated ion of their glycan; where that leaves no peak, the adducts are likely the charge carriers)
+    if lone and not peaks:
+        print(f"WARNING: {name}: no glycan peak is kept, as the glycan ions were read as adducts (such as [M+Na]+), which count only beside the protonated ion of their glycan. If adduct ions "
+              f"carry the charge here, as in most MALDI-TOF spectra, name them (adducts = ['Na+'], --adducts Na+, or the app's Main adduct).")
 
 
 def anion_adduct_ions(charges, anion):
@@ -5932,7 +5936,7 @@ def augment_predictions(df_out, pred_thresh, supplement, experimental, glycan_cl
     """
     # Rows of another reducing end (re_offset, from wrap_inference) passed domain_filter at their own mass there, which the precursor-based checks here would repeat at the wrong one
     variant = df_out['re_offset'].values != 0 if 're_offset' in df_out.columns else np.zeros(len(df_out), dtype = bool)
-    df_variant, df_out = df_out[variant], df_out[~variant]
+    df_variant, df_out = df_out[variant], df_out[~variant].copy()
     # Construct biosynthetic network from top1 predictions and check whether intermediates could be a fit for some of the spectra
     if supplement:
         try:
@@ -8306,7 +8310,7 @@ def add_maldi_abundances(tables, surveys, labels, compositions, guides = None, *
         shares = np.full(own.shape, np.nan)
         shares[:, read] = own[:, read] / own[:, read].sum(axis = 0) * 100
         area, share = (x[:, read].mean(axis = 1) if read.any() else np.zeros(len(rows)) for x in (own, shares))
-        carrier = f"[M+{rows['adduct'].iloc[0][:-1]}]+" if len(rows) and rows['adduct'].iloc[0] else '[M-H]-' if settings.get('mode') == 'negative' else '[M+H]+'
+        carrier = (f"[M+{ion[:-2]}-H]+" if ion.endswith('2+') else f"[M+{ion[:-1]}]+") if len(rows) and (ion := rows['adduct'].iloc[0]) else '[M-H]-' if settings.get('mode') == 'negative' else '[M+H]+'
         print(f"{label}: {(area > 0).sum()} glycan compositions in {read.sum()} of {len(names)} MS spectr{'um' if len(names) == 1 else 'a'}" + (f", as {carrier} ions" if read.any() else '') + '.')
         if (area > 0).sum() < min(5, max(1, len(compositions) // 2)):
             print(f"WARNING: hardly any peak of the MS spectra of {label} fits a glycan; check that the settings fit the sample (glycan class, reducing end, sample_prep, "
@@ -8504,6 +8508,8 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     # Glycans of several reducing ends side by side (O-glycans released oxidatively keep the glycolic acid of their Ser or the lactic acid of their Thr) are a
     # list, the first of which is the run's own; mass_tag belongs to it
     modification, *other_ends = modification if isinstance(modification, (list, tuple)) else [modification]
+    if not other_ends:
+        run_args['modification'] = modification
     # 'custom' labels are described by mass_tag alone; glycowork's mass functions only know the named modifications
     modification, other_ends = None if modification == 'custom' else modification, [None if m == 'custom' else m for m in other_ends]
     for end in [modification] + other_ends:
@@ -8713,18 +8719,8 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # The probes on the most intense clusters (reducing end, analyzer) read the run's gradient: in its last tenth, the column wash's contaminants are
         # among the most intense clusters (a PA reading of a background ion re-fragmented every minute took over a reduced N-glycan run)
         loaded_file = loaded_file[loaded_file['RT'] < rt_cap].reset_index(drop = True)
-    if loaded_file.empty:
-        # Without MS2 spectra there are no glycan peaks, so this is the empty result of any other file without them (not said by the probes on the most
-        # intense clusters, which leave out a long run's last tenth: a run with all its spectra there heard it once per reducing end probed)
-        if not _top_clusters and not maldi:
-            print(f"WARNING: {os.path.basename(spectra_filepath)} has no MS2 spectra with a precursor m/z in its RT range, so it has no glycan peaks "
-                  f"(data-independent acquisition such as Waters MSE has none)" + ("; glycans you know are in it are quantified from its survey scans with a "
-                  "transition list (transitions, --transitions, or the app's Add glycans)" if not transitions and ms1 is not None and len(ms1[0]) else '') + '.')
-        df_out = pd.DataFrame(columns = ['predictions', 'composition', 'num_spectra', 'charge', 'RT', 'peak_d', 'annotation_score', 'rel_abundance',
-                                         'top_fragments'], index = pd.Index([], name = 'm/z'))
-        if _return_intermediate:
-            df_out.attrs.update(ms1 = ms1, mode = mode, accurate_ms1 = accurate_ms1, maldi = maldi)
-            return df_out
+
+    def without_glycan_peaks():
         # The columns of any other run's results, and the glycans of a transition list quantified from the survey scans as in any other run (a full-MS
         # profiling run is its transition rows), only without the m/z calibration that a run's MS2 precursors give
         df_out = pd.DataFrame(columns = ['top1_pred', 'confidence', 'predictions', 'composition', 'num_spectra', 'charge', 'RT', 'abundance', 'rel_abundance',
@@ -8744,9 +8740,25 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         if maldi:
             df_out, = add_maldi_abundances([df_out], [maldi], [source], *maldi_comps, mode = mode, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
                                            sialic_derivatization = sialic_derivatization, adducts = adducts, n_jobs = n_jobs)
-        # (with the run's anion, whose adducts Add glycans… then counts as these rows do)
-        df_out.attrs['run_anion'] = run_anion
+        # (with the run's anion, whose adducts Add glycans… then counts as these rows do, and the settings that the run's checks overrode)
+        df_out.attrs.update(run_anion = run_anion, overrides = {k: run_args[k] for k in ('max_charge', 'trap') if run_args[k] != given[k]})
         return (df_out, [None] * len(df_out)) if spectra else df_out
+
+    if loaded_file.empty:
+        # Without MS2 spectra there are no glycan peaks, so this is the empty result of any other file without them (not said by the probes on the most
+        # intense clusters, which leave out a long run's last tenth: a run with all its spectra there heard it once per reducing end probed)
+        if not _top_clusters and not maldi and loaded_file.attrs.get('maldi'):
+            print(f"WARNING: {os.path.basename(spectra_filepath)} holds no MALDI-TOF spectrum with peaks, so it has no glycan peaks (a Bruker flex spectrum needs its fid and its acqus file).")
+        elif not _top_clusters and not maldi:
+            print(f"WARNING: {os.path.basename(spectra_filepath)} has no MS2 spectra with a precursor m/z in its RT range, so it has no glycan peaks "
+                  f"(data-independent acquisition such as Waters MSE has none)" + ("; glycans you know are in it are quantified from its survey scans with a "
+                  "transition list (transitions, --transitions, or the app's Add glycans)" if not transitions and ms1 is not None and len(ms1[0]) else '') + '.')
+        df_out = pd.DataFrame(columns = ['predictions', 'composition', 'num_spectra', 'charge', 'RT', 'peak_d', 'annotation_score', 'rel_abundance',
+                                         'top_fragments'], index = pd.Index([], name = 'm/z'))
+        if _return_intermediate:
+            df_out.attrs.update(ms1 = ms1, mode = mode, accurate_ms1 = accurate_ms1, maldi = maldi)
+            return df_out
+        return without_glycan_peaks()
     intensity = 'intensity' in loaded_file.columns and not (loaded_file['intensity'] == 0).all() and not loaded_file['intensity'].isnull().all()
     # Prepare file for processing
     loaded_file = loaded_file.dropna(subset = ['peak_d'])
@@ -9934,17 +9946,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
         # MS2 spectra without a single glycan peak mostly mean settings that do not fit the run, which would otherwise end in an empty table without a word
         print(f"WARNING: none of the {len(loaded_file)} MS2 spectra of {os.path.basename(spectra_filepath)} in its RT range gave a glycan peak; check that the "
               f"settings fit the run (glycan class, reducing end, sample_prep, ion mode, ppm_thresh).")
-        df_out = df_out.drop(columns = ['annotation_score', 'evidence', 'member_readings', 'isomers'], errors = 'ignore')
-        df_out.insert(0, 'top1_pred', [])
-        df_out.insert(1, 'confidence', [])
-        df_out['ppm_error'] = []
-        if maldi:
-            df_out = pd.DataFrame(columns = ['top1_pred', 'confidence', 'predictions', 'composition', 'num_spectra', 'charge', 'RT', 'abundance', 'rel_abundance', 'top_fragments',
-                                             'scans', 'adduct', 'ppm_error', 'notes', 'GlyTouCan_ID', 'supported_by'] + (['xic', 'confidence_terms'] if spectra else []), index = df_out.index)
-            df_out, = add_maldi_abundances([df_out], [maldi], [source], *maldi_comps, mode = mode, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
-                                           sialic_derivatization = sialic_derivatization, adducts = adducts, n_jobs = n_jobs)
-        df_out.attrs['overrides'] = overrides
-        return (df_out, [None] * len(df_out)) if spectra else df_out
+        return without_glycan_peaks()
     df_out['top1_pred'] = [x[0][0] if x else np.nan for x in df_out.predictions]
     # Same augmentation and clean-up as every file in wrap_inference_batch; with the user's glycan database alone, the database search looks up its glycans
     if only and experimental and not mass_dic:
@@ -9961,6 +9963,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
     if len(loaded_file):
         df_out.attrs['late_window'] = (rt_cap, float(loaded_file['RT'].min()), float(loaded_file['RT'].max()))
     df_out.attrs['precursor_calibration'], df_out.attrs['tof_tof'] = precursor_calibration, bool(loaded_file.attrs.get('maldi'))
+    lone = mode == 'positive' and 'adduct' in df_out.columns and df_out['adduct'].apply(lambda a: isinstance(a, str)).any()
     df_out, spectra_out = finalise_predictions(df_out, get_missing, mode, modification, mass_tag,
                                                ppm_thresh, rt_diff, sample_prep = sample_prep,
                                                glycan_class = glycan_class, mass_tolerance = mass_tolerance, ms1 = ms1,
@@ -9968,7 +9971,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                                                ms1_ppm_floor = ms1_ppm_floor, ion_trap = trap in ('linear', 'amazon'), xic_details = spectra, run_anion = run_anion, allowed = allowed)
     if df_out.attrs.get('run_anion') and not run_anion:
         print(f"{os.path.basename(spectra_filepath)}: neutral glycans ionize largely as {df_out.attrs['run_anion']} adducts ({df_out.attrs['anion_shares'][df_out.attrs['run_anion']]:.2f} of the signal of their own ions), whose ions count for their abundances.")
-    report_main_adduct(os.path.basename(spectra_filepath), [df_out])
+    report_main_adduct(os.path.basename(spectra_filepath), [df_out], lone)
     # The other of N and O (O-glycans in an N-glycan release, N-glycans in an O-glycan one), then free glycans (free oligosaccharides of milk or other body
     # fluids carried along by a glycan release): if >= 2 rows have a structure only that class has, the clusters without a row are processed again as glycans
     # of both classes, with only the compositions of that class (so the model only sees inputs that can add a row) and without the side-product search (none of
@@ -10145,6 +10148,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
    """
     if not spectra_filepath_list:
         raise ValueError('spectra_filepath_list holds no files')
+    if isinstance(spectra_filepath_list, (str, os.PathLike)):
+        spectra_filepath_list = [spectra_filepath_list]
     mode = "negative" if max_charge < 0 else "positive"
     mass_tolerance = ppm_thresh * MZ_REF / 1e6
     # Several reducing ends side by side go to each file's run as given (see wrap_inference); the batch's own steps take the first, the runs' own
@@ -10229,7 +10234,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
               f"the sialic acids to {shown!r} for all files.")
         sialic_derivatization = overrides['sialic_derivatization'] = inference_kwargs['sialic_derivatization'] = shown
     # ... and the check of a MALDI-TOF file's MS spectra
-    survey, k1 = (ms1, first.attrs.get('spectra')), k0
+    survey, k1, stated = (ms1, first.attrs.get('spectra')), k0, first.attrs.get('detected_mode')
     while first.attrs.get('maldi') and (survey[0] is None or not len(survey[0][0])) and k1 + 1 < len(spectra_filepath_list):
         # (MS/MS spectra often come in files of their own, before those with the MS spectra)
         k1 += 1
@@ -10237,13 +10242,16 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             other = maldi_ion_mode(load_spectra_filepath(spectra_filepath_list[k1], extract_ms1 = True), mode)
         except Exception:
             continue
-        survey = (other.attrs.get('ms1'), other.attrs['spectra']) if other.attrs.get('maldi') else survey
+        survey, stated = ((other.attrs.get('ms1'), other.attrs['spectra']), other.attrs.get('detected_mode')) if other.attrs.get('maldi') else (survey, stated)
     if first.attrs.get('maldi') and survey[0] is not None and len(survey[0][0]) and not ends:
         rivals = {c: maldi_compositions(glycan_loader.df_glycan, {c}, taxonomy_level, taxonomy_filter, filter_out)[0] for c in ('N', 'O') if c not in classes and glycan_database is None}
         shown = check_maldi_settings(survey, maldi_compositions(df_use, classes, taxonomy_level, taxonomy_filter, filter_out, glycan_database = glycan_database, only = only),
                                      os.path.basename(spectra_filepath_list[k1]), rivals = rivals, modification = modification, mass_tag = mass_tag, sample_prep = sample_prep,
-                                     sialic_derivatization = sialic_derivatization, mode = first.attrs.get('detected_mode') or mode,
-                                     other_mode = not first.attrs.get('detected_mode'), adducts = adducts)
+                                     sialic_derivatization = sialic_derivatization, mode = stated or mode, other_mode = not stated, adducts = adducts)
+        # (the files that state no ion mode follow the one that the file of the MS spectra states)
+        if stated and stated != mode:
+            print(f"WARNING: {os.path.basename(spectra_filepath_list[k1])} holds {stated}-mode spectra, but max_charge = {max_charge} asks for {mode} mode. Overriding to {stated} mode for all files.")
+            shown['mode'] = stated
         if (carriers := shown.pop('adducts', None)):
             inference_kwargs['adducts'] = adducts = carriers
             RUN_ADDUCTS.set(tuple(adducts))
@@ -10292,7 +10300,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     for c in [key, None]:
         use_c = df_use
         if c is None:
-            tops = [p[0][0] for r in runs[key][0] for p in (r[0].loc[r[0]['re_offset'] == 0, 'predictions'] if 're_offset' in r[0].columns else r[0]['predictions']) if p]
+            tops = [p[0][0] for r in runs[key][0] for p in (r[0].loc[r[0]['re_offset'] == 0, 'predictions'] if 're_offset' in r[0].columns else r[0]['predictions']) if p and not (set(get_comp(p[0][0])) == {'Hex'} and get_comp(p[0][0])['Hex'] >= 3)]
             own = sum(in_classes(g, classes) for g in tops)
             counts = {c: sum(enforce_class(g, c) and not in_classes(g, classes) for g in tops) for c in ['N', 'O', 'free'] if c not in classes}
             c = max(counts, key = counts.get, default = None)
@@ -10320,7 +10328,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             spectra_filepath_list, file_labels = [x for i, x in enumerate(spectra_filepath_list) if i not in failed], [x for i, x in enumerate(file_labels) if i not in failed]
             runs[c] = ([r for r in runs[c][0] if not isinstance(r, Exception)], use_c)
     if len(runs) > 1:
-        found = sum(bool(p) and enforce_class(p[0][0], c) for r in runs[c][0] for p in (
+        found = sum(bool(p) and enforce_class(p[0][0], c) and not (set(get_comp(p[0][0])) == {'Hex'} and get_comp(p[0][0])['Hex'] >= 3) for r in runs[c][0] for p in (
             r[0].loc[r[0]['re_offset'] == 0, 'predictions'] if 're_offset' in r[0].columns else r[0]['predictions']))
         print(f"WARNING: As {label} glycans, these files gave {own} {label} structures and {counts[c]} {c} structures that no "
               f"{label} glycan has; as {c} glycans, they give {found} {c} structures. " + (f"Overriding the glycan class to '{c}'." if found >= 1.5 * own else f"Keeping '{label}', but check the glycan class."))
@@ -10367,7 +10375,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         for file_mode in dict.fromkeys(file_modes[k] for k in surveys):
             own = [k for k in surveys if file_modes[k] == file_mode]
             carriers = ['Na+'] if adducts is None and sample_prep in ('permethylated', 'deuteropermethylated', 'deuteroperacetylated') and file_mode == 'positive' else [adducts] if isinstance(adducts, str) else adducts or []
-            filled.update(zip(own, add_maldi_abundances([tables[k] for k in own], [surveys[k] for k in own], own, *comps, mode = file_mode, modification = modification, mass_tag = mass_tag,
+            # (a file without rows of its own, beside files with rows, had few of those columns, and its MS rows came without adduct, mass error, notes, and integrations)
+            filled.update(zip(own, add_maldi_abundances([tables[k] if len(tables[k]) else blank.copy() for k in own], [surveys[k] for k in own], own, *comps, mode = file_mode, modification = modification, mass_tag = mass_tag,
                                                         sample_prep = sample_prep, sialic_derivatization = sialic_derivatization, adducts = carriers, n_jobs = n_jobs)))
         for table in filled.values():
             table['evidence'] = ['ms2' if n else 'ms1_only' for n in table['num_spectra']]
@@ -10389,14 +10398,15 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         features.attrs = attrs
         return features, tables
 
+    # A run without glycan peaks has a table without rows, in the columns of any other: Add glycans… adds its rows to it, and the MS spectra of a MALDI-TOF file theirs
+    blank = pd.DataFrame(columns = ['top1_pred', 'confidence', 'predictions', 'composition', 'num_spectra', 'charge', 'RT', 'abundance', 'rel_abundance', 'top_fragments', 'scans',
+                                    'adduct', 'ppm_error', 'notes', 'GlyTouCan_ID', 'supported_by'] + (['xic', 'confidence_terms'] if spectra else []), index = pd.Index([], name = 'm/z'))
+    blank.attrs['run_anion'] = run_anion
     if not non_empty:
         ms1_dir.cleanup()
         # A batch without glycan peaks has runs and a feature table without rows, in the columns of any other, to which Add glycans… can add; one of survey scans
         # only (full-MS profiling runs) is its transition list: each run's rows quantified as Add glycans… quantifies them (with each run's file by its name, as a
         # file left out can rename the others), each glycan a feature across the runs
-        blank = pd.DataFrame(columns = ['top1_pred', 'confidence', 'predictions', 'composition', 'num_spectra', 'charge', 'RT', 'abundance', 'rel_abundance', 'top_fragments', 'scans',
-                                        'adduct', 'ppm_error', 'notes', 'GlyTouCan_ID', 'supported_by'] + (['xic', 'confidence_terms'] if spectra else []), index = pd.Index([], name = 'm/z'))
-        blank.attrs['run_anion'] = run_anion
         empty = pd.DataFrame(columns = ['top1_pred', 'm/z', 'RT', 'charge', 'composition', 'GlyTouCan_ID', 'n_files_ms2', 'flag'] + file_labels + [f'evidence_{k}' for k in file_labels])
         tables = {k: (blank.copy(), []) for k in file_labels}
         if transitions:
@@ -10617,10 +10627,11 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     for file_label in augmented:
         if file_modes[file_label] == 'negative' and ms1_paths[file_label] and (inference_dfs[file_label][0].attrs.get('run_anion') or False) != batch_anion:
             inference_dfs[file_label] = finalise_file(file_label, augmented[file_label], run_anion = batch_anion)
+    lone = any(file_modes[k] == 'positive' and 'adduct' in t.columns and t['adduct'].apply(lambda a: isinstance(a, str)).any() for k, t in augmented.items())
     del augmented
     if batch_anion and not run_anion:
         print(f"Neutral glycans of these runs ionize largely as {batch_anion} adducts ({medians[batch_anion]:.2f} of the signal of their own ions), whose ions count for their abundances.")
-    report_main_adduct('These runs', [inference_dfs[k][0] for k in file_labels])
+    report_main_adduct('These runs', [inference_dfs[k][0] for k in file_labels], lone)
     # The other of N and O (O-glycans in N-glycan releases, N-glycans in O-glycan ones), then free glycans, as in wrap_inference: a file with >= 2 rows of a
     # structure only that class has (for free glycans: not a hexose chain) is processed again as glycans of both classes on its clusters without a row, and its rows of
     # such a structure from >= 2 spectra are harmonized across these files like the own rows (aligned RTs, isomer groups, modal structure, top_n_isomers),
@@ -10941,6 +10952,8 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
                 spectra_out = spectra_out + [None] * len(gaps)
         # Glycans of the user's transition list that the file reports neither by spectra nor by gap filling, from its survey scans; each joins the isomer
         # group of its composition nearest in RT (within intra_cat_thresh), else is a group of its own (category -1 - its entry), one across the files
+        if transitions and not ms1_paths[file_label] and file_label not in surveys:
+            print(f"WARNING: {file_label} has no survey scans, so its transition list cannot be quantified.")
         if transitions and ms1_paths[file_label] and file_label not in surveys:
             if ms1 is None:
                 with np.load(ms1_paths[file_label]) as ms1_file:

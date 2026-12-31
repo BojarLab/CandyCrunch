@@ -761,6 +761,28 @@ def test_gui_quantification(app):
     view.map.figure.layout()
     top, ax = view.map.figure.axes
     assert top.get_xlim() == ax.get_xlim() and (top.rect[0], top.rect[2]) == (ax.rect[0], ax.rect[2]) and top.rect[3] < ax.rect[3]
+    # An integration edited in a run's own table reaches the feature that sums the row with another of its glycan (here its second charge state), and the
+    # feature stays linked to both rows
+    xic = [[record(530.2, 1, 12.0, 3e5)], [record(264.6, 2, 12.05, 1e5)], [record(384.15, 1, 11.0, 1e5)]]
+    shares = [x[0]['area'] / sum(y[0]['area'] for y in xic) * 100 for x in xic]
+    rows = pd.DataFrame({'top1_pred': ['Fuc(a1-2)Gal(b1-3)GalNAc'] * 2 + ['Gal(b1-3)GalNAc'], 'predictions': [[('Fuc(a1-2)Gal(b1-3)GalNAc', 0.8)]] * 2 + [[('Gal(b1-3)GalNAc', 0.9)]],
+                         'composition': [{'Hex': 1, 'HexNAc': 1, 'dHex': 1}] * 2 + [{'Hex': 1, 'HexNAc': 1}], 'num_spectra': [5, 2, 3], 'charge': [-1, -2, -1],
+                         'RT': [12.0, 12.05, 11.0], 'rel_abundance': shares, 'evidence': ['strong'] * 3, 'notes': [''] * 3, 'ppm_error': [20.0, 15.0, 10.0],
+                         'GlyTouCan_ID': [''] * 3, 'xic': xic}, index = pd.Index([530.2, 264.6, 384.15], name = 'm/z'))
+    summed = pd.DataFrame({'top1_pred': ['Gal(b1-3)GalNAc', 'Fuc(a1-2)Gal(b1-3)GalNAc'], 'm/z': [384.15, 530.2], 'RT': [11.0, 12.0], 'charge': [-1, -1],
+                           'composition': [{'Hex': 1, 'HexNAc': 1}, {'Hex': 1, 'HexNAc': 1, 'dHex': 1}], 'GlyTouCan_ID': ['', ''], 'n_files_ms2': [1, 1],
+                           'a': [shares[2], shares[0] + shares[1]], 'evidence_a': ['strong', 'strong']})
+    one = gui.ResultsView(gui.GlycanImages())
+    one.resize(1200, 800)
+    one.show()
+    one.set_results({'files': ['a.mzML'], 'settings': dict(gui.DEFAULTS), 'tables': {'a': (rows, [{384.15: 100.0}] * 3)}, 'features': summed})
+    one.dataset.setCurrentIndex(one.dataset.findData('a'))
+    one.tabs.setCurrentWidget(one.quant)
+    one.select_row(1)
+    one.quant.select(0, 11.9, 12.05)
+    rows = one.payload['tables']['a'][0]
+    assert rows['rel_abundance'].iat[1] < shares[1] and np.isclose(summed['a'].iat[1], rows['rel_abundance'].iloc[:2].sum()) and np.isclose(summed['a'].sum(), 100)
+    assert one.feature_rows(1) == {'a': [0, 1]} and summed['curation'].iat[1] == 'area edited'
 
 
 def test_gui_experiments(app):

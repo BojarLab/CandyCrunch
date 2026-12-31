@@ -256,6 +256,10 @@ def test_candycrumbs_smiles_residues():
     assert [result[m]['Domon-Costello nomenclatures'][0] for m in (191.06, 209.07, 429.13)] == [['B_1_Alpha'], ['C_1_Alpha'], ['Y_2_Alpha']]
     # an anhydro bridge keeps the ring in one piece across it, so 3,6-anhydrogalactose has no cleavage separating C3 from C6
     assert set(smiles_mono_attributes('3,6-Anhydro-L-Gal')['mass']) == {'3,6-Anhydro-L-Gal', '02X', '02A', '15X', '15A', '25A', '25X'}
+    # and the bridge leaves it two hydroxyls to derivatize, so a derivatized glycan with one keeps its precursor
+    for prep, precursor in (('permethylated', 473.1334), ('peracetylated', 613.108)):
+        result = CandyCrumbs('Gal4S(b1-4)3,6-Anhydro-Gal', [precursor], 0.005, charge = -1, sample_prep = prep, mass_tag = 0, simplify = False, disable_global_mods = True)
+        assert result[precursor]['Domon-Costello nomenclatures'] == [['M']]
     # a D-prefixed furanose keeps the furanose cross-rings (1,4A, no 3,5X), though glycowork's map_to_basic counts D-Galf as Hex
     masses = [59.0, 73.0, 103.0, 133.0, 207.0, 237.0, 267.0]
     plain, prefixed = (CandyCrumbs(g, masses, 0.26, charge = -1, mass_tag = 0) for g in ('Galf(b1-3)Man', 'D-Galf(b1-3)Man'))
@@ -810,6 +814,10 @@ def test_candycrumbs_phosphorylcholine_loss():
     assert names(pc, 1136.3552) == {'M_NMe3'}
     assert not names(pc, 1136.3552, disable_global_mods = True)
     assert not names(plain, 971.2997)
+    # a composition is held to the same: it, and each of its pieces, loses trimethylamine only with a PC
+    composed = lambda comp, mass: CandyCrumbs(comp, [mass], 0.01, charge = -1, simplify = False)[mass]
+    assert composed({'Hex': 3, 'HexNAc': 2, 'PCho': 1}, 1017.3181)['Domon-Costello nomenclatures'] == [['M Hex(3)/HexNAc(2)/PCho(1)', 'M_NMe3']]
+    assert composed({'Hex': 3, 'HexNAc': 2, 'PCho': 1}, 264.0249) is None and composed('Hex5HexNAc2', 1176.3683) is None
     # (nor does its diester lose HPO3, as a phosphate does)
     assert not names(pc, 1115.4624) and names(pc.replace('PCho', 'P'), 1030.3733) == {'M_PO4'}
     assert abs(get_fragment_mass(pc, 'M_NMe3', -1, mass_tag) - 1136.3552) < 1e-3

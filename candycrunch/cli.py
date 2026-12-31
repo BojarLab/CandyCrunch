@@ -97,7 +97,7 @@ def main(argv=None):
     filepaths = [f for p in map(os.path.normpath, args.spectra_filepath) for f in ([os.path.join(p, x) for x in sorted(os.listdir(p)) if x.lower().endswith(('.raw', '.wiff', '.d', '.mzml', '.mzxml', '.mzdata', '.mzdata.xml', '.mgf', '.cc', '.mzml.gz', '.mzxml.gz', '.mzdata.gz', '.mzdata.xml.gz', '.mgf.gz', '.t2d')) and not x.startswith('._')]
                                                                               if os.path.isdir(p) and not p.lower().endswith(('.d', '.raw')) else [p]) or ([p] if any('fid' in x for _, _, x in os.walk(p)) else [])]
     # A run given in several files is read once: from its .cc, else from its vendor file rather than a copy converted from it
-    from candycrunch.utils import format_composition, one_file_per_run, write_excel
+    from candycrunch.utils import format_composition, one_file_per_run, run_labels, write_excel
     filepaths = one_file_per_run(filepaths)
     if not filepaths:
         parser.error('no .raw/.wiff/.d/.mzML/.mzXML/.mzdata/.mgf/.cc files (or gzipped .mzML/.mzXML/.mzdata/.mgf) or MALDI-TOF spectra (Bruker flex, .t2d; text files are given one by one) found in --spectra_filepath')
@@ -206,7 +206,7 @@ def main(argv=None):
     if args.mirage:
         from candycrunch.reporting import mirage_report
         if len(filepaths) == 1:
-            mirage_report({os.path.splitext(os.path.basename(filepaths[0].rstrip('/\\')))[0]: tables[0][1]}, args.mirage, settings=args_dict, files=filepaths)
+            mirage_report({run_labels(filepaths)[0]: tables[0][1]}, args.mirage, settings=args_dict, files=filepaths)
         else:
             mirage_report(inference_dfs, args.mirage, features=combined_batch, settings=args_dict | {'intra_cat_thresh': args.intra_cat_thresh, 'top_n_isomers': args.top_n_isomers}, files=filepaths)
 

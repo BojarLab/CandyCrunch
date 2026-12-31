@@ -274,8 +274,8 @@ def one_file_per_run(paths):
    | Returns the paths kept
    """
     runs = [os.path.normpath(p).lower() for p in paths]
-    runs = [r + os.sep if not r.endswith(('.d', '.raw')) and os.path.isdir(r) else os.path.splitext(r.removesuffix('.gz').removesuffix('.xml'))[0].removesuffix('.mzdata')
-            for r in runs]
+    runs = [r + os.sep if not r.endswith(('.d', '.raw')) and os.path.isdir(p) else os.path.splitext(r.removesuffix('.gz').removesuffix('.xml'))[0].removesuffix('.mzdata')
+            for r, p in zip(runs, paths)]
     ranks = [0 if p.lower().endswith('.cc') else 1 if os.path.normpath(p).lower().endswith(('.raw', '.wiff', '.d')) else 2 for p in paths]
     best = {}
     for i, run in enumerate(runs):
@@ -605,7 +605,7 @@ def read_t2d(filepath):
         data = f.read()
     # The header holds the number of points and the size of the packed intensities, the flight time (ns) of the first point and the step to the next, and
     # the calibration: time offset, slope, a term of second order, and the precursor m/z (0 in an MS spectrum)
-    if data[:8] != b'\xf1\xb6\xa4\x00\x34\x12\x5a\xa5' or len(data) < 0x1e4 + struct.unpack_from('<I', data, 0xcc)[0]:
+    if data[:8] != b'\xf1\xb6\xa4\x00\x34\x12\x5a\xa5' or len(data) < 0x1e4 or len(data) < 0x1e4 + struct.unpack_from('<I', data, 0xcc)[0]:
         raise ValueError(f"{os.path.basename(filepath)} is not a .t2d file of a SCIEX TOF/TOF instrument, or it was cut short while being copied or downloaded")
     n, size, start, step = struct.unpack_from('<2I2d', data, 0xc8)
     offset, slope, second, precursor = struct.unpack_from('<4d', data, 0x10c)
@@ -649,7 +649,7 @@ def read_spectrum_text(filepath):
         raise ValueError(f"{os.path.basename(filepath)} holds no columns of m/z and intensities; CandyCrunch reads text files of spectra, not result tables")
     row = cells(lines[first], sep)
     table = pd.read_csv(io.StringIO(text), sep = sep or r'\s+', header = None, skiprows = first, names = range(len(row)), index_col = False, on_bad_lines = 'skip', skip_blank_lines = False,
-                        decimal = ',' if sep != ',' and any(',' in x for x in row) else '.').apply(pd.to_numeric, errors = 'coerce')
+                        decimal = ',' if sep != ',' and any(',' in x and number.match(x) for line in lines[first:] for x in cells(line, sep)) else '.').apply(pd.to_numeric, errors = 'coerce')
     # (a comment starts with #, but # can also name the column that numbers the peaks before their m/z)
     heads = [h for h in (cells(line, sep) for line in lines[:first]) if len(h) > 1 and (not h[0].startswith('#') or sep and h[0] == '#')]
     # (the names can go on after the last number, as those of an empty last column do; words with spaces between them name columns only if they are no more)
@@ -776,7 +776,7 @@ def read_mgf(filepath):
                     title = params.get('title', '')
                     span = re.search(r'(?i)elution from:\s*(\d*\.?\d+)\s*to\s*(\d*\.?\d+)', title)
                     rts = ([float(v) for v in re.findall(r'\d*\.?\d+(?:[eE][-+]?\d+)?', params['rtinminutes'])] if 'rtinminutes' in params else
-                           [float(v) for v in span.groups()] if span else [float(v) for v in re.findall(r'(?i)(\d*\.?\d+)\s*min(?:utes?)?\b', title)[-1:]])
+                           [float(v) for v in span.groups()] if span else [float(v) for v in re.findall(r'(?i)(\d*\.?\d+)\s*min(?:s|utes?)?\b', title)[-1:]])
                     if rts:
                         params['rtinseconds'], params['rt_from_title'] = (min(rts) + max(rts)) / 2 * 60, 'rtinminutes' not in params
                 yield {'params': params, 'm/z array': np.array(mzs), 'intensity array': np.array(ints)}

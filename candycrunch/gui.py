@@ -483,7 +483,7 @@ def _worker_main(jobs, messages, warm_up = False):
                 if len(files) == 1:
                     # n_jobs processes score fragments and find supporting peaks, the pure-Python half of a run (the model already uses every core)
                     df, spectra = cp.wrap_inference(files[0], spectra = True, n_jobs = settings['n_jobs'], **kwargs)
-                    tables, features = {os.path.splitext(os.path.basename(files[0]))[0]: (df, spectra)}, None
+                    tables, features = {run_labels(files)[0]: (df, spectra)}, None
                 else:
                     features, tables = cp.wrap_inference_batch(files, spectra = True, **kwargs, **{k: settings[k] for k in BATCH_KEYS})
                 # The results take the settings the run was processed with where its checks overrode those given (reducing end, glycan class, ...), which
@@ -3944,15 +3944,15 @@ class ResultsView(QWidget):
                        'others': [{**o, 'area': area(o['trace'], o['baseline']) if o['added'] else 0.0} for o in d['others']]}
         records = records[:k] + [new] + records[k + 1:]
         before, after = raw(table['xic'].iat[r]), raw(records)
+        # (the row's feature is looked up before the run's abundances move, as a feature is linked to the rows that add up to its abundance)
+        feature = (self.row if self.dataset.currentData() == FEATURES else self.feature_of(run, r)) if features is not None and run in features.columns else None
         table.at[table.index[r], 'xic'] = records
         scale = total / (total + after - before)
         table['rel_abundance'] = table['rel_abundance'] * scale
         table.loc[table.index[r], 'rel_abundance'] = after / (total + after - before) * 100
         if 'abundance' in table.columns:
             table.loc[table.index[r], 'abundance'] = table['abundance'].iat[r] + after - before
-        feature = None
         if features is not None and run in features.columns:
-            feature = self.row if self.dataset.currentData() == FEATURES else self.feature_of(run, r)
             features[run] = features[run] * scale
             if feature is not None:
                 features.loc[features.index[feature], run] += (after - before) / (total + after - before) * 100
@@ -6568,7 +6568,7 @@ class MainWindow(QMainWindow):
         if choose or not path:
             # Offered where these results were opened from or last saved, else named after their first run: every save offered results.candycrunch in the
             # runs' folder, so saving other results meant renaming them or overwriting the earlier ones
-            first = os.path.splitext(os.path.basename(os.path.normpath(self.results.session['experiments'][0]['files'][0])))[0]
+            first = run_labels(self.results.session['experiments'][0]['files'][:1])[0]
             path, _ = QFileDialog.getSaveFileName(self, 'Save results', self.session_path or os.path.join(self.store.value('folder', os.path.expanduser('~')),
                                                                                                          f'{first}.candycrunch'), 'CandyCrunch results (*.candycrunch)')
         if not path:

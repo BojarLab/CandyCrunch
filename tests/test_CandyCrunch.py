@@ -691,7 +691,8 @@ def test_mode_override(capsys):
     example = str(BASE_DIR / 'candycrunch' / 'example_PGM_O-glycans.xlsx')
     overridden = wrap_inference(example, 'O', max_charge = 3, modification = '2AB')
     assert capsys.readouterr().out.count('Overriding to negative mode') == 1
-    assert overridden.equals(wrap_inference(example, 'O', modification = '2AB'))
+    # (a list of one reducing end is that reducing end)
+    assert overridden.equals(wrap_inference(example, 'O', modification = ['2AB']))
     wrap_inference(example, 'O', sample_prep = 'permethylated', max_charge = 3)
     assert RUN_ADDUCTS.get() == ()
 
@@ -943,6 +944,13 @@ def test_transitions_without_ms2(tmp_path, capsys):
     acetate = wrap_inference(str(path), 'O', transitions = entries, run_anion = 'Acetate')
     added = fill_transitions({'survey': wrap_inference(str(path), 'O', transitions = entries[:1], run_anion = 'Acetate', spectra = True)}, entries[1:], [str(path)])[0]['survey'][0]
     assert np.allclose(added['abundance'], acetate['abundance'])
+    # a run whose MS2 spectra give no glycan peak (its first one alone) is the rows of its transition list too, in the same columns and with the settings its checks overrode
+    first = next(b for b in blocks if not re.search(r'accession="MS:1000511"[^>]*value="1"', b))
+    (tmp_path / 'one.mzML').write_text(text[:text.index(blocks[0])] + ''.join(b for b in blocks if b is first or re.search(r'accession="MS:1000511"[^>]*value="1"', b)) +
+                                       text[text.index(blocks[-1]) + len(blocks[-1]):], encoding = 'utf-8')
+    capsys.readouterr()
+    one = wrap_inference(str(tmp_path / 'one.mzML'), 'O', transitions = entries, spectra = True)[0]
+    assert 'gave a glycan peak' in capsys.readouterr().out and list(one['top1_pred']) == list(df['top1_pred']) and list(one.columns) == list(df.columns) and one.attrs['overrides'] == {}
 
 
 def test_isomer_groups_follow_ms1_peaks():
@@ -1941,7 +1949,7 @@ def test_divalent_cations():
     assert dict(zip(out['top1_pred'], out['num_spectra'])) == dict(zip(glycans, (13, 8)))
 
 
-def test_hexose_ladder_candidates():
+def test_hexose_ladder_candidates(tmp_path):
     # Reduced glucose oligomers sit 0.05 Da from sulfated core 2 O-glycans (Hex4 667.23 / Hex1HexNAc2S1 667.18, Hex5 829.28 / Hex2HexNAc2S1 829.24): a spectrum
     # whose base peak is the 2,4A ion next to the reducing end (383 for Hex4, 545 for Hex5) with the next one (221, 383) among its top fragments is the 1-4 linked
     # chain, as the only candidate, also where the run's classes have the Hex composition (O); the sulfated core 2 (base peak M - Gal, 282 GlcNAc-6S) keeps its
@@ -1960,6 +1968,13 @@ def test_hexose_ladder_candidates():
     out = assign_candidate_structures(rung.copy(), maps[1], maps[0], maps[2], 0.5, 'negative', 0, ms1_ppm = 20)
     assert out['hexose_ladder'].all() and {stringify_dict(c) for c in out['composition']} == {'Hex10'} and set(out['charge']) == {2}
     assert not assign_candidate_structures(rung.copy(), maps[1], maps[0], maps[2], 0.5, 'negative', 0)['hexose_ladder'].any()
+    # the chains tell no glycan class, in a batch as in a run: O-glycan runs with a ladder (here its rungs alone, Hex4 to Hex8) are not made free glycans
+    rungs = [(n * 162.0528 + 19.019, {n * 162.0528 - 265.091: 100.0, n * 162.0528 - 427.141: 30.0, **{k * 162.0528 + 17.0033: 12.0 - k for k in range(2, n)}}) for n in range(4, 9)]
+    for name in ('a.mgf', 'b.mgf'):
+        (tmp_path / name).write_text(''.join(f'BEGIN IONS\nTITLE=run.{i}.{i}.1\nRTINSECONDS={600 + 180 * (i // 4) + 3 * (i % 4)}\nPEPMASS={rungs[i // 4][0]:.4f} 1000\nCHARGE=1-\n' +
+                                             ''.join(f'{m:.4f} {x}\n' for m, x in sorted(rungs[i // 4][1].items())) + 'END IONS\n' for i in range(20)))
+    features, _ = wrap_inference_batch([str(tmp_path / 'a.mgf'), str(tmp_path / 'b.mgf')], 'O', 1.0)
+    assert 'glycan_class' not in features.attrs['overrides'] and sum(set(c) == {'Hex'} for c in features['composition']) >= 4
 
 
 def test_settled_linkages():
@@ -2371,9 +2386,10 @@ def test_maldi_readers(tmp_path):
         (tmp_path / name).write_bytes(bytes(header) + packed)
         df, survey = read(tmp_path / name)
         assert np.allclose(strongest(*survey[0]) if not precursor else np.sort(list(df['peak_d'][0])[:4]), list(peaks), atol = 0.02) and df['m/z'].tolist() == [1700.0] * bool(precursor)
-    (tmp_path / 'short.t2d').write_bytes((tmp_path / 'ms.t2d').read_bytes()[:5000])
-    with pytest.raises(ValueError, match = 'cut short'):
-        load_spectra_filepath(str(tmp_path / 'short.t2d'))
+    for size in (5000, 100):
+        (tmp_path / 'short.t2d').write_bytes((tmp_path / 'ms.t2d').read_bytes()[:size])
+        with pytest.raises(ValueError, match = 'cut short'):
+            load_spectra_filepath(str(tmp_path / 'short.t2d'))
     # text: a profile without header lines, a table of several spectra, a peak list that names its columns, and a decimal comma
     np.savetxt(tmp_path / 'a.xy', np.stack([grid, ints], axis = 1), fmt = ['%.4f', '%d'])
     df, survey = read(tmp_path / 'a.xy')
@@ -2386,6 +2402,9 @@ def test_maldi_readers(tmp_path):
     assert np.allclose(survey[0], [[1257.42, 1485.53], [730.2, 987.0]])
     (tmp_path / 'd.txt').write_text('1257. 730.\n1485.53 987\n1663.58 .5\n')
     assert np.allclose(read(tmp_path / 'd.txt')[1][0], [[1257.0, 1485.53, 1663.58], [730.0, 987.0, 0.5]])
+    # (a decimal comma also counts where the first row has whole numbers)
+    (tmp_path / 'i.txt').write_text('m/z\tIntens.\n1257\t730\n1485,53\t987,5\n')
+    assert np.allclose(read(tmp_path / 'i.txt')[1][0], [[1257.0, 1485.53], [730.0, 987.5]])
     # the text export of a LIFT spectrum, named for its precursor as flexAnalysis and Bruker's own folders name it
     for psd_name in ('HMO-2-LIFT1700.txt', '1700.0_LIFT.txt'):
         (tmp_path / psd_name).write_bytes((tmp_path / 'a.xy').read_bytes())
@@ -2482,6 +2501,10 @@ def test_maldi_quantification(tmp_path, capsys, monkeypatch):
     # masses that no glycan has are no glycans
     assert len(wrap_inference(write('other.csv', {'x': spectrum(amounts['Control'], masses + rng.uniform(-8, 8, len(masses)))}), 'N', modification = 'custom', max_charge = 1)) < 5
     assert 'hardly any peak' in capsys.readouterr().out
+    # and a spectrum copied without its acqus is none, which the run says in terms of MALDI-TOF
+    (tmp_path / 'bare' / '1SRef').mkdir(parents = True)
+    (tmp_path / 'bare' / '1SRef' / 'fid').write_bytes(bytes(400))
+    assert wrap_inference(str(tmp_path / 'bare'), 'N', modification = 'custom', max_charge = 1).empty and 'no MALDI-TOF spectrum with peaks' in capsys.readouterr().out
     # the user's own list alone, from the command line
     from candycrunch import cli
     cli.main(['--spectra_filepath', path, '--glycan_class', 'N', '--modification', 'unreduced', '--max_charge', '1', '--glycan_database', 'H5N2', 'H5N4F1', 'H5N4', '--composition_format', 'letters',
@@ -2500,6 +2523,15 @@ def test_maldi_quantification(tmp_path, capsys, monkeypatch):
     assert len(tables['msms']) == 1 and named['top1_pred'].endswith('GlcNAc(b1-4)[Fuc(a1-6)]GlcNAc') and named[['n_files_ms2', 'evidence_msms', 'evidence_plate']].tolist() == [1, 'ms2', 'ms1_only']
     assert abs(named['plate'] - shares(df, 'rel_abundance')['H5N4F1']) < 1e-6 and (features['n_files_ms2'] == 0).sum() == len(features) - 1 == len(df) - 1
     assert np.allclose(np.sort(features['plate']), np.sort(df['rel_abundance'])) and (tables['plate']['evidence'] == 'ms1_only').all()
+    # (its rows as in a batch of plates alone, with their charge carrier and notes)
+    assert (tables['plate']['adduct'] == 'Na+').all() and tables['plate']['notes'].str.startswith('MS signal only').all()
+    # with the defaults, the plate, which states no ion mode, is read in the mode its own spectra show, whatever the MS/MS file before it states
+    capsys.readouterr()
+    features, _ = wrap_inference_batch([str(tmp_path / 'msms.mzXML'), path], 'N', 1.0)
+    assert 'left out' not in capsys.readouterr().out and np.allclose(np.sort(features['plate']), np.sort(df['rel_abundance']))
+    # (on its own, the MS/MS file has no MS spectra to show its charge carrier, and the run says how to name it, as does a batch of such files)
+    assert wrap_inference(str(tmp_path / 'msms.mzXML'), 'N', modification = 'custom', max_charge = 1).empty and '--adducts Na+' in capsys.readouterr().out
+    assert wrap_inference_batch([str(tmp_path / 'msms.mzXML')], 'N', 1.0, modification = 'custom', max_charge = 1)[0].empty and '--adducts Na+' in capsys.readouterr().out
     # (a run with MS/MS spectra that starts over keeps its MS spectra, here for a class its glycans are of)
     several = (tmp_path / 'msms.mzXML').read_text()
     scan = several[several.index('<scan'):several.index('</msRun>')]
@@ -2539,8 +2571,8 @@ def test_maldi_quantification(tmp_path, capsys, monkeypatch):
         assert len(set(names) & set(found)) >= 25 and all(abs(found.get(n, 0) - x) < 0.15 * x + 0.5 for n, x in zip(names, amount / amount.sum() * 100)) and 'both ion modes' in capsys.readouterr().out
     features, tables = wrap_inference_batch([mzxml('neg.mzXML', [('-', negative)]), mzxml('pos.mzXML', [('+', positive)])], 'N', 1.0, modification = 'custom', max_charge = 1)
     assert len(tables['neg']) >= 25 and len(tables['pos']) >= 25 and tables['neg']['adduct'].isna().all() and (tables['pos']['adduct'] == 'Na+').all()
-    # a transition list needs retention times, which these files do not have
-    features, _ = wrap_inference_batch([path], 'N', 1.0, modification = 'custom', max_charge = 1, transitions = [{'name': 'x', 'composition': {'Hex': 5, 'HexNAc': 4}, 'RT': 10.0}])
+    # a transition list needs retention times, which these files do not have (one file, here as a string, is a batch of one)
+    features, _ = wrap_inference_batch(path, 'N', 1.0, modification = 'custom', max_charge = 1, transitions = [{'name': 'x', 'composition': {'Hex': 5, 'HexNAc': 4}, 'RT': 10.0}])
     assert 'give its glycans as glycan_database' in capsys.readouterr().out and np.allclose(np.sort(features['plate']), np.sort(df['rel_abundance']))
     # a batch without any glycan has the columns of one with glycans, and a folder of spectra keeps its whole name
     blank = [write(f'blank {k}.csv', {'x': 300 * np.exp(-grid / 1000)}) for k in range(2)]
@@ -2548,9 +2580,13 @@ def test_maldi_quantification(tmp_path, capsys, monkeypatch):
     assert features.empty and set(features.columns) >= {'top1_pred', 'm/z', 'RT', 'composition', 'blank 0', 'blank 1', 'evidence_blank 0'}
     (tmp_path / 'patient 1.5').mkdir()
     assert candycrunch.utils.run_labels([str(tmp_path / 'patient 1.5'), 'runs/a.b.mzML']) == ['patient 1.5', 'a.b']
+    # and two such folders are two runs, also under a path with capitals on a file system that tells them from small letters
+    (tmp_path / 'Plate' / 'Patient 1.5').mkdir(parents = True)
+    (tmp_path / 'Plate' / 'Patient 1.6').mkdir()
+    assert len(candycrunch.utils.one_file_per_run([str(tmp_path / 'Plate' / name) for name in ('Patient 1.5', 'Patient 1.6')])) == 2
 
 
-def test_maldi_divalent_carrier():
+def test_maldi_divalent_carrier(tmp_path, capsys):
     # A calcium ion carries one charge by taking a proton's place besides, [M+Ca-H]+, not [M+Ca]+
     rng = np.random.default_rng(0)
     comps = [{'Hex': h, 'HexNAc': n, 'dHex': f} for h, n in ((3, 2), (5, 2), (6, 2), (3, 3), (4, 3), (5, 3), (3, 4), (4, 4), (5, 4), (3, 5), (4, 5), (5, 5), (6, 5), (7, 6)) for f in (0, 1)]
@@ -2560,6 +2596,10 @@ def test_maldi_divalent_carrier():
     mzs, areas = map(np.array, zip(*sorted(peaks + list(zip(rng.uniform(900, 2600, 400), rng.uniform(5, 15, 400))))))
     rows, _ = candycrunch.prediction.quantify_maldi([(mzs, areas)], [tuple(sorted(c.items())) for c in comps], adducts = ['Ca2+'])
     assert len(rows) == len(comps) and np.allclose(np.sort(rows.index.values), np.sort(masses), atol = 0.01)
+    # and a run names that ion
+    np.savetxt(tmp_path / 'ca.txt', np.stack([mzs, areas], axis = 1), fmt = '%.4f')
+    wrap_inference(str(tmp_path / 'ca.txt'), 'N', modification = 'custom', max_charge = 1, adducts = ['Ca2+'])
+    assert 'as [M+Ca-H]+ ions' in capsys.readouterr().out
 
 
 def test_wrap_inference_refuses_dia_runs():
@@ -3519,6 +3559,9 @@ def test_agilent_mgf(tmp_path):
                             '204.0867 500\n366.1395 300\nEND IONS\n' for i, z in enumerate(['1+', '0', '2+', '3+'])))
     df = load_spectra_filepath(str(path))
     assert df.attrs == {'detected_trap': 'other', 'detected_mode': 'positive'} and df['precursor_charge'].tolist()[2:] == [2, 3]
+    # (and, in a file without RTINSECONDS, the time)
+    path.write_text(re.sub(r'RTINSECONDS=.*\n', '', path.read_text()))
+    assert np.allclose(load_spectra_filepath(str(path))['RT'], [8.0, 8.1, 8.2, 8.3])
     # Other titles do not name the survey scans' analyzer, but accurate precursor m/z lie within a few ppm when an ion is fragmented again, those of ion traps do not
     rng = np.random.default_rng(0)
     for spread, trap in ((2e-6, 'tof'), (1e-4, None)):
