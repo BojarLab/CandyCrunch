@@ -12,8 +12,8 @@ import numpy as np
 import pandas as pd
 from glycowork.glycan_data.loader import stringify_dict
 from glycowork.motif.processing import canonicalize_iupac
-from glycowork.motif.tokenization import composition_to_mass, get_ion_mzs, glycan_to_composition
-from candycrunch.prediction import ISOTOPE_SPACING, PROTON_MASS, RUN_ANION, RUN_CENTER, acidic_count, bin_intensities, get_adduct_list, load_spectra_filepath, plain_composition, wrap_inference
+from glycowork.motif.tokenization import composition_to_mass, glycan_to_composition
+from candycrunch.prediction import ISOTOPE_SPACING, PROTON_MASS, RUN_ANION, RUN_CENTER, acidic_count, bin_intensities, get_adduct_list, get_ion_mzs, load_spectra_filepath, plain_composition, wrap_inference
 
 SPECTRUM_COLUMNS = ['spec_id', 'peak_d', 'RT', 'rt_range', 'intensity', 'num_spectra', 'model_input', 'RT2']
 # Where a label's structure came from: its mapping row's RT as the mapping gives it (fewer than 5 anchors), shifted by the median offset, by the fitted

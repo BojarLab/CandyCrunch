@@ -810,6 +810,8 @@ def test_candycrumbs_phosphorylcholine_loss():
     assert names(pc, 1136.3552) == {'M_NMe3'}
     assert not names(pc, 1136.3552, disable_global_mods = True)
     assert not names(plain, 971.2997)
+    # (nor does its diester lose HPO3, as a phosphate does)
+    assert not names(pc, 1115.4624) and names(pc.replace('PCho', 'P'), 1030.3733) == {'M_PO4'}
     assert abs(get_fragment_mass(pc, 'M_NMe3', -1, mass_tag) - 1136.3552) < 1e-3
     assert domon_costello_to_label(['M_NMe3']) == 'M - NMe_{3}'
     # in positive mode it leaves as protonated phosphocholine and choline

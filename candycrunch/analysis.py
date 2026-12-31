@@ -1434,8 +1434,9 @@ def update_global_mods(subg, global_mods, special_residues, amide_label = False)
     if 'C2HD3O2' in global_mods and not any(map_to_basic(v, obfuscate_ptm = False).startswith('HexA') and not v.startswith('IdoA2S') for v in all_labels if len(v) > 1):
         subg_global_mods = [x for x in subg_global_mods if x is None or 'C2HD3O2' not in x or x == 'C2HD3O2']
     # residue by residue (the joined labels of Glc(a1-4)Ara contain GlcA), with every uronic acid (IdoA, GalA) as HexA and only phosphate
-    # substituents (Man6P, GlcNAcOP) as P, not the P of Pen, Pse, Pyr or Prop; a derivatized carboxyl (derivatize_carboxyls) loses no CO2
-    present_specials = [x for x in special_residues if any(re.search(r'(\d|O)P(?![a-z])', v) if x == 'P' else x in v or (
+    # substituents (Man6P, GlcNAcOP) as P, not the P of Pen, Pse, Pyr or Prop, nor that of PCho and PEtN, diesters that lose no HPO3; a derivatized carboxyl
+    # (derivatize_carboxyls) loses no CO2
+    present_specials = [x for x in special_residues if any(re.search(r'(\d|O)P(?![a-z]|Cho|EtN)', v) if x == 'P' else x in v or (
         x == 'HexA' and map_to_basic(v, obfuscate_ptm = False).startswith(x)) for v in all_labels if len(v) > 1 and v not in CARBOXYL_LABELS)]
     if not present_specials:
         return subg_global_mods
@@ -2714,8 +2715,9 @@ def get_initial_global_mods(nx_mono, charge, disable_global_mods = False, max_gl
     labels = [v for v in node_attributes(nx_mono, 'string_labels').values() if len(v) > 1]
     special_mod_residues = ['Neu5Ac', 'Neu5Gc', 'Neu5Az', 'Neu5Gly', 'GlcA', 'HexA', 'Kdn', 'PCho', 'S', 'P']
     # residue by residue (the joined labels of Glc(a1-4)Ara contain GlcA), with every uronic acid (IdoA, GalA) as HexA and only phosphate
-    # substituents (Man6P, GlcNAcOP) as P, not the P of Pen, Pse, Pyr or Prop; a derivatized carboxyl (derivatize_carboxyls) loses no CO2
-    present_special_residues = [x for x in special_mod_residues if any(re.search(r'(\d|O)P(?![a-z])', v) if x == 'P' else x in v or (
+    # substituents (Man6P, GlcNAcOP) as P, not the P of Pen, Pse, Pyr or Prop, nor that of PCho and PEtN, diesters that lose no HPO3; a derivatized carboxyl
+    # (derivatize_carboxyls) loses no CO2
+    present_special_residues = [x for x in special_mod_residues if any(re.search(r'(\d|O)P(?![a-z]|Cho|EtN)', v) if x == 'P' else x in v or (
         x == 'HexA' and map_to_basic(v, obfuscate_ptm = False).startswith(x)) for v in labels if v not in CARBOXYL_LABELS)]
     combos = sorted(global_mods)
     if max_global_mods > 1:

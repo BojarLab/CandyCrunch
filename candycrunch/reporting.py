@@ -135,6 +135,9 @@ def glycan_report(features, runs, filepath = None, spectra_filepaths = None, sta
             if df.attrs.get('ms1') is None:
                 raise ValueError(f"The internal standard is measured in the runs' MS1 survey scans, which {r} does not hold (as .mgf files and .xlsx spectra tables do not).")
             ms1, trap = df.attrs['ms1'][:4], df.attrs.get('detected_ms1_trap') in ('linear', 'amazon')
+            # (an uncalibrated run reads its ions tens of ppm off, which its results are corrected by)
+            if (offset := runs[r].attrs.get('mz_offset')):
+                df['m/z'], ms1 = df['m/z'] / (1 + offset * 1e-6), (ms1[0], (ms1[1] / (1 + offset * 1e-6)).astype(ms1[1].dtype), *ms1[2:])
             analyzers[r] = (df.attrs.get('detected_ms1_trap'), df.attrs.get('detected_trap'))
             # Each feature's RT in this run: that of the run's row of it where the run reports it (of its structure, or composition, the one nearest to it on
             # the batch's reference clock), else the feature's RT taken back by the run's drift. The feature table's RTs are the reference file's, and a run
