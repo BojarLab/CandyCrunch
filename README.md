@@ -56,7 +56,7 @@ If you would like to run our main inference function from the command line, you 
 --mass_tag, type=float: only if modification = "custom", mass of custom reducing end tag; default:None <br />
 --lc, type=string: type of liquid chromatography; options are 'PGC', 'C18', 'other', and 'infusion' (direct infusion without LC: each precursor's spectra are one row; spectra without retention times, such as an mgf of an infusion or a single spectrum, are processed so whatever lc says); default:'PGC' <br />
 --trap, type=string: type of mass analyzer that records the MS2 spectra (the survey scan analyzer is read from the file); options are 'linear', 'orbitrap', 'amazon', and 'other'; the instrument stored in the file overrides it; default:'linear' <br />
---rt_min, type=float: whether only spectra from a minimum retention time (in minutes) onward should be considered; default:0 (runs longer than 20 min then skip their first 2 min) <br />
+--rt_min, type=float: whether only spectra from a minimum retention time (in minutes) onward should be considered; default:0 (runs longer than 25 min then skip their first 2 min) <br />
 --rt_max, type=float: whether only spectra up to a maximum retention time (in minutes) should be considered; default:0 (all; in runs longer than 40 min, rows in the last 10% need a peak of their own over a low background) <br />
 --rt_diff, type=float: maximum retention time difference (in minutes) to peak apex that can be grouped with that peak; default:1.0 <br />
 --spectra, type=bool: whether to also output the actual spectra used for prediction, as a peak_d column; default:False <br />
@@ -135,7 +135,7 @@ modification, type=string or list: reducing-end modification of glycans; options
 mass_tag, type=float: only if modification = "custom", mass of custom reducing end tag; default:None <br />
 lc, type=string: type of liquid chromatography; options are 'PGC', 'C18', 'other', and 'infusion' (direct infusion without LC: each precursor's spectra are one row; spectra without retention times, such as an mgf of an infusion or a single spectrum, are processed so whatever lc says); default:'PGC' <br />
 trap, type=string: type of mass analyzer that records the MS2 spectra (the survey scan analyzer is read from the file); options are 'linear', 'orbitrap', 'amazon', and 'other'; the instrument stored in the file overrides it; default:'linear' <br />
-rt_min, type=float: whether only spectra from a minimum retention time (in minutes) onward should be considered; default:0 (runs longer than 20 min then skip their first 2 min) <br />
+rt_min, type=float: whether only spectra from a minimum retention time (in minutes) onward should be considered; default:0 (runs longer than 25 min then skip their first 2 min) <br />
 rt_max, type=float: whether only spectra up to a maximum retention time (in minutes) should be considered; default:0 (all; in runs longer than 40 min, rows in the last 10% need a peak of their own over a low background) <br />
 rt_diff, type=float: maximum retention time difference (in minutes) to peak apex that can be grouped with that peak; default:1.0 <br />
 pred_thresh, type=float: minimum model probability of a structure among the isomers of its composition; default:0.01 <br />

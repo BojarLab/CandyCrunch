@@ -384,6 +384,10 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
             shifts = row_shift[~np.isnan(given_rts)]
             rt_shift = float(np.median(shifts))
             alignment = 'model' if np.ptp(shifts) > 0 else 'none' if rt_shift == 0.0 else 'median'
+    # Per input and row: the input passes, sits at the row's Mass, and has its composition (for the two checks of the shift that follow)
+    ids, counted = {}, ~np.isnan(given_rts) & ~own
+    row_key, input_key = np.array([ids.setdefault(k, len(ids)) for k in keys]), np.array([ids.get(k, -1) for k in input_keys])
+    at_row = (fits | other_charge) & passing[:, None] & (input_key[:, None] == row_key[None, :])
     if len(offsets) >= 5 and alignment != 'dropped':
         # The whole map then checks the shift: each anchor is one input per composition, and where those inputs are other isomers' peaks (offsets in two
         # clusters, or a minority mode the agreeing anchors picked: 8 of 17 at -2.5 min against a plain median of 0.0) the shift moves the map off its
@@ -392,10 +396,6 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
         # several classes come from reference runs of their own, so one map's rows can sit on their peaks while another's are off). On 320 runs scored
         # against their MS1 maxima with MS2: 33 better, 8 worse, rows within 1 / 0.5 min of a maximum 12283 / 10971 -> 12474 / 10984 (a 5% margin, or
         # only alternatives at least half the window away, did worse)
-        ids = {}
-        row_key, input_key = np.array([ids.setdefault(k, len(ids)) for k in keys]), np.array([ids.get(k, -1) for k in input_keys])
-        at_row = (fits | other_charge) & passing[:, None] & (input_key[:, None] == row_key[None, :])
-        counted, input_rts = ~np.isnan(given_rts) & ~own, inputs['RT'].to_numpy(dtype = float)
         # (an own row anchoring by its map RT counts as placed where the shift puts that RT within rt_window of its own RT, its peak: without it, the
         # inputs of the one or two other rows of a mostly own map decided against every own row, and shifts of 1-2.5 min that the own rows agreed on
         # went back to none; but only where its offset lies within rt_window of the shift the fit gives it, as one off the map's gradient is a map RT
@@ -414,6 +414,17 @@ def label_inputs(inputs, mapping, mz_tolerance = 0.5, rt_window = 1.0, crumbs_th
             shifts = row_shift[~np.isnan(given_rts)]
             rt_shift = float(np.median(shifts))
             alignment = 'model' if np.ptp(shifts) > 0 else 'none' if rt_shift == 0.0 else 'median'
+    if len(offsets) >= 5 and counted.any() and (alignment == 'dropped' or np.nanmedian(np.abs(row_shift[counted])) > rt_window / 10):
+        # RTs read in the run itself are not always in an RT_<run> column (in a map whose every row names one run they are the RT column), and rt_window
+        # cannot tell a shift under a minute from none: where a composition's strongest input is another isomer or anomer than its row's, the anchors'
+        # median moved such a map 0.3-0.6 min off its peaks, or their scatter dropped its RTs. So no shift is applied where at least half of the rows
+        # with a passing input have one within a tenth of rt_window of the RT as given, and >= 10% more of them than with the shift (rows with an RT of
+        # their own in the run count neither here nor for the size of the shift)
+        sharp = lambda rts: int((at_row & (np.abs(input_rts[:, None] - rts[None, :]) <= rt_window / 10)).any(axis = 0)[counted].sum())
+        here, there = sharp(given_rts), sharp(map_rts + row_shift)
+        if here >= max(5, 0.5 * at_row.any(axis = 0)[counted].sum(), 1.1 * there, there + 1):
+            rt_shift, map_rts, row_shift, past, alignment, drift = 0.0, given_rts.copy(), np.zeros(len(map_rts)), np.zeros(len(map_rts), bool), 'none', None
+            own_intercepts, fixed = {}, {}
 
     # Rows without structure move as the structured rows of their map file: by the drift (or the shift before a map file switched) with the acidic
     # residues of a composition, by a switched map file's own shift; elsewhere by the run's shift. With the median instead, where the drift has a

@@ -2624,7 +2624,7 @@ class SettingsPanel(FormArea):
         self.inputs['rt_min'] = _spin(0, 1000, 1, 2, ' min')
         self.inputs['rt_max'] = _spin(0, 1000, 1, 2, ' min')
         self.inputs['rt_max'].setSpecialValueText('end of run')
-        self.inputs['rt_min'].setToolTip('Spectra before this retention time are left out; at 0, runs longer than 20 min skip their first 2 min')
+        self.inputs['rt_min'].setToolTip('Spectra before this retention time are left out; at 0, runs longer than 25 min skip their first 2 min')
         self.inputs['rt_max'].setToolTip('Spectra after this retention time are left out; at end of run, in runs longer than 40 min, rows in the last 10% need a peak of their own over a low background')
         self.inputs['rt_diff'] = _spin(0.05, 10, 0.25, 2, ' min')
         self.inputs['rt_diff'].setToolTip('Maximum retention time difference to a peak apex that is still grouped with that peak')
