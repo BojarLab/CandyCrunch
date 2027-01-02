@@ -247,8 +247,46 @@ def unactivated(filter_string):
     return bool(stage) and not any(float(e) for e in re.findall(r'@[a-z]+([\d.]+)', stage[-1][1]))
 
 
-# The averagine envelope of averaged_precursor_mz per carbon count
+# The averagine envelope of averaged_precursor_mz per carbon count, with its norm
 _AVERAGINE = {}
+# The isotope steps averaged_precursor_mz sums the survey scans at: the offsets it weighs (-3 to +1), each with the step before it and the five after
+_AVERAGED_STEPS = np.arange(-4, 8)
+
+
+def _averaged_sums_loop(mzs, ints, offsets, first, last, lows, highs):
+    n = lows.shape[0]
+    total, weighted = np.zeros(n), np.zeros(n)
+    for scan in range(first, last):
+        lo, end = int(offsets[scan]), int(offsets[scan + 1])
+        for j in range(n):
+            # the first peak at or above the window, looked for from where the window before it began, in steps that double: a precursor's windows lie close together in a scan
+            step, hi = 1, lo
+            while hi < end and mzs[hi] < lows[j]:
+                lo = hi + 1
+                hi += step
+                step <<= 1
+            if hi > end:
+                hi = end
+            while lo < hi:
+                mid = (lo + hi) >> 1
+                if mzs[mid] < lows[j]:
+                    lo = mid + 1
+                else:
+                    hi = mid
+            # the strongest peak of the window, the first of equals
+            if lo < end and mzs[lo] <= highs[j]:
+                k, i = lo, lo + 1
+                while i < end and mzs[i] <= highs[j]:
+                    if ints[i] > ints[k]:
+                        k = i
+                    i += 1
+                total[j] += ints[k]
+                weighted[j] += mzs[k] * ints[k]
+    return total, weighted
+
+
+# _averaged_sums_loop compiled on the first call, or None without numba (as _MATCH_COMPILED of analysis.py)
+_AVERAGED_COMPILED = []
 
 
 def averaged_precursor_mz(ms1, rt, mz, charge, averaged = 6, isotope_spacing = ISOTOPE_SPACING):
@@ -268,30 +306,41 @@ def averaged_precursor_mz(ms1, rt, mz, charge, averaged = 6, isotope_spacing = I
     """
     rts, mzs, ints, offsets = ms1
     center = max(int(np.searchsorted(rts, rt)) - 1, 0)
-    steps = np.arange(-4, 8)
     # every isotope step's window in a scan at once
-    targets = mz + steps * isotope_spacing / charge
+    targets = mz + _AVERAGED_STEPS * isotope_spacing / charge
     lows, highs = targets * (1 - 1e-5), targets * (1 + 1e-5)
-    total, weighted = np.zeros(len(steps)), np.zeros(len(steps))
-    for scan in range(max(center - averaged, 0), min(center + averaged + 1, len(rts))):
-        scan_mz, scan_int = mzs[offsets[scan]:offsets[scan + 1]], ints[offsets[scan]:offsets[scan + 1]]
-        lo, hi = np.searchsorted(scan_mz, lows), np.searchsorted(scan_mz, highs, side = 'right')
-        for j in np.flatnonzero(hi > lo):
-            k = lo[j] + int(np.argmax(scan_int[lo[j]:hi[j]]))
-            total[j] += scan_int[k]
-            weighted[j] += scan_mz[k] * scan_int[k]
-    # the averagine envelope of a precursor this heavy, kept per carbon count, as scipy's binom.pmf costs as much as the rest of the call
+    first, last = max(center - averaged, 0), min(center + averaged + 1, len(rts))
+    if not _AVERAGED_COMPILED:
+        try:
+            from numba import njit
+            _AVERAGED_COMPILED.append(njit(cache = True)(_averaged_sums_loop))
+        except ImportError:
+            _AVERAGED_COMPILED.append(None)
+    # the strongest peak of each window in each scan, summed: compiled where numba is installed and the store holds arrays, by numpy otherwise, to the same sums
+    if _AVERAGED_COMPILED[0] is not None and isinstance(mzs, np.ndarray) and isinstance(ints, np.ndarray) and isinstance(offsets, np.ndarray):
+        total, weighted = _AVERAGED_COMPILED[0](mzs, ints, offsets, first, last, lows, highs)
+    else:
+        total, weighted = np.zeros(len(targets)), np.zeros(len(targets))
+        for scan in range(first, last):
+            scan_mz, scan_int = mzs[offsets[scan]:offsets[scan + 1]], ints[offsets[scan]:offsets[scan + 1]]
+            lo, hi = np.searchsorted(scan_mz, lows), np.searchsorted(scan_mz, highs, side = 'right')
+            for j in np.flatnonzero(hi > lo):
+                k = lo[j] + int(np.argmax(scan_int[lo[j]:hi[j]]))
+                total[j] += scan_int[k]
+                weighted[j] += scan_mz[k] * scan_int[k]
+    # the averagine envelope of a precursor this heavy and its norm, kept per carbon count, as scipy's binom.pmf costs as much as the rest of the call
     carbons = int((mz - PROTON_MASS) * charge / 111 * 5.1)
     if carbons not in _AVERAGINE:
         from scipy.stats import binom
-        _AVERAGINE[carbons] = np.concatenate([[0.0], binom.pmf(np.arange(6), carbons, 0.011)])
-    expected = _AVERAGINE[carbons]
+        expected = np.concatenate([[0.0], binom.pmf(np.arange(6), carbons, 0.011)])
+        _AVERAGINE[carbons] = (expected, np.linalg.norm(expected))
+    expected, norm = _AVERAGINE[carbons]
     best, offset = -1.0, 0
     for step in (-3, -2, -1, 0, 1):
-        j = step + 4
-        observed = np.concatenate([[total[j - 1]], total[j:j + 6]])
+        # the step before the offset, which a monoisotopic peak leaves empty, and the six from it on; a vector's norm is the root of its dot product with itself
+        observed = total[step + 3:step + 10]
         if observed.sum() > 0:
-            fit = float(observed.dot(expected) / (np.linalg.norm(observed) * np.linalg.norm(expected)))
+            fit = float(observed.dot(expected) / (np.sqrt(observed.dot(observed)) * norm))
             if fit > best * 1.05:
                 best, offset = fit, step
     j = offset + 4

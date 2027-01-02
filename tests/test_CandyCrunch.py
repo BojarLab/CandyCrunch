@@ -4387,6 +4387,14 @@ def test_mass_spec_helpers_from_glycopeptide_search():
     assert len(trace) > 5 and trace.max() == 1000
     assert coeluting_lighter_ion(ms1, 500.0, 2, 1.0, 17.0) and not coeluting_lighter_ion(ms1, 500.0, 2, 1.0, 40.0)
     assert np.isclose(averaged_precursor_mz(ms1, 1.0, 500.0, 2), 500.0, atol = 0.01) and np.isclose(averaged_precursor_mz(ms1, 1.0, 500.5017, 2), 500.0, atol = 0.01)
+    # Its sums are compiled where numba is installed, and the same by numpy and from a store of lists: an envelope, a lone peak, and no peak, over 13, 5, and 1 survey scans
+    import candycrunch.prediction as ccp
+    asked = [(m, k) for m in (500.0, 500.5017, 491.5, 700.0) for k in (6, 2, 0)]
+    read, compiled = [averaged_precursor_mz(ms1, 1.0, m, 2, k) for m, k in asked], ccp._AVERAGED_COMPILED[:]
+    ccp._AVERAGED_COMPILED[:] = [None]
+    assert read == [averaged_precursor_mz(ms1, 1.0, m, 2, k) for m, k in asked]
+    ccp._AVERAGED_COMPILED[:] = compiled
+    assert read == [averaged_precursor_mz((rts, mzs, ints, offsets), 1.0, m, 2, k) for m, k in asked] and read[9:] == [700.0] * 3
     # The envelope at 500.0 (2+) is a reading whose M sits there: one isotope step heavier (M at 500.5017) loses, and so does one a step lighter, whose M finds no peak
     from candycrunch.prediction import envelope_reading
     shape = [1.0, 0.6, 0.2, 0.05]

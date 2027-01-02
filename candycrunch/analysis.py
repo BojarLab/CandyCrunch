@@ -5550,7 +5550,8 @@ def place_peak_label(px, py, label, placed, bounds, fontsize, attempts, pad = 1.
     across other peaks), while a label without one is placed only where it is free; reserved: the boxes of such places of labels yet to come, kept clear. A label
     too long to stand where there is room (in the half of a mirror, a long name over a small peak) lies across its peak, ha 'center', to be drawn unrotated;
     extent: (width, height) of a box placed level over (under) its peak, or beside it from its top, in place of the label's text, such as a fragment's drawing.
-    must: a label without a home that has no free place takes the nearest beside its peak, across other peaks if need be, rather than none.
+    must: a label without a home that has no free place takes the nearest beside its peak, across other peaks if need be, rather than none; 'anywhere': across
+    leaders too, so that only the labels placed keep it from a place.
     Returns (x offset, y offset, ha, va, box as (x0, y0, x1, y1)), or None where it does not fit"""
     from viscose.text import width
     length, thickness = width(label, fontsize) if extent is None else 0.0, 1.2 * fontsize
@@ -5703,7 +5704,7 @@ def place_peak_label(px, py, label, placed, bounds, fontsize, attempts, pad = 1.
     if found is None and (home is not None or must):
         # its own place taken after all (by a label placed before it or a cartoon's leader), or none where it must be named: the nearest beside its peak,
         # across other peaks if need be, but never across a leader or a label
-        found = nearest(1)
+        found = nearest(1) or (nearest(0) if must == 'anywhere' else None)
     if found is None:
         return None
     (_, alignment, vertical, *_), (x_offset, y_offset, box, padded) = found
@@ -6282,10 +6283,12 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     | cartoons (dict): fragment IUPAC (of a composition, followed by the loss or charge it shows, e.g., 'N1 -H2O') -> True to draw that fragment's cartoon
     |                  before all others, the last one in the dict first (beyond max_glycan_cartoons and max shift, across other leaders if need be, and smaller if
     |                  it is too tall for the room above the axes), its 'xy' from cartoon_boxes to draw it there as long as the spot is free, else as with True,
-    |                  False to leave it out; the axes'
+    |                  False to leave it out; or the m/z of an annotated peak (negative for the mirror's) -> True to name that peak whatever its intensity, after all
+    |                  others, False to leave its label, or its composition's cartoon, undrawn with its room kept, so that nothing else moves; the axes'
     |                  cartoon_fragments maps every peak with a cartoon fragment to (fragment IUPAC, drawn), their peak_labels list every label as a dict of
     |                  'xy' (peak in data coordinates), 'text', and 'box' (its extent in points from its peak), and their cartoon_boxes every cartoon drawn as a dict
-    |                  of 'xy' (m/z and fraction of the axes' height of its center), 'box' (its extent in points from there), 'fragment', and 'peaks'; default:None
+    |                  of 'xy' (m/z and fraction of the axes' height of its center), 'box' (its extent in points from there), 'fragment', 'peaks', and 'names' (whether
+    |                  it stands in place of its peaks' labels, as a composition's does), and their hidden_labels the labels and cartoons left undrawn, in the same form; default:None
     | palette (string): viscose palette of a new figure; default:None (one chosen with viscose.set_palette, else CandyCrunch's)
     | mirror (dict): a second spectrum of the same precursor drawn below the axis, annotated with the same input, e.g., the EThcD or ETD scan an HCD scan
     |                triggered: 'mzs' and 'intensities', and optionally 'charge' (default: charge), 'mass_threshold', 'hit_dict' (its CandyCrumbs output), 'title'
@@ -6402,7 +6405,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     # leader whenever it had to move; anything that cannot be placed at all is dropped rather than overlaid
     figure = ax.figure.layout()
     frame_x, frame_y, frame_width, frame_height = ax.rect
-    placed, label_tops, ax.peak_labels, ax.cartoon_boxes, ax.mirror_labels, label_leaders, leaders = [], {}, [], [], [], [], []
+    placed, label_tops, ax.peak_labels, ax.cartoon_boxes, ax.mirror_labels, ax.hidden_labels, label_leaders, leaders = [], {}, [], [], [], [], [], []
     zero = float(ax.page(mz_values[0], 0.0)[1])
     # A structure's glycan-only ions get a cartoon; on a peptide-bearing fragment the picture would just repeat the intact glycan. One cartoon per distinct
     # structure, anchored on its most intense member with a leader from every peak it explains: an oxonium series shares a structure and differs only by a
@@ -6456,6 +6459,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
                 ions[str(token)] = (abs(peak[1]), id(peak))
     ladder_ion = lambda peak, named = {i for _, i in ions.values()}: id(peak) in named
     worth = lambda peak: abs(peak[1]) >= annotation_threshold * 100 or peak[5] == 0 or ladder_ion(peak)
+    switched = lambda mz, rel_int: cartoons.get(-mz if rel_int < 0 else mz)
     for peak in peaks:
         # A leader to a noise-level peak is a line across the plot for nothing, so a cartoon only claims the peaks that were worth labeling in the first place
         if worth(peak) and (shown := picture(peak, hit_dict)) is not None and not shown[3]:
@@ -6465,10 +6469,12 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     def peak_labels(found, hits = None):
         """(m/z, relative intensity, label, color, drawing) of a spectrum's annotated peaks worth a label, diagnostic peaks and then the ions the peptide ladder
         counts first, each group most intense first; with hits, the drawing (key,
-        fragment IUPAC, loss or charge, peptide part) of each composition's peak whose cartoon is not switched off, drawn in place of its text where it fits"""
+        fragment IUPAC, loss or charge, peptide part) of each composition's peak whose cartoon is not switched off, drawn in place of its text where it fits;
+        the peaks switched on by their m/z (cartoons) last, so that they take no other label's room"""
         return [(mz, rel_int, f'{mz:.2f}  {label}' if mz_labels else label, DIAGNOSTIC_COLOR if rank == 0 else PEAK_COLORS.get(kind, 'b1'),
                  shown if hits is not None and composition and (shown := picture(peak, hits)) is not None and cartoons.get(shown[0]) is not False else None)
-                for peak in sorted(found, key = lambda x: (x[5] > 0, not ladder_ion(x), -abs(x[1]))) if worth(peak) for mz, rel_int, label, kind, _, rank in [peak]]
+                for peak in sorted(found, key = lambda x: (switched(*x[:2]) is True, x[5] > 0, not ladder_ion(x), -abs(x[1]))) if worth(peak) or switched(*peak[:2])
+                for mz, rel_int, label, kind, _, rank in [peak]]
 
     # Vector glyphs (utils.fragment_glyph), in points per symbol, whose box includes the die-cut halo they are drawn on
     pts = 30 * glycan_zoom
@@ -6488,6 +6494,8 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
         each keeps that place for itself, so that none loses its name to labels moved off other peaks"""
         taken, spots, xbounds = [], {}, (frame_x, frame_x + frame_width)
         for mz, rel_int, label, color, drawing in peak_labels(found, hits):
+            if switched(mz, rel_int):
+                continue
             px, py = (float(v) for v in ax.page(mz, rel_int))
             lift = 7.0 if color == DIAGNOSTIC_COLOR else 0.0
             spot = place_peak_label(px, py, label, taken, bounds, label_fontsize, max_label_levels, lift = lift, downward = downward, xbounds = xbounds,
@@ -6507,7 +6515,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
         # each label, drawing, and leader lights up with its peak in an interactive SVG, by the name the peak's stick has
         named_ion = {p[0]: p[2] for p in found}
         # the peaks that keep their label first, so that the labels found room for anew only take the room left
-        labels = sorted(peak_labels(found, hits if pictured else None), key = lambda label: label[0] not in keep)
+        labels = sorted(peak_labels(found, hits if pictured else None), key = lambda label: (switched(*label[:2]) is True, label[0] not in keep))
         reserved = [(spot[4][0] - 1.5, spot[4][1] - 1.5, spot[4][2] + 1.5, spot[4][3] + 1.5) for mz, *_ in labels if (spot := keep.get(mz, (None,))[0]) is not None]
         if mz_labels:
             labels += [(mz, rel_int, f'{mz:.2f}', 'grey', None) for mz, rel_int in sorted(zip(mzs, rels), key = lambda x: -abs(x[1]))
@@ -6522,15 +6530,16 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
             others = reserved[1:] if mz in keep else []
             # a composition's cartoon where it is free, else its name
             home, drawn = keep.get(mz, (None, False))
+            must = 'anywhere' if switched(mz, rel_int) else mz in required
             spot = place_peak_label(px, py, label, placed, bounds, label_fontsize, max_label_levels, lift = lift, downward = downward, sticks = sticks,
                                     xbounds = (frame_x, frame_x + frame_width), lines = list(lines or []) + label_leaders, reserved = others,
-                                    extent = extent(*drawing[1:], pts)[:2], home = home if drawn else None, must = mz in required) if drawing else None
+                                    extent = extent(*drawing[1:], pts)[:2], home = home if drawn else None, must = must) if drawing else None
             if spot is None:
                 drawing = None
                 spot = place_peak_label(px, py, label, placed, bounds, label_fontsize, max_label_levels, lift = lift, downward = downward,
                                         sticks = None if color == 'grey' else sticks, xbounds = (frame_x, frame_x + frame_width),
                                         lines = None if color == 'grey' else list(lines or []) + label_leaders,
-                                        home = None if drawn else home, reserved = others, must = mz in required)
+                                        home = None if drawn else home, reserved = others, must = must)
             if mz in keep:
                 reserved.pop(0)
             if spot is None:
@@ -6542,7 +6551,10 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
                 if np.any((mzs >= x0) & (mzs <= x1) & ((rels < edge) if downward else (rels > edge)) & (mzs != mz)):
                     placed.pop()
                     continue
-            if drawing:
+            off = switched(mz, rel_int) is False
+            if off:
+                pass
+            elif drawing:
                 # the peptide part, the symbols, centered in height, and the loss or charge right of them
                 _, height, (left, bottom, right, top), extra, beside, before = extent(*drawing[1:], pts)
                 ax.annotate(drawing[1], (mz, rel_int), offset = ((box[0] + box[2] - beside + before) / 2 - px, box[1] + (height - top + bottom) / 2 - py),
@@ -6555,7 +6567,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
                 ax.annotate(label, (mz, rel_int), offset = (x_offset, y_offset), size = label_fontsize, color = color, ha = alignment, va = vertical,
                             rotation = 0.0 if alignment == 'center' else 90.0, halo = 0.0, clip = True, name = named_ion.get(mz))
             record.append({'xy': (mz, rel_int), 'text': drawing[0] if drawing else label, 'box': (box[0] - px, box[1] - py, box[2] - px, box[3] - py)})
-            if not downward:
+            if not downward and not off:
                 label_tops[mz] = ((box[0] + box[2]) / 2, box[3])
             # A label moved off its peak, up or sideways, gets a leader from the peak's top to the middle of its near end
             # a label slid in from a side of the axes still stands over its peak
@@ -6563,7 +6575,8 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
                                                                                                                      box[2] >= frame_x + frame_width + 1.5 - 1e-3))
             if abs(y_offset) > 8 + lift or shifted:
                 end = ((box[0] + box[2]) / 2 - px if shifted else x_offset, (box[1] if y_offset > 0 else box[3]) - py - np.sign(y_offset))
-                ax.plot([mz, mz], [rel_int, rel_int], color = color, lw = 0.4, dash = (0.4, 0.7), offset = [(0.0, 0.0), end], z = 2, name = named_ion.get(mz))
+                if not off:
+                    ax.plot([mz, mz], [rel_int, rel_int], color = color, lw = 0.4, dash = (0.4, 0.7), offset = [(0.0, 0.0), end], z = 2, name = named_ion.get(mz))
                 label_leaders.append(((px, py), (px + end[0], py + end[1])))
 
     above, below = (frame_y if mirror is None else zero, frame_y + frame_height), (frame_y, zero)
@@ -6590,7 +6603,7 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
             ax.annotate(extra, (to_mz(x + width / 2 - beside + 1.5), (y + height / 2 - frame_y) / frame_height), size = label_fontsize, color = 'ink', ha = 'left',
                         va = 'center', y_fraction = True, name = names)
         ax.cartoon_boxes.append({'xy': (to_mz(x), (y + height / 2 - frame_y) / frame_height), 'box': (-width / 2, -height / 2, width / 2, height / 2), 'y_fraction': True,
-                                 'fragment': key, 'peaks': [m[1] for m in members]})
+                                 'fragment': key, 'peaks': [m[1] for m in members], 'names': composition})
         drawn_leaders = []
         for end, (_, mz, _) in zip(ends, members):
             if end is not None:
@@ -6858,7 +6871,12 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     if layout:
         leaders = []
         for key, (box, paths, c) in layout.items():
-            leaders += draw_cartoon(key, pictures[key][0], (box[0] + box[2]) / 2, box[1], c[4], c[5], pts, c[6], c[7], c[8], c[2], paths)
+            on = [(m, path) for m, path in zip(c[2], paths) if cartoons.get(m[1]) is not False]
+            if on:
+                leaders += draw_cartoon(key, pictures[key][0], (box[0] + box[2]) / 2, box[1], c[4], c[5], pts, c[6], c[7], c[8], *zip(*on))
+            else:
+                ax.hidden_labels.append({'xy': (to_mz((box[0] + box[2]) / 2), ((box[1] + box[3]) / 2 - frame_y) / frame_height), 'y_fraction': True, 'fragment': key,
+                                         'box': (-c[4] / 2, -c[5] / 2, c[4] / 2, c[5] / 2), 'peaks': [m[1] for m in c[2]]})
     if composition and groups:
         ax.cartoon_fragments = {mz: (key, key in shown) for key, members in groups.items() for _, mz, _ in members}
     if mirror is not None:
@@ -6944,7 +6962,11 @@ def plot_annotated_spectrum(input_string, spectrum, intensities = None, mass_thr
     # A peak carries its fragment's color where it is named, by its label or a cartoon's leader, and stays gray like an unannotated one where it is not: in glycopeptide HCD
     # spectra 70% of the annotated peaks lie below the label threshold and 10% find no room, and colored without a name they read as missing labels; the fragment table and the
     # summary list them all. One collection per spectrum, in the same order (a vlines call per peak took ~80 ms of every spectrum the app draws)
-    named = {label['xy'][0] for label in ax.peak_labels} | led
+    hidden = [label for label in ax.peak_labels + ax.mirror_labels if switched(*label['xy']) is False]
+    for labels in (ax.peak_labels, ax.mirror_labels):
+        labels[:] = [label for label in labels if not any(label is h for h in hidden)]
+    ax.hidden_labels += hidden
+    named = {label['xy'][0] for label in ax.peak_labels} | {mz for mz in led if cartoons.get(mz) is not False}
     for found, names in ((peaks, named), (mirror_peaks, {label['xy'][0] for label in ax.mirror_labels})):
         found = [p for p in found if p[0] in names or p[5] == 0]
         if found:

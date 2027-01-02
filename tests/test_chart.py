@@ -383,6 +383,33 @@ def test_composition_cartoons_name_their_peaks():
     assert 'N1 -H2O' not in {box['fragment'] for box in ax.cartoon_boxes} and 'HexNAc-H2O' in {label['text'] for label in ax.peak_labels}
 
 
+def test_annotations_switched_by_their_peaks():
+    # By the m/z of its peak (negative in the mirror), a label or a composition's cartoon is left undrawn, its peak gray and its room kept, and a peak below the label threshold
+    # is named; nothing else of the picture moves
+    from candycrunch.analysis import plot_annotated_spectrum, AA_masses
+    from glycowork.motif.tokenization import PROTON_MASS
+    seq = 'VQPFNVTQGK'
+    b = [sum(AA_masses[x] for x in seq[:i]) + PROTON_MASS for i in (2, 3, 4)]
+    y1 = sum(AA_masses[x] for x in seq) + 18.010565 + 203.079373 + PROTON_MASS
+    hcd = {204.0867: 100.0, 186.0761: 40.0, 366.1395: 60.0, b[0]: 40.0, b[1]: 30.0, b[2]: 20.0, y1: 1.0}
+
+    def draw(cartoons = None):
+        _, ax = plot_annotated_spectrum('VQPFN*H3N4F1*VTQGK', list(hcd), list(hcd.values()), charge = 2, mass_threshold_ppm = 10, fragmentation_method = 'HCD', cartoons = cartoons,
+                                        mirror = {'mzs': list(hcd), 'intensities': list(hcd.values()), 'kwargs': {'fragmentation_method': 'HCD', 'mass_threshold_ppm': 10}})
+        shown = {(-1 if label['xy'][1] < 0 else 1) * label['xy'][0]: (label['text'], label['box']) for label in ax.peak_labels + ax.mirror_labels}
+        shown |= {box['peaks'][0]: (box['fragment'], box['xy']) for box in ax.cartoon_boxes}
+        return shown, {x for art in ax.artists if art['kind'] == 'vsegs' and art.get('lw') == 1.3 for x in art['x']}, ax
+    base, colored, ax = draw()
+    assert {b[0], -b[0], 204.0867, 366.1395} <= set(base) and y1 not in base and ax.hidden_labels == [] and all(box['names'] for box in ax.cartoon_boxes)
+    for mz in (b[1], -b[0], 204.0867):
+        shown, _, ax = draw({mz: False})
+        assert shown == {k: v for k, v in base.items() if k != mz} and len(ax.hidden_labels) == 1
+    both, sticks, _ = draw({b[1]: False, -b[1]: False})
+    assert b[1] in colored and b[1] not in sticks and len(both) == len(base) - 2
+    shown, sticks, _ = draw({y1: True})
+    assert {k: v for k, v in shown.items() if k != y1} == base and shown[y1][0] == 'Pep + N1' and y1 in sticks
+
+
 def test_z_ions_are_radicals():
     # CandyCrunch's z is the radical (z-dot) and its z+1 is z-dot + H: labels, the fragment table, and the peptide ladder write them with the dot, every other ion type as before
     import viscose as vc

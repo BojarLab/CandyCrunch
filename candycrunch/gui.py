@@ -1691,7 +1691,7 @@ class SpectrumPanel(QWidget):
         self.spec, self.ahead, self.cache = None, [], {}
         self.annotator.done.connect(self.show_figure)
         self.annotator.prefetched.connect(self.store)
-        self.fragment_html, self.hover_targets, self.label_targets, self.stick_targets, self.hovered, self.toggles = '', [], [], [], None, {}
+        self.fragment_html, self.hover_targets, self.label_targets, self.stick_targets, self.hovered, self.toggles, self.named = '', [], [], [], None, {}, set()
         # The fragment table's peaks per spectrum shown, the supporting peaks listed above it, and the column it is sorted by (its index, whether descending)
         self.fragment_sections, self.support_html, self.fragment_sort = [], '', (0, False)
         self.controls = QHBoxLayout()
@@ -1829,13 +1829,13 @@ class SpectrumPanel(QWidget):
         self.spec, self.ahead, self.toggles = (args, kwargs), list(prefetch), {}
         self.resubmit()
 
-    def make_request(self, structure, mzs, intensities, charge, mass_tag, sample_prep, ms3 = (), candidates = (), toggles = None, ion_trap = False, mirror = None, **kwargs):
+    def make_request(self, structure, mzs, intensities, charge, mass_tag, sample_prep, ms3 = (), candidates = (), toggles = None, ion_trap = False, mirror = None, figsize = None, **kwargs):
         """ms3: (m/z, number of MS3 spectra) of the peaks isolated for MS3, which get a clickable marker that emits ms3_clicked with their index;
         candidates: competing structures whose distinguishing peaks are listed; ion_trap: whether the MS2 spectra are ion-trap CID, the only data the linkage
         reading of a lone Neu5Ac (supporting_ions) was measured on; mirror: a second spectrum of the same precursor drawn below the axis and annotated with the same
         structure, e.g., the EThcD or ETD scan an HCD scan triggered, as a dict of 'mzs', 'intensities', and optionally 'charge', 'tolerance' and 'unit' ('Da' or
         'ppm'; default: the panel's), 'kwargs' (its CandyCrumbs settings, e.g., {'fragmentation_method': 'EThcD'}), and 'title'; the request is drawn for the
-        panel's current size and settings"""
+        panel's current settings, and its current size unless figsize, in inches, is given"""
         size = self.stack.size()
         choice = self.fragment_types.currentData()
         from candycrunch.analysis import RADICAL_METHODS
@@ -1849,7 +1849,7 @@ class SpectrumPanel(QWidget):
                    'mass_tag': mass_tag, 'sample_prep': sample_prep, 'ms3': [float(p) for p, _ in ms3], 'ms3_spectra': [int(n) for _, n in ms3],
                    'candidates': list(candidates), 'kwargs': kwargs, 'tolerance': self.tolerance.value() if ppm is None else ppm * 1e-3, 'ppm': ppm,
                    'cartoons': self.cartoons.isChecked(), 'toggles': dict(toggles or {}), 'ion_trap': bool(ion_trap),
-                   'figsize': (max(size.width(), 360) / 100, max(size.height(), 270) / 100), 'mirror': None, 'palette': _themed(self.palette)}
+                   'figsize': figsize or (max(size.width(), 360) / 100, max(size.height(), 270) / 100), 'mirror': None, 'palette': _themed(self.palette)}
         if mirror is not None:
             # its tolerance as the spectrum's: a Da window, or ppm with its Da value at m/z 1000 for deisotoping
             unit, value = mirror.get('unit', self.unit.currentData()), mirror.get('tolerance', self.tolerance.value())
@@ -1859,10 +1859,11 @@ class SpectrumPanel(QWidget):
         request['key'] = repr(sorted((k, list(v.items()) if k == 'toggles' else sorted(v.items()) if isinstance(v, dict) else v) for k, v in request.items()))
         return request
 
-    def resubmit(self):
+    def resubmit(self, keep_size = False):
+        """keep_size: at the size the spectrum shown was drawn at, which may be some pixels off the panel's since, so that toggling an annotation moves no other"""
         if self.spec is None:
             return
-        self.request = self.make_request(*self.spec[0], toggles = self.toggles, **self.spec[1])
+        self.request = self.make_request(*self.spec[0], toggles = self.toggles, figsize = self.drawn[0]['figsize'] if keep_size and self.drawn is not None else None, **self.spec[1])
         ahead = [r for r in (self.make_request(*a, **k) for a, k in self.ahead) if r['key'] not in self.cache and r['key'] != self.request['key']]
         if self.request['key'] in self.cache:
             # Drawn before or ahead: shown at once, and the annotation thread drops whatever it was doing for the new neighbors
@@ -2037,15 +2038,30 @@ class SpectrumPanel(QWidget):
                                                      if mirror is not None else [])
         self.support_html = ''
         self.show_fragments()
-        # Hovering a fragment label shows the observed and theoretical m/z of its peak, and hovering a cartoon that of the peaks it stands for
-        fragments = getattr(figure.axes[0], 'cartoon_fragments', {})
-        self.label_targets = [(LabelTarget(figure.axes[0], label), [(None, tips[label['xy'][0]] + (f'<br>Click to {"hide" if fragments[label["xy"][0]][1] else "draw"} its cartoon' if label['xy'][0] in fragments else ''),
-                                                                     fragments[label['xy'][0]][0] if label['xy'][0] in fragments else None)])
-                              for label in figure.axes[0].peak_labels if label['xy'][0] in tips]
-        self.label_targets += [(LabelTarget(figure.axes[0], label), [(None, mirror_tips[label['xy'][0]], None)])
-                               for label in getattr(figure.axes[0], 'mirror_labels', []) if label['xy'][0] in mirror_tips]
-        self.label_targets += [(LabelTarget(figure.axes[0], box), [(None, '<br>'.join([tips[mz] for mz in box['peaks'] if mz in tips] + ['Click to hide this cartoon']), box['fragment'])])
-                               for box in figure.axes[0].cartoon_boxes]
+        # Hovering a fragment label shows the observed and theoretical m/z of its peak, and hovering a cartoon that of the peaks it stands for. A click toggles what it is on: a
+        # structure's cartoon, by itself or by its peak's label, or else the annotation of a peak (toggle_labels), a composition's cartoon being one
+        ax = figure.axes[0]
+        names = {mz for box in ax.cartoon_boxes if box['names'] for mz in box['peaks']}
+        fragments = {} if any(box['names'] for box in ax.cartoon_boxes) else getattr(ax, 'cartoon_fragments', {})
+        self.named = {label['xy'][0] for label in ax.peak_labels} | names | {-label['xy'][0] for label in getattr(ax, 'mirror_labels', [])}
+        self.label_targets = [(LabelTarget(ax, label), [(None, tips[mz] + (f'<br>Click to {"hide" if fragments[mz][1] else "draw"} its cartoon' if mz in fragments else '<br>Click to hide this label'),
+                                                         fragments[mz][0] if mz in fragments else (mz,))])
+                              for label in ax.peak_labels if (mz := label['xy'][0]) in tips]
+        self.label_targets += [(LabelTarget(ax, label), [(None, mirror_tips[mz] + '<br>Click to hide this label', (-mz,))])
+                               for label in getattr(ax, 'mirror_labels', []) if (mz := label['xy'][0]) in mirror_tips]
+        self.label_targets += [(LabelTarget(ax, box), [(None, '<br>'.join([tips[mz] for mz in box['peaks'] if mz in tips] + ['Click to hide this cartoon']),
+                                                        tuple(box['peaks']) if box['names'] else box['fragment'])]) for box in ax.cartoon_boxes]
+        # An annotation hidden by a click kept its room, so a second click there brings it back
+        for label in getattr(ax, 'hidden_labels', []):
+            mzs = tuple(label['peaks']) if 'peaks' in label else (label['xy'][0] * (-1 if label['xy'][1] < 0 else 1),)
+            self.label_targets.append((LabelTarget(ax, label), [(None, '<br>'.join([(mirror_tips if mz < 0 else tips).get(abs(mz), '') for mz in mzs] + ['Click to show its label']), mzs)]))
+        # The stick of an annotated peak too, named or not (below the label threshold, or hidden by a click): the shorter ones first, as a taller one can be met above them
+        zero, top, lower = float(ax.page(0.0, 0.0)[1]), max(peaks.values()) or 1, max(mirror_peaks.values()) or 1 if mirror is not None else 1
+        sticks = [(mz, 100 * peaks[mz] / top, tip) for mz, tip in tips.items()] + [(-mz, -100 * mirror_peaks[mz] / lower, tip) for mz, tip in mirror_tips.items()]
+        for mz, height, tip in sorted(sticks, key = lambda stick: abs(stick[1])):
+            rise = float(ax.page(abs(mz), height)[1]) - zero
+            self.stick_targets.append((LabelTarget(ax, {'xy': (abs(mz), height), 'box': (-1.0, min(0.0, -rise), 1.0, max(0.0, -rise))}),
+                                       [(None, f'{tip}<br>Click to {"hide" if mz in self.named else "show"} its label', (mz,))]))
         self.show_support(support)
         self.annotated.emit(self.request, self.summary.text())
         # Once laid out; the press that asked for this spectrum took the tooltip away, and a new canvas has no cursor yet
@@ -2105,12 +2121,12 @@ class SpectrumPanel(QWidget):
         menu.addAction('Save fragment table…', self.export_fragments)
         menu.addAction('Show the whole spectrum', self.toolbar.home)
         if self.toggles:
-            menu.addAction('Reset fragment cartoons', self.reset_cartoons)
+            menu.addAction('Reset annotations', self.reset_cartoons)
         menu.exec(self.canvas.mapToGlobal(position))
 
     def reset_cartoons(self):
         self.toggles = {}
-        self.resubmit()
+        self.resubmit(keep_size = True)
 
     def sort_fragments(self, url):
         """A click on a column's title (its link, the column's index) sorts the fragment table by it, a second click the other way round; relative intensity
@@ -2207,8 +2223,8 @@ class SpectrumPanel(QWidget):
         self.hover(event)
 
     def at_mouse(self, event):
-        """What the mouse is on, as (highlight in the SNFG drawing, tooltip, what a click acts on: the index of an MS3 peak or the fragment of a cartoon), which hovering and
-        clicking share, so that a click does what the tooltip and the cursor said"""
+        """What the mouse is on, as (highlight in the SNFG drawing, tooltip, what a click acts on: the index of an MS3 peak, the fragment of a structure's cartoon, or the m/z of
+        the peaks whose label to toggle), which hovering and clicking share, so that a click does what the tooltip and the cursor said"""
         # Newest first, so support markers win over the MS3 triangles; labels and cartoons (no 'ind') next, and the sticks that reach up into their labels last
         for artist, meta in list(reversed(self.hover_targets)) + self.label_targets + self.stick_targets:
             hit, info = artist.contains(event)
@@ -2220,18 +2236,33 @@ class SpectrumPanel(QWidget):
         action = self.at_mouse(event)[2] if event.button == 1 else None
         if isinstance(action, int):
             self.ms3_clicked.emit(action)
+        elif isinstance(action, tuple):
+            self.toggle_labels(action)
         elif action is not None:
             self.toggle_cartoon(action)
+
+    def toggle_labels(self, mzs):
+        """Hides the label of a peak (mzs: its m/z, negative in the mirror; those of all its peaks for a composition's cartoon, which stands in place of their labels) if it is
+        shown, else shows it, whatever the peak's intensity; the rest of the picture stays as it is"""
+        shown = any(mz in self.named for mz in mzs)
+        for mz in mzs:
+            # a second click goes back to what the spectrum shows by itself
+            if self.toggles.get(mz) is shown:
+                del self.toggles[mz]
+            else:
+                self.toggles[mz] = not shown
+        self.resubmit(keep_size = True)
 
     def toggle_cartoon(self, frag_iupac):
         """Hides a fragment's cartoon if it is drawn, else draws it (every peak of one fragment shares its cartoon). The rest of the picture is settled by that: the cartoons drawn
         stay where they are, and those left out for want of room stay out, so that a click changes only what it was on"""
         ax = self.canvas.figure.axes[0]
         shown = {box['fragment']: box['xy'] for box in ax.cartoon_boxes}
-        self.toggles = {f: False for f in [f for f, _ in ax.cartoon_fragments.values()] + list(self.toggles) if f not in shown} | shown
+        labels = {mz: on for mz, on in self.toggles.items() if not isinstance(mz, str)}
+        self.toggles = labels | {f: False for f in [f for f, _ in ax.cartoon_fragments.values()] + [f for f in self.toggles if isinstance(f, str)] if f not in shown} | shown
         self.toggles.pop(frag_iupac)
         self.toggles[frag_iupac] = frag_iupac not in shown
-        self.resubmit()
+        self.resubmit(keep_size = True)
 
     def clear_highlight(self):
         if self.hovered is not None:

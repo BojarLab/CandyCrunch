@@ -1166,6 +1166,69 @@ def test_gui_cartoon_clicks(app, monkeypatch):
     assert panel.canvas.cursor().shape() == Qt.PointingHandCursor
 
 
+def test_gui_label_clicks(app, monkeypatch):
+    import time
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
+    from glycowork.motif.tokenization import PROTON_MASS
+    from candycrunch import gui
+    from candycrunch.analysis import AA_masses
+    seq = 'VQPFNVTQGK'
+    b = [sum(AA_masses[x] for x in seq[:i]) + PROTON_MASS for i in (2, 3, 4)]
+    y1 = sum(AA_masses[x] for x in seq) + 18.010565 + 203.079373 + PROTON_MASS
+    hcd = {204.0867: 100.0, 186.0761: 40.0, 366.1395: 60.0, b[0]: 40.0, b[1]: 30.0, b[2]: 20.0, y1: 3.0}
+    panel, tips = gui.SpectrumPanel(), []
+    panel.resize(900, 500)
+    panel.show()
+    monkeypatch.setattr(gui.QToolTip, 'showText', lambda pos, text, *args: tips.append(text))
+
+    def drawn():
+        end = time.time() + 120
+        while (panel.drawn is None or panel.drawn[0]['key'] != panel.request['key']) and time.time() < end:
+            app.processEvents()
+            time.sleep(0.01)
+        ax = panel.canvas.figure.axes[0]
+        return {(-1 if label['xy'][1] < 0 else 1) * label['xy'][0]: (label['text'], label['box']) for label in ax.peak_labels + ax.mirror_labels} | {
+            box['peaks'][0]: (box['fragment'], box['xy']) for box in ax.cartoon_boxes}
+
+    def spot(target):
+        px, py = target.ax.page(*target.xy)
+        py = target.ax.rect[1] + target.xy[1] * target.ax.rect[3] if target.fraction else py
+        return px + (target.box[0] + target.box[2]) / 2, py + (target.box[1] + target.box[3]) / 2
+
+    def click(target):
+        # apart in time, as two quick clicks on one spot are a double click
+        QTest.qWait(app.styleHints().mouseDoubleClickInterval() + 50)
+        x, y = panel.canvas.to_widget(*spot(target))
+        QTest.mouseClick(panel.canvas, Qt.LeftButton, Qt.NoModifier, QPoint(round(x), round(y)))
+
+    panel.annotate('VQPFN*H3N4F1*VTQGK', list(hcd), list(hcd.values()), 2, None, 'underivatized', fragmentation_method = 'HCD',
+                   mirror = {'mzs': list(hcd), 'intensities': list(hcd.values()), 'kwargs': {'fragmentation_method': 'HCD'}})
+    base = drawn()
+    # Every label of either spectrum and every cartoon says that a click hides it
+    assert {mz for _, [(_, _, mzs)] in panel.label_targets for mz in mzs} == set(base) == panel.named and y1 not in base
+    assert all(tip.endswith(('Click to hide this label', 'Click to hide this cartoon')) for _, [(_, tip, _)] in panel.label_targets)
+    for mz in (b[1], -b[0], 204.0867):
+        find = lambda: next(target for target, [(_, _, mzs)] in panel.label_targets if mzs == (mz,))
+        click(find())
+        # It goes alone, the rest stays where it was, and a click on the place it left brings it back
+        assert drawn() == {k: v for k, v in base.items() if k != mz} and panel.toggles == {mz: False}
+        panel.hover(gui.ChartEvent(*spot(find())))
+        assert tips[-1].endswith('Click to show its label') and panel.canvas.cursor().shape() == Qt.PointingHandCursor
+        click(find())
+        assert drawn() == base and panel.toggles == {}
+    # A peak too small for a label gets one by a click on its stick, which another click takes away, and a reset puts all back
+    stick = lambda mz: next(target for target, [(_, _, mzs)] in panel.stick_targets if mzs == (mz,))
+    click(stick(y1))
+    assert {k: v for k, v in drawn().items() if k != y1} == base and y1 in panel.named
+    click(stick(y1))
+    assert drawn() == base and panel.toggles == {}
+    click(stick(b[2]))
+    assert b[2] not in drawn() and panel.toggles
+    panel.reset_cartoons()
+    assert drawn() == base and not panel.toggles
+
+
 def test_gui_ms3_hover_and_menu(app, monkeypatch):
     import time
     from candycrunch import gui
