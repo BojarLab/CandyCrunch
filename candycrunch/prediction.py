@@ -6211,11 +6211,13 @@ def finalise_predictions(df_out, get_missing, mode, modification, mass_tag, ppm_
             shown = [isomer_by_ions(top1, [p[0] for p in preds], comp, peaks, mz) if isinstance(top1, str) and preds and abs(z) == 1 else top1
                      for top1, preds, comp, peaks, mz, z in zip(df_out['top1_pred'], df_out['predictions'], df_out['composition'], df_out['peak_d'], df_out.index, df_out['charge'])]
             # (the isomer leads the predictions: it and the candidate that led them swap their weights)
-            for i, (g, top1, preds) in enumerate(zip(shown, df_out['top1_pred'], df_out['predictions'])):
+            swapped = []
+            for g, top1, preds in zip(shown, df_out['top1_pred'], df_out['predictions']):
                 if isinstance(g, str) and g != top1:
                     own = next(p for p in preds if p[0] == g)
-                    df_out['predictions'].iat[i] = [(g, *preds[0][1:])] + [(p[0], *own[1:]) if p is preds[0] else p for p in preds if p is not own]
-            df_out['top1_pred'] = shown
+                    preds = [(g, *preds[0][1:])] + [(p[0], *own[1:]) if p is preds[0] else p for p in preds if p is not own]
+                swapped.append(preds)
+            df_out['predictions'], df_out['top1_pred'] = swapped, shown
     except ValueError:
         pass
     # Keep or remove spectra that still lack a prediction after all this (canonicalize_biosynthesis drops confidence-less database guesses)
@@ -10150,7 +10152,7 @@ def wrap_inference(spectra_filepath, glycan_class, model = None, glycans = glyca
                                                ms1_ppm_floor = ms1_ppm_floor, ion_trap = trap in ('linear', 'amazon'), xic_details = spectra, run_anion = run_anion, allowed = allowed)
     if df_out.attrs.get('run_anion') and not run_anion:
         print(f"{os.path.basename(spectra_filepath)}: neutral glycans ionize largely as {df_out.attrs['run_anion']} adducts ({df_out.attrs['anion_shares'][df_out.attrs['run_anion']]:.2f} of the signal of their own ions), whose ions count for their abundances.")
-    report_main_adduct(os.path.basename(spectra_filepath), [df_out], lone)
+    report_main_adduct(os.path.basename(spectra_filepath), [df_out], lone = lone)
     # The other of N and O (O-glycans in an N-glycan release, N-glycans in an O-glycan one), then free glycans (free oligosaccharides of milk or other body
     # fluids carried along by a glycan release): if >= 2 rows have a structure only that class has, the clusters without a row are processed again as glycans
     # of both classes, with only the compositions of that class (so the model only sees inputs that can add a row) and without the side-product search (none of
@@ -10830,7 +10832,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
     del augmented
     if batch_anion and not run_anion:
         print(f"Neutral glycans of these runs ionize largely as {batch_anion} adducts ({pooled[batch_anion]:.2f} of the signal of their own ions), whose ions count for their abundances.")
-    report_main_adduct('These runs', [inference_dfs[k][0] for k in file_labels], lone)
+    report_main_adduct('These runs', [inference_dfs[k][0] for k in file_labels], lone = lone)
     # The other of N and O (O-glycans in N-glycan releases, N-glycans in O-glycan ones), then free glycans, as in wrap_inference: a file with >= 2 rows of a
     # structure only that class has (for free glycans: not a hexose chain) is processed again as glycans of both classes on its clusters without a row, and its rows of
     # such a structure from >= 2 spectra are harmonized across these files like the own rows (aligned RTs, isomer groups, modal structure), augmented and
@@ -10987,9 +10989,9 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         peak_master = pd.DataFrame(entries, columns = master.columns)
     # The m/z calibrations the files' gaps are searched at. Accurate survey scans of a file with fewer than five glycan rows of its own (a blank, a dilute run) have none,
     # and within the mass tolerance in place of it any ion near a glycan's m/z filled its gap: they take the other files', which share their instrument
-    calibrations = {k: inference_dfs[k][0].attrs.get('ms1_calibration') for k in file_labels if accurate_ms1s[k]}
-    calibrated = [c for c in calibrations.values() if c and c[1] < mass_tolerance]
-    calibrations = {k: c if c in calibrated or not calibrated else tuple(np.median(calibrated, axis = 0).tolist()) for k, c in calibrations.items()}
+    gap_calibrations = {k: inference_dfs[k][0].attrs.get('ms1_calibration') for k in file_labels if accurate_ms1s[k]}
+    calibrated = [c for c in gap_calibrations.values() if c and c[1] < mass_tolerance]
+    gap_calibrations = {k: c if c in calibrated or not calibrated else tuple(np.median(calibrated, axis = 0).tolist()) for k, c in gap_calibrations.items()}
     for file_label, spectra_filepath in zip(file_labels, spectra_filepath_list):
         df_out, spectra_out = inference_dfs[file_label]
         file_mode = file_modes[file_label]
@@ -11004,7 +11006,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
         # (anchors) scatter by more than a minute around any drift (other LC set-ups or columns), with no run aligned, tell no RT at which a group of one run
         # elutes in another (gap rows of such batches matched their glycan in under a third of cases); runs with too few anchors to tell (a dilution series'
         # most dilute run) keep their gap rows
-        source = peak_master if calibrations.get(file_label) else master
+        source = peak_master if gap_calibrations.get(file_label) else master
         missing = source[np.array([file_label not in s and any(file_modes[f] == file_mode for f in s) and n >= (2 if len(file_labels) >= 10 else 1)
                                    for s, n in zip(source['present_in'], source['n_files'])], dtype = bool) & ~(source['repr_confidence'] < 0.5)] if rt_shift or not scattered else source.iloc[:0]
         ms1 = None
@@ -11026,7 +11028,7 @@ def wrap_inference_batch(spectra_filepath_list, glycan_class, intra_cat_thresh, 
             # Look for the apex within intra_cat_thresh of the group's consensus RT, on the monoisotopic trace: around the consensus m/z within the mass tolerance on
             # ion-trap survey scans, which cannot tell a glycan from an ion within half a spacing of it; with accurate survey scans at the glycan's own m/z within the
             # file's calibration window, as the 0.5 m/z window summed every ion near it into a peak of its own (an envelope test below then confirms the glycan)
-            calibration = calibrations.get(file_label)
+            calibration = gap_calibrations.get(file_label)
             _, apex_rts, apex_ints, is_peak = extract_xic_areas(ms1, theo_mzs if calibration else missing['repr_mz'].values, file_rt(missing['repr_rt'].values, file_label, missing['repr_composition'].values),
                                                                 mz_tolerance = mass_tolerance, search_window = intra_cat_thresh,
                                                                 isotopes = 0, mz_calibration = calibration or (0, mass_tolerance))

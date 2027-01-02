@@ -2185,6 +2185,20 @@ def test_reported_structure_follows_the_network():
         assert sorted(out['top1_pred']) == sorted(smaller[:n] + [reported])
 
 
+def test_separating_ions_lead_the_predictions():
+    # The isomer that the separating ions of an ion-trap spectrum name is reported and leads the row's predictions, with the weight of the candidate that led them
+    branched, linear = 'Gal(b1-3)[Neu5Ac(a2-6)]GalNAc', 'Neu5Ac(a2-3)Gal(b1-3)GalNAc'
+    names = ['Gal(b1-3)GalNAc', 'Gal(b1-3)[GlcNAc(b1-6)]GalNAc', branched]
+    rows = pd.DataFrame([{'m/z': composition_to_mass(get_comp(g), modification = 'reduced') - PROTON_MASS, 'predictions': [(branched, 0.6), (linear, 0.3)] if g == branched else [(g, 0.9)],
+                          'composition': get_comp(g), 'num_spectra': 5, 'charge': -1, 'RT': 20.0 + i, 'rel_abundance': 1e6, 'top_fragments': [204.09, 222.1],
+                          'peak_d': {290.13: 68.1, 291.13: 5.9, 384.17: 2.9, 631.28: 1.2} if g == branched else {204.09: 100.0, 222.1: 50.0},
+                          'annotation_score': 12.0, 'evidence': 'strong', 'adduct': None, 'top1_pred': g} for i, g in enumerate(names)]).set_index('m/z')
+    for ion_trap, first, second in ((True, linear, branched), (False, branched, linear)):
+        out, _ = finalise_predictions(rows.copy(), False, 'negative', 'reduced', None, 300, 1.0, glycan_class = 'O', ion_trap = ion_trap)
+        row = out[out['top1_pred'] == first].iloc[0]
+        assert [p[0] for p in row['predictions']] == [first, second] and row['predictions'][0][1] > row['predictions'][1][1]
+
+
 def test_glucose_oligomer_notes():
     # A glucose oligomer gets its own note, whatever the run's class, instead of the other-class note; a sulfated core 2 O-glycan in an N+O run and
     # a galacto-oligosaccharide in a free-glycan run get none, and a galacto-oligosaccharide in an N run keeps the other-class note
@@ -3536,7 +3550,7 @@ def test_blank_gaps_take_the_batch_calibration(monkeypatch):
     monkeypatch.setattr(candycrunch.prediction, 'check_reducing_end', lambda *args, **kwargs: None)
     tables = wrap_inference_batch(['blank.mzML', 'a.mzML', 'b.mzML'], 'N', 1.0, modification = 'procainamide', max_charge = 1, trap = 'other',
                                   model = lambda inputs: [[(structures[k], 0.9)] if (k := stringify_dict(c)) in structures else [] for c in inputs['composition']])[1]
-    assert len(tables['a']) == len(tables['b']) == len(glycans) and list(tables['blank']['top1_pred']) == list(tables['a']['top1_pred'][:1])
+    assert len(tables['a']) == len(tables['b']) == len(glycans) and list(tables['blank']['top1_pred']) == list(tables['a']['top1_pred'].iloc[:1])
 
 
 def test_isomer_cap_counts_reported_peaks():
